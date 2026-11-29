@@ -115,7 +115,6 @@ globalThis.addEventListener('message', ev => {
 });
 
 globalThis.addEventListener('fetch', ev => {
-	// GET以外（フォーム送信やチャレンジページからのPOSTなど）はService Workerで再送せず、ブラウザに直接処理させる
 	if (ev.request.method !== 'GET') return;
 
 	let isHTMLRequest = false;

@@ -47,7 +47,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 							{{ submitText }}
 						</span>
 					</template>
-					<i style="margin-left: 6px;" :class="submitIcon"></i>
+					<i :class="[submitIcon, $style.submitButtonIcon]"></i>
 				</div>
 			</button>
 		</div>
@@ -1752,6 +1752,10 @@ defineExpose({
 	justify-content: center;
 }
 
+.submitButtonIcon {
+	margin-left: 6px;
+}
+
 .headerRightItem {
 	margin: 0;
 	padding: 8px;
@@ -2024,12 +2028,19 @@ html[data-color-scheme=light] .preview {
 }
 
 @container (max-width: 375px) {
+	// アイコンだけの表示では、文字の行の高さが無くなって潰れないよう正方形にする
 	.submitInner {
-		min-width: 20px;
+		min-width: 34px;
+		height: 34px;
+		padding: 0;
 	}
 
 	.submitButtonText {
 		display: none;
+	}
+
+	.submitButtonIcon {
+		margin-left: 0;
 	}
 }
 

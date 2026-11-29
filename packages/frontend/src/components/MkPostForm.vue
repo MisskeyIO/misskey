@@ -2028,7 +2028,6 @@ html[data-color-scheme=light] .preview {
 }
 
 @container (max-width: 375px) {
-	// アイコンだけの表示では、文字の行の高さが無くなって潰れないよう正方形にする
 	.submitInner {
 		min-width: 34px;
 		height: 34px;

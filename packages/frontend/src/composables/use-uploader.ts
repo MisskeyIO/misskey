@@ -130,6 +130,10 @@ export function useUploader(options: {
 
 	const items = ref<UploaderItem[]>([]);
 
+	function isSensitiveForced(): boolean {
+		return $i.alwaysMarkNsfw === true || $i.policies.alwaysMarkNsfw === true;
+	}
+
 	function initializeFile(file: File) {
 		const id = genId();
 		const filename = file.name ?? 'untitled';
@@ -152,6 +156,7 @@ export function useUploader(options: {
 			watermarkPreset,
 			watermarkLayers: watermarkPreset?.layers ?? null,
 			imageFrameParams: null,
+			isSensitive: isSensitiveForced(),
 			file: markRaw(file),
 			objectUrl,
 		});
@@ -214,10 +219,15 @@ export function useUploader(options: {
 			}, {
 				type: 'switch',
 				text: i18n.ts.sensitive,
+				caption: isSensitiveForced() ? i18n.ts._uploader.alwaysMarkedAsSensitive : null,
 				icon: 'ti ti-eye-exclamation',
+				disabled: isSensitiveForced(),
 				ref: computed({
-					get: () => item.isSensitive ?? false,
-					set: (value) => item.isSensitive = value,
+					get: () => isSensitiveForced() || (item.isSensitive ?? false),
+					set: (value) => {
+						if (isSensitiveForced()) return;
+						item.isSensitive = value;
+					},
 				}),
 			}, {
 				text: i18n.ts.describeFile,
@@ -560,7 +570,7 @@ export function useUploader(options: {
 		const { filePromise, abort } = uploadFile(item.preprocessedFile ?? item.file, {
 			name: getUploadName(item),
 			folderId: options.folderId === undefined ? prefer.s.uploadFolder : options.folderId,
-			isSensitive: item.isSensitive ?? false,
+			isSensitive: isSensitiveForced() || (item.isSensitive ?? false),
 			caption: item.caption ?? null,
 			onProgress: (progress) => {
 				if (item.progress == null) {

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import ms from 'ms';
 import { Inject, Injectable } from '@nestjs/common';
 import { Brackets } from 'typeorm';
 import type { NotesRepository } from '@/models/_.js';
@@ -15,6 +16,11 @@ import { RoleService } from '@/core/RoleService.js';
 import { ApiError } from '../../error.js';
 
 export const meta = {
+	newestPageLimit: {
+		duration: ms('1min'),
+		max: 12,
+	},
+
 	tags: ['notes'],
 
 	res: {

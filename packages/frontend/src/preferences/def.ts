@@ -185,6 +185,9 @@ export const PREF_DEF = definePreferences({
 	collapseRenotes: {
 		default: true,
 	},
+	disableStreamingTimeline: {
+		default: false,
+	},
 	menu: {
 		default: [
 			'notifications',

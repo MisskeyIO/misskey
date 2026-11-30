@@ -57,6 +57,7 @@ export interface IPaginator<T = unknown, _T = T & MisskeyEntity> {
 
 	init(): Promise<void>;
 	reload(): Promise<void>;
+	refresh(): Promise<void>;
 	fetchOlder(): Promise<void>;
 	fetchNewer(options?: { toQueue?: boolean }): Promise<void>;
 	trim(trigger?: boolean): void;
@@ -196,6 +197,27 @@ export class Paginator<
 		this.queuedAheadItemsCount.value = 0;
 		this.fetching.value = true;
 
+		const apiRes = await this.fetchFirstPage().catch(() => null);
+
+		if (apiRes == null) {
+			this.error.value = true;
+			this.fetching.value = false;
+			return;
+		}
+
+		this.applyFirstPage(apiRes);
+	}
+
+	public async refresh(): Promise<void> {
+		const apiRes = await this.fetchFirstPage();
+
+		this.items.value = [];
+		this.aheadQueue = [];
+		this.queuedAheadItemsCount.value = 0;
+		this.applyFirstPage(apiRes);
+	}
+
+	private async fetchFirstPage(): Promise<T[]> {
 		const data: E['req'] = {
 			...(typeof this.params === 'function' ? this.params() : this.params),
 			...(this.computedParams ? this.computedParams.value : {}),
@@ -213,16 +235,10 @@ export class Paginator<
 			} : {}),
 		};
 
-		const apiRes = (await misskeyApi(this.endpoint, data).catch(_ => {
-			this.error.value = true;
-			this.fetching.value = false;
-			return null;
-		})) as T[] | null;
+		return await misskeyApi(this.endpoint, data) as T[];
+	}
 
-		if (apiRes == null) {
-			return;
-		}
-
+	private applyFirstPage(apiRes: T[]): void {
 		// 逆順で返ってくるので
 		if ((this.initialId || this.initialDate) && this.initialDirection === 'newer') {
 			apiRes.reverse();

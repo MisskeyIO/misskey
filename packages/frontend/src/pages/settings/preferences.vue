@@ -167,6 +167,15 @@ SPDX-License-Identifier: AGPL-3.0-only
 								</MkPreferenceContainer>
 							</SearchMarker>
 
+							<SearchMarker :keywords="['disable', 'streaming', 'timeline', 'realtime']">
+								<MkPreferenceContainer k="disableStreamingTimeline">
+									<MkSwitch v-model="disableStreamingTimeline">
+										<template #label><SearchLabel>{{ i18n.ts.disableStreamingTimeline }}</SearchLabel></template>
+										<template #caption><SearchText>{{ i18n.ts.disableStreamingTimelineDescription }}</SearchText></template>
+									</MkSwitch>
+								</MkPreferenceContainer>
+							</SearchMarker>
+
 							<SearchMarker :keywords="['dimension']">
 								<MkPreferenceContainer k="dimension">
 									<MkInput v-model="dimension" type="number" :min="0" :max="instance.dimensions" :step="1" manualSave>
@@ -978,6 +987,7 @@ const hemisphere = prefer.model('hemisphere');
 const showNoteActionsOnlyHover = prefer.model('showNoteActionsOnlyHover');
 const showClipButtonInNoteFooter = prefer.model('showClipButtonInNoteFooter');
 const collapseRenotes = prefer.model('collapseRenotes');
+const disableStreamingTimeline = prefer.model('disableStreamingTimeline');
 const advancedMfm = prefer.model('advancedMfm');
 const showRepliesCount = prefer.model('showRepliesCount');
 const showRenotesCount = prefer.model('showRenotesCount');
@@ -1230,6 +1240,7 @@ watch([
 	enableHighQualityImagePlaceholders,
 	disableShowingAnimatedImages,
 	keepScreenOn,
+	disableStreamingTimeline,
 	contextMenu,
 	fontSize,
 	useSystemFont,

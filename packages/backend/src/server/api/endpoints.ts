@@ -76,6 +76,11 @@ interface IEndpointMetaBase {
 		readonly minInterval?: number;
 	};
 
+	readonly newestPageLimit?: {
+		readonly duration: number;
+		readonly max: number;
+	};
+
 	/**
 	 * ファイルの添付を必要とするか否か
 	 * 省略した場合は false として解釈されます。

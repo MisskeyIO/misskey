@@ -371,7 +371,15 @@ export class ApiCallService implements OnApplicationShutdown {
 			header,
 			value,
 		}) => request.headers[header] === value) ?? false;
-		if (ep.meta.limit && !bypassRateLimit) {
+		const limits: (IEndpointMeta['limit'] & { key: NonNullable<string> })[] = [];
+		if (ep.meta.limit) {
+			limits.push({ ...ep.meta.limit, key: ep.meta.limit.key ?? ep.name });
+		}
+		if (ep.meta.newestPageLimit && data?.untilId == null && data?.untilDate == null) {
+			limits.push({ ...ep.meta.newestPageLimit, key: `${ep.name}:newest` });
+		}
+
+		if (limits.length > 0 && !bypassRateLimit) {
 			let limitActor: string | null = null;
 			if (user) {
 				limitActor = user.id;
@@ -383,25 +391,20 @@ export class ApiCallService implements OnApplicationShutdown {
 				limitActor = getIpHash(request.ip);
 			}
 
-			const limit = Object.assign({}, ep.meta.limit);
-
-			if (limit.key == null) {
-				(limit as any).key = ep.name;
-			}
-
 			// TODO: 毎リクエスト計算するのもあれだしキャッシュしたい
 			const factor = user ? (await this.roleService.getUserPolicies(user.id)).rateLimitFactor : 1;
 
 			if (limitActor != null && factor > 0) {
-				// Rate limit
-				const rateLimit = await this.rateLimiterService.limit(limit as IEndpointMeta['limit'] & { key: NonNullable<string> }, limitActor, factor);
-				if (rateLimit != null) {
-					throw new ApiError({
-						message: 'Rate limit exceeded. Please try again later.',
-						code: 'RATE_LIMIT_EXCEEDED',
-						id: 'd5826d14-3982-4d2e-8011-b9e9f02499ef',
-						httpStatusCode: 429,
-					}, rateLimit.info);
+				for (const limit of limits) {
+					const rateLimit = await this.rateLimiterService.limit(limit, limitActor, factor);
+					if (rateLimit != null) {
+						throw new ApiError({
+							message: 'Rate limit exceeded. Please try again later.',
+							code: 'RATE_LIMIT_EXCEEDED',
+							id: 'd5826d14-3982-4d2e-8011-b9e9f02499ef',
+							httpStatusCode: 429,
+						}, rateLimit.info);
+					}
 				}
 			}
 		}

@@ -4,7 +4,7 @@
  */
 
 import { Test, TestingModule } from '@nestjs/testing';
-import { describe, expect, beforeAll, afterAll, test } from 'vitest';
+import { describe, expect, beforeAll, afterAll, test, vi } from 'vitest';
 import type { MiUser } from '@/models/User.js';
 import { UserEntityService } from '@/core/entities/UserEntityService.js';
 import { GlobalModule } from '@/GlobalModule.js';
@@ -247,6 +247,26 @@ describe('UserEntityService', () => {
 			expect(actual.birthday).toBe('2000-01-01');
 			// is detail and me
 			expect(actual.achievements).toEqual(achievements);
+		});
+
+		test('UserDetailedNotMe viewed by moderator does not include avatarId and bannerId', async () => {
+			const moderator = await createUser();
+			const who = await createUser();
+			const roleService = app.get<RoleService>(RoleService);
+			const spy = vi.spyOn(roleService, 'isModerator').mockImplementation(async (user) => user?.id === moderator.id);
+
+			try {
+				const actual = await service.pack(who, moderator, { schema: 'UserDetailedNotMe' }) as FIXME;
+				expect(actual).not.toHaveProperty('avatarId');
+				expect(actual).not.toHaveProperty('bannerId');
+				expect(actual).toHaveProperty('isModerator');
+
+				const self = await service.pack(moderator, moderator, { schema: 'MeDetailed' }) as FIXME;
+				expect(self).toHaveProperty('avatarId');
+				expect(self).toHaveProperty('bannerId');
+			} finally {
+				spy.mockRestore();
+			}
 		});
 
 		test('alsoKnownAs as string does not throw', async () => {

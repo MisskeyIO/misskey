@@ -592,9 +592,12 @@ export class UserEntityService implements OnModuleInit {
 					: false,
 			} : {}),
 
-			...(isDetailed && (isMe || iAmModerator) ? {
+			...(isDetailed && isMe ? {
 				avatarId: user.avatarId,
 				bannerId: user.bannerId,
+			} : {}),
+
+			...(isDetailed && (isMe || iAmModerator) ? {
 				followedMessage: profile!.followedMessage,
 				isModerator: isModerator,
 				isAdmin: isAdmin,

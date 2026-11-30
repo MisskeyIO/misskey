@@ -31,12 +31,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<template #key>ID</template>
 					<template #value><span class="_monospace">{{ user.id }}</span></template>
 				</MkKeyValue>
-				<!-- 要る？
-					<MkKeyValue v-if="ips.length > 0" :copy="user.id" oneline>
-						<template #key>IP (recent)</template>
-						<template #value><span class="_monospace">{{ ips[0].ip }}</span></template>
-					</MkKeyValue>
-					-->
 				<template v-if="!isSystem">
 					<MkKeyValue oneline>
 						<template #key>{{ i18n.ts.createdAt }}</template>
@@ -49,6 +43,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<MkKeyValue v-if="info" oneline>
 						<template #key>{{ i18n.ts.email }}</template>
 						<template #value><span class="_monospace">{{ info.email }}</span></template>
+					</MkKeyValue>
+					<MkKeyValue v-if="iAmAdmin && ips && ips.length > 0" :copy="ips[0].ip" oneline>
+						<template #key>IP (recent)</template>
+						<template #value><span class="_monospace">{{ ips[0].ip }}</span></template>
 					</MkKeyValue>
 				</template>
 			</div>

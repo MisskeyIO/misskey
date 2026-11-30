@@ -37,12 +37,17 @@ export class NoteStreamingHidingService {
 	 *
 	 * @param note - 処理対象のノート
 	 * @param meId - 閲覧者のユーザー ID （未ログインの場合は `null`）
+	 * @param knownFollowings - 接続が保持するフォロー情報
 	 * @returns 配信するノートオブジェクト、または配信スキップの場合は `null`
 	 */
 	@bindThis
-	public async filter(note: Packed<'Note'>, meId: MiUser['id'] | null): Promise<Packed<'Note'> | null> {
+	public async filter(
+		note: Packed<'Note'>,
+		meId: MiUser['id'] | null,
+		knownFollowings?: Readonly<Record<string, unknown>>,
+	): Promise<Packed<'Note'> | null> {
 		const renoteChain = this.collectRenoteChain(note);
-		const shouldHide = await Promise.all(renoteChain.map(n => this.noteEntityService.shouldHideNote(n, meId)));
+		const shouldHide = await this.noteEntityService.shouldHideNotes(renoteChain, meId, knownFollowings);
 
 		if (!shouldHide.some(h => h)) {
 			// 隠す必要がない場合は元のノートをそのまま返す

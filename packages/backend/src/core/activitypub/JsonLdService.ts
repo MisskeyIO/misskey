@@ -4,10 +4,9 @@
  */
 
 import * as crypto from 'node:crypto';
-import { promisify } from 'node:util';
 import { Injectable } from '@nestjs/common';
-import { RsaKeyPair } from 'slacc';
 import { HttpRequestService } from '@/core/HttpRequestService.js';
+import { signRsaSha256 } from '@/misc/rsa-signature.js';
 import { bindThis } from '@/decorators.js';
 import { IdentifiableError } from '@/misc/identifiable-error.js';
 import { CONTEXT, PRELOADED_CONTEXTS } from './misc/contexts.js';
@@ -81,9 +80,7 @@ export class JsonLd {
 
 		const toBeSigned = await this.createVerifyData(data, options);
 
-		const sign = promisify(RsaKeyPair.prototype.sign).bind(RsaKeyPair.fromPem(privateKey));
-
-		const signature = await sign(Buffer.from(toBeSigned));
+		const signature = await signRsaSha256(Buffer.from(toBeSigned), privateKey);
 
 		return {
 			...data,

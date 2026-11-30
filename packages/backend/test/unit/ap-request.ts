@@ -3,14 +3,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { describe, test } from 'vitest';
-import * as assert from 'assert';
+import * as assert from 'node:assert';
+import { createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
+import { beforeAll, describe, test } from 'vitest';
 import httpSignature from '@peertube/http-signature';
-
 import { genRsaKeyPair } from '@/misc/gen-key-pair.js';
 import { ApRequestCreator } from '@/core/activitypub/ApRequestService.js';
 import { assertActivityMatchesUrl, FetchAllowSoftFailMask } from '@/core/activitypub/misc/check-against-url.js';
-import { IObject } from '@/core/activitypub/type.js';
+import type { IObject } from '@/core/activitypub/type.js';
 
 const buildParsedSignature = (signingString: string, signature: string, algorithm: string) => {
 	return {
@@ -32,9 +32,25 @@ function cartesianProduct<T, U>(a: T[], b: U[]): [T, U][] {
 }
 
 describe('ap-request', () => {
-	test('createSignedPost with verify', async () => {
-		const keypair = await genRsaKeyPair();
-		const key = { keyId: 'x', 'privateKeyPem': keypair.privateKey };
+	let keypair: Awaited<ReturnType<typeof genRsaKeyPair>>;
+	let pkcs1: string;
+
+	beforeAll(async () => {
+		keypair = await genRsaKeyPair();
+		pkcs1 = createPrivateKey(keypair.privateKey).export({ type: 'pkcs1', format: 'pem' }).toString();
+	});
+
+	const keyFormats = {
+		'PKCS#1': () => pkcs1,
+		'PKCS#8': () => keypair.privateKey,
+		'PKCS#1 with CRLF and surrounding whitespace': () => ' \r\n\t' + pkcs1.replaceAll('\n', '\r\n') + '\t ',
+		'PKCS#8 with CRLF and surrounding whitespace': () => ' \r\n\t' + keypair.privateKey.replaceAll('\n', '\r\n') + '\t ',
+		'PKCS#1 with BOM and indented lines': () => '\uFEFF' + pkcs1.split('\n').map(line => `  ${line}  `).join('\r\n'),
+		'PKCS#8 with BOM and indented lines': () => '\uFEFF' + keypair.privateKey.split('\n').map(line => `  ${line}  `).join('\r\n'),
+	};
+
+	test.each(Object.entries(keyFormats))('createSignedPost with %s', async (_, privateKeyPem) => {
+		const key = { keyId: 'x', privateKeyPem: privateKeyPem() };
 		const url = 'https://example.com/inbox';
 		const activity = { a: 1 };
 		const body = JSON.stringify(activity);
@@ -47,12 +63,12 @@ describe('ap-request', () => {
 		const parsed = buildParsedSignature(req.signingString, req.signature, 'rsa-sha256');
 
 		const result = httpSignature.verifySignature(parsed, keypair.publicKey);
-		assert.deepStrictEqual(result, true);
+		assert.strictEqual(result, true);
+		assert.strictEqual(req.signature, sign('sha256', Buffer.from(req.signingString), keypair.privateKey).toString('base64'));
 	});
 
-	test('createSignedGet with verify', async () => {
-		const keypair = await genRsaKeyPair();
-		const key = { keyId: 'x', 'privateKeyPem': keypair.privateKey };
+	test.each(Object.entries(keyFormats))('createSignedGet with %s', async (_, privateKeyPem) => {
+		const key = { keyId: 'x', privateKeyPem: privateKeyPem() };
 		const url = 'https://example.com/outbox';
 		const headers = {
 			'User-Agent': 'UA',
@@ -63,7 +79,22 @@ describe('ap-request', () => {
 		const parsed = buildParsedSignature(req.signingString, req.signature, 'rsa-sha256');
 
 		const result = httpSignature.verifySignature(parsed, keypair.publicKey);
-		assert.deepStrictEqual(result, true);
+		assert.strictEqual(result, true);
+		assert.strictEqual(req.signature, sign('sha256', Buffer.from(req.signingString), keypair.privateKey).toString('base64'));
+	});
+
+	test.each([
+		['empty', ' \r\n '],
+		['invalid', 'not a PEM'],
+		['corrupt PKCS#1', '-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----'],
+		['corrupt PKCS#8', '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----'],
+		['EC private key', generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey.export({ type: 'sec1', format: 'pem' }).toString()],
+	])('createSignedGet rejects %s private key input', async (_, privateKeyPem) => {
+		await assert.rejects(ApRequestCreator.createSignedGet({
+			key: { keyId: 'x', privateKeyPem },
+			url: 'https://example.com/outbox',
+			additionalHeaders: {},
+		}), { message: 'Invalid RSA private key PEM' });
 	});
 
 	test('rejects non matching domain', () => {

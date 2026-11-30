@@ -309,6 +309,7 @@ const headerActions = computed<PageHeaderItem[]>(() => {
 		if ($i && hasDimension(src.value)) {
 			items.unshift({
 				icon: 'ti ti-cube',
+				label: String(dimension.value),
 				text: i18n.tsx.dimensionWithNumber({ dimension: dimension.value }),
 				hideWhenNarrow: true,
 				handler: pickDimension,

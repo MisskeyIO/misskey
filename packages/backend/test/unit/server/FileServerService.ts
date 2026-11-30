@@ -603,6 +603,17 @@ describe('FileServerService', () => {
 			expect(res.headers['content-security-policy']).toBe('default-src \'none\'; img-src \'self\'; media-src \'self\'; style-src \'unsafe-inline\'');
 		});
 
+		test('GET /proxy/:url* パス形式の URL を二重にデコードしない', async () => {
+			const remoteUrl = 'example.com/a%2Fb%25c.png?q=x%26y';
+			const res = await externalFastify.inject({
+				method: 'GET',
+				url: `/proxy/image/${encodeURIComponent(remoteUrl)}`,
+			});
+
+			expect(res.statusCode).toBe(302);
+			expect(res.headers.location).toBe(`https://media-proxy.test/image/${encodeURIComponent(remoteUrl)}`);
+		});
+
 		test('GET /proxy/:url* misskey User-Agent を拒否する', async () => {
 			const res = await fastify.inject({
 				method: 'GET',

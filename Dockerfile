@@ -79,10 +79,13 @@ ARG GID="991"
 
 ENV PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN=false
 
-RUN apt-get update \
+# NOTE: Use libmimalloc3 from backports due to increase RSS problem...
+RUN echo 'deb http://deb.debian.org/debian trixie-backports main' > /etc/apt/sources.list.d/backports.list \
+	&& apt-get update \
 	&& apt-get install -y --no-install-recommends \
-	curl ffmpeg libmimalloc-dev tini \
-	&& ln -s /usr/lib/$(uname -m)-linux-gnu/libmimalloc.so /usr/local/lib/libmimalloc.so \
+	curl ffmpeg tini \
+	&& apt-get install -y --no-install-recommends -t trixie-backports libmimalloc3 \
+	&& ln -s /usr/lib/$(uname -m)-linux-gnu/libmimalloc.so.3 /usr/local/lib/libmimalloc.so \
 	&& groupadd -g "${GID}" misskey \
 	&& useradd -l -u "${UID}" -g "${GID}" -m -d /misskey misskey \
 	&& find / -type d -path /sys -prune -o -type d -path /proc -prune -o -type f -perm /u+s -ignore_readdir_race -exec chmod u-s {} \; \

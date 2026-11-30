@@ -23,6 +23,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<template #caption><SearchText>{{ i18n.ts.totpDescription }}</SearchText></template>
 					<template #suffix><i v-if="$i.twoFactorEnabled" class="ti ti-check" style="color: var(--MI_THEME-success)"></i></template>
 
+					<MkInfo style="margin-bottom: var(--MI-marginHalf);">
+						<Mfm :text="i18n.tsx._2fa.detailedGuide({ link: `[${i18n.ts.here}](https://go.misskey.io/howto-2fa)` })"/>
+					</MkInfo>
+
 					<div v-if="$i.twoFactorEnabled" class="_gaps_s">
 						<div>{{ i18n.ts._2fa.alreadyRegistered }}</div>
 						<template v-if="$i.securityKeysList!.length > 0">

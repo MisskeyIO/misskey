@@ -8,6 +8,7 @@ import { $i, iAmModerator } from '@/i.js';
 import { i18n } from '@/i18n.js';
 import { prefer } from '@/preferences.js';
 import { copyToClipboard } from '@/utility/copy-to-clipboard.js';
+import { selectDriveFolder } from '@/utility/drive.js';
 import * as os from '@/os.js';
 import type { MenuItem } from '@/types/menu.js';
 
@@ -21,6 +22,27 @@ export function getFileMenu(file: Misskey.entities.DriveFile, onHideStateUpdated
 			icon: 'ti ti-eye-off',
 			action: () => {
 				onHideStateUpdated(true);
+			},
+		});
+	}
+
+	if ($i != null && $i.id !== file.userId) {
+		menuItems.push({
+			text: i18n.ts.saveThisFile,
+			icon: 'ti ti-cloud-upload',
+			action: async () => {
+				const { canceled, folders } = await selectDriveFolder(null);
+				if (canceled) return;
+
+				await os.apiWithDialog('drive/files/upload-from-url', {
+					url: file.url,
+					folderId: folders[0]?.id,
+				});
+
+				os.alert({
+					title: i18n.ts.uploadFromUrlRequested,
+					text: i18n.ts.uploadFromUrlMayTakeTime,
+				});
 			},
 		});
 	}

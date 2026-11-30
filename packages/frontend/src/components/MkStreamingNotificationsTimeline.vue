@@ -42,7 +42,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { onUnmounted, onMounted, computed, useTemplateRef, TransitionGroup, markRaw, watch } from 'vue';
+import { onUnmounted, onMounted, onActivated, onDeactivated, computed, useTemplateRef, TransitionGroup, markRaw, watch } from 'vue';
 import * as Misskey from 'misskey-js';
 import { notificationTypes } from 'misskey-js';
 import { useDocumentVisibility } from '@@/js/use-document-visibility.js';
@@ -123,13 +123,17 @@ watch(rootEl, (el) => {
 
 const visibility = useDocumentVisibility();
 let isPausingUpdate = false;
+let hasNewNotificationWhileHidden = false;
 
 watch(visibility, () => {
 	if (visibility.value === 'hidden') {
 		isPausingUpdate = true;
 	} else { // 'visible'
 		isPausingUpdate = false;
-		if (isTop()) {
+		if (hasNewNotificationWhileHidden) {
+			hasNewNotificationWhileHidden = false;
+			reload();
+		} else if (isTop()) {
 			releaseQueue();
 		}
 	}
@@ -142,6 +146,10 @@ function onNotification(notification: Misskey.entities.Notification) {
 	}
 
 	if (!isMuted && filterMutedNotification(notification)) {
+		if (window.document.hidden) {
+			hasNewNotificationWhileHidden = true;
+		}
+
 		if (isTop() && !isPausingUpdate) {
 			paginator.prepend(notification);
 		} else {
@@ -155,6 +163,18 @@ function reload() {
 }
 
 let connection: Misskey.IChannelConnection<Misskey.Channels['main']> | null = null;
+let isStreamDisconnected = false;
+let isDeactivated = false;
+
+function onStreamDisconnected() {
+	isStreamDisconnected = true;
+}
+
+function onStreamConnected() {
+	if (!isStreamDisconnected) return;
+	isStreamDisconnected = false;
+	reload();
+}
 
 onMounted(() => {
 	paginator.init();
@@ -168,10 +188,25 @@ onMounted(() => {
 	connection = useStream().useChannel('main');
 	connection.on('notification', onNotification);
 	connection.on('notificationFlushed', reload);
+
+	useStream().on('_disconnected_', onStreamDisconnected);
+	useStream().on('_connected_', onStreamConnected);
+});
+
+onActivated(() => {
+	if (!isDeactivated) return;
+	isDeactivated = false;
+	reload();
+});
+
+onDeactivated(() => {
+	isDeactivated = true;
 });
 
 onUnmounted(() => {
 	if (connection) connection.dispose();
+	useStream().off('_disconnected_', onStreamDisconnected);
+	useStream().off('_connected_', onStreamConnected);
 	if (scrollContainer != null) {
 		scrollContainer.removeEventListener('scroll', onScrollContainerScroll);
 	}

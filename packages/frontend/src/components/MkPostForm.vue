@@ -88,7 +88,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 	</div>
 	<div :class="[$style.textOuter, { [$style.withCw]: useCw }]">
 		<div v-if="targetChannel" :class="$style.colorBar" :style="{ background: targetChannel.color }"></div>
-		<textarea ref="textareaEl" v-model="text" :class="[$style.text]" :disabled="posting || posted" :readonly="textAreaReadOnly" :placeholder="placeholder" data-testid="post-form-text" @keydown="onKeydown" @keyup="onKeyup" @paste="onPaste" @compositionupdate="onCompositionUpdate" @compositionend="onCompositionEnd"></textarea>
+		<textarea ref="textareaEl" v-model="text" :class="[$style.text]" :disabled="posting || posted" :readonly="textAreaReadOnly" :placeholder="placeholder" data-testid="post-form-text" @keydown="onKeydown" @keyup="onKeyup" @paste="onPaste" @compositionstart="onTextCompositionStart" @compositionupdate="onCompositionUpdate" @compositionend="onTextCompositionEnd"></textarea>
 		<div v-if="maxTextLength - textLength < 100" :class="['_acrylic', $style.textCount, { [$style.textOver]: textLength > maxTextLength }]">{{ maxTextLength - textLength }}</div>
 	</div>
 	<input v-show="withHashtags" ref="hashtagsInputEl" v-model="hashtags" class="mk-input-text" :class="$style.hashtags" :placeholder="i18n.ts.hashtags" list="hashtags">
@@ -251,6 +251,7 @@ const imeText = ref('');
 const showingOptions = ref(false);
 const textAreaReadOnly = ref(false);
 const justEndedComposition = ref(false);
+let isTextComposing = false;
 const renoteTargetNote: ShallowRef<PostFormProps['renote'] | null> = shallowRef(props.renote ?? null);
 const replyTargetNote: ShallowRef<PostFormProps['reply'] | null> = shallowRef(props.reply ?? null);
 const targetChannel = shallowRef(props.channel ?? null);
@@ -787,7 +788,7 @@ function clear() {
 }
 
 function onKeydown(ev: KeyboardEvent) {
-	if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && canPost.value) post();
+	if (ev.key === 'Enter' && (ev.ctrlKey || ev.metaKey) && !ev.isComposing && canPost.value) post();
 
 	// justEndedComposition.value is for Safari, which keyDown occurs after compositionend.
 	// ev.isComposing is for another browsers.
@@ -805,6 +806,15 @@ function onCompositionUpdate(ev: CompositionEvent) {
 function onCompositionEnd(ev: CompositionEvent) {
 	imeText.value = '';
 	justEndedComposition.value = true;
+}
+
+function onTextCompositionStart() {
+	isTextComposing = true;
+}
+
+function onTextCompositionEnd(ev: CompositionEvent) {
+	isTextComposing = false;
+	onCompositionEnd(ev);
 }
 
 const pastedFileName = 'yyyy-MM-dd HH-mm-ss [{{number}}]';
@@ -990,6 +1000,10 @@ async function uploadFiles() {
 }
 
 async function post(ev?: PointerEvent) {
+	if (isTextComposing && textareaEl.value != null) {
+		text.value = textareaEl.value.value;
+	}
+
 	if (ev != null) {
 		const el = (ev.currentTarget ?? ev.target) as HTMLElement | null;
 

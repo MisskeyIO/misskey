@@ -33,6 +33,7 @@ export class Autocomplete {
 	private textRef: Ref<string | number | null>;
 	private opening: boolean;
 	private onlyType: SuggestionType[];
+	private composing = false;
 
 	private get text(): string {
 		// Use raw .value to get the latest value
@@ -41,9 +42,13 @@ export class Autocomplete {
 	}
 
 	private set text(text: string) {
+		this.textarea.value = text;
 		// Use ref value to notify other watchers
 		// (Because .value setter never fires input/change events)
 		this.textRef.value = text;
+		if (this.composing) {
+			this.textarea.dispatchEvent(new CompositionEvent('compositionend', { data: '' }));
+		}
 	}
 
 	/**
@@ -52,6 +57,8 @@ export class Autocomplete {
 	constructor(textarea: HTMLInputElement | HTMLTextAreaElement, textRef: Ref<string | number | null>, onlyType?: SuggestionType[]) {
 		//#region BIND
 		this.onInput = this.onInput.bind(this);
+		this.onCompositionStart = this.onCompositionStart.bind(this);
+		this.onCompositionEnd = this.onCompositionEnd.bind(this);
 		this.complete = this.complete.bind(this);
 		this.close = this.close.bind(this);
 		//#endregion
@@ -70,6 +77,8 @@ export class Autocomplete {
 	 */
 	public attach() {
 		this.textarea.addEventListener('input', this.onInput);
+		this.textarea.addEventListener('compositionstart', this.onCompositionStart);
+		this.textarea.addEventListener('compositionend', this.onCompositionEnd);
 	}
 
 	/**
@@ -77,7 +86,17 @@ export class Autocomplete {
 	 */
 	public detach() {
 		this.textarea.removeEventListener('input', this.onInput);
+		this.textarea.removeEventListener('compositionstart', this.onCompositionStart);
+		this.textarea.removeEventListener('compositionend', this.onCompositionEnd);
 		this.close();
+	}
+
+	private onCompositionStart() {
+		this.composing = true;
+	}
+
+	private onCompositionEnd() {
+		this.composing = false;
 	}
 
 	/**

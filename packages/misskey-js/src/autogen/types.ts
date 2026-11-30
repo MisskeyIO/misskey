@@ -5009,7 +5009,8 @@ export type components = {
             createdAt: string;
             /** @enum {string} */
             type: 'noteScheduled';
-            draft: components['schemas']['ScheduledNote'];
+            draft?: components['schemas']['ScheduledNote'];
+            noteDraft?: components['schemas']['NoteDraft'];
         } | {
             /** Format: id */
             id: string;

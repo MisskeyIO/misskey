@@ -386,7 +386,12 @@ export const packedNotificationSchema = {
 			draft: {
 				type: 'object',
 				ref: 'ScheduledNote',
-				optional: false, nullable: false,
+				optional: true, nullable: false,
+			},
+			noteDraft: {
+				type: 'object',
+				ref: 'NoteDraft',
+				optional: true, nullable: false,
 			},
 		},
 	}, {

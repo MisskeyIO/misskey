@@ -7,7 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <div :class="$style.root">
 	<div :class="$style.head">
 		<MkAvatar v-if="['pollEnded', 'note'].includes(notification.type) && 'note' in notification" :class="$style.icon" :user="notification.note.user" link preview/>
-		<MkAvatar v-else-if="['roleAssigned', 'achievementEarned', 'exportCompleted', 'login', 'createToken', 'scheduledNotePosted', 'scheduledNotePostFailed', 'scheduledNoteError'].includes(notification.type)" :class="$style.icon" :user="$i" link preview/>
+		<MkAvatar v-else-if="['roleAssigned', 'achievementEarned', 'exportCompleted', 'login', 'createToken', 'noteScheduled', 'scheduledNotePosted', 'scheduledNotePostFailed', 'scheduledNoteError'].includes(notification.type)" :class="$style.icon" :user="$i" link preview/>
 		<div v-else-if="notification.type === 'sensitiveFlagAssigned'" :class="$style.iconFrame">
 			<div :class="$style.iconInner">
 				<img :class="$style.iconImg" src="/fluent-emoji/1f6a9.png">
@@ -28,6 +28,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				[$style.t_mention]: notification.type === 'mention',
 				[$style.t_quote]: notification.type === 'quote',
 				[$style.t_pollEnded]: notification.type === 'pollEnded',
+				[$style.t_noteScheduled]: notification.type === 'noteScheduled',
 				[$style.t_scheduledNotePosted]: notification.type === 'scheduledNotePosted',
 				[$style.t_scheduledNotePostFailed]: notification.type === 'scheduledNotePostFailed',
 				[$style.t_scheduledNoteError]: notification.type === 'scheduledNoteError',
@@ -47,6 +48,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<i v-else-if="notification.type === 'mention'" class="ti ti-at"></i>
 			<i v-else-if="notification.type === 'quote'" class="ti ti-quote"></i>
 			<i v-else-if="notification.type === 'pollEnded'" class="ti ti-chart-arrows"></i>
+			<i v-else-if="notification.type === 'noteScheduled'" class="ti ti-calendar-clock"></i>
 			<i v-else-if="notification.type === 'scheduledNotePosted'" class="ti ti-send"></i>
 			<i v-else-if="notification.type === 'scheduledNotePostFailed'" class="ti ti-alert-triangle"></i>
 			<i v-else-if="notification.type === 'scheduledNoteError'" class="ti ti-calendar-exclamation"></i>
@@ -72,6 +74,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<header :class="$style.header">
 			<span v-if="notification.type === 'pollEnded'">{{ i18n.ts._notification.pollEnded }}</span>
 			<span v-else-if="notification.type === 'scheduledNotePosted'">{{ i18n.ts._notification.scheduledNotePosted }}</span>
+			<span v-else-if="notification.type === 'noteScheduled'">{{ i18n.ts._notification.noteScheduled }}</span>
 			<span v-else-if="notification.type === 'scheduledNotePostFailed'">{{ i18n.ts._notification.scheduledNotePostFailed }}</span>
 			<span v-else-if="notification.type === 'scheduledNoteError'">{{ i18n.ts._notification.scheduledNoteError }}</span>
 			<span v-else-if="notification.type === 'note'">{{ i18n.ts._notification.newNote }}: <MkUserName :user="notification.note.user"/></span>
@@ -123,6 +126,13 @@ SPDX-License-Identifier: AGPL-3.0-only
 				<Mfm :text="getNoteSummary(notification.note)" :plain="true" :nowrap="true" :author="notification.note.user"/>
 				<i class="ti ti-quote" :class="$style.quote"></i>
 			</MkA>
+			<div v-else-if="notification.type === 'noteScheduled'">
+				<Mfm v-if="notification.noteDraft" :class="$style.text" :text="notification.noteDraft.cw ?? notification.noteDraft.text ?? ''" :plain="true" :nowrap="true"/>
+				<Mfm v-else-if="notification.draft" :class="$style.text" :text="getNoteSummary(notification.draft.data as unknown as Misskey.entities.Note)" :plain="true" :nowrap="true"/>
+				<div v-if="notification.noteDraft?.scheduledAt ?? notification.draft?.scheduledAt" :class="$style.text" style="opacity: 0.6;">
+					<i class="ti ti-calendar-clock"></i> <MkTime :time="notification.noteDraft?.scheduledAt ?? notification.draft?.scheduledAt ?? null" mode="detail"/>
+				</div>
+			</div>
 			<div v-else-if="notification.type === 'scheduledNoteError'">
 				<Mfm :class="$style.text" :text="getNoteSummary(notification.draft.data as unknown as Misskey.entities.Note)" :plain="true" :nowrap="true"/>
 				<div v-if="notification.draft.reason" :class="$style.text" style="opacity: 0.6;">
@@ -370,6 +380,7 @@ function getActualReactedUsersCount(notification: Misskey.entities.Notification)
 	pointer-events: none;
 }
 
+.t_noteScheduled,
 .t_scheduledNotePosted,
 .t_scheduledNoteError {
 	background: var(--eventOther);

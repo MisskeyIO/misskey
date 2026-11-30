@@ -105,6 +105,11 @@ export type MiNotification = {
 	createdAt: string;
 	draftId: MiScheduledNote['id'];
 } | {
+	type: 'noteScheduled';
+	id: string;
+	createdAt: string;
+	noteDraftId: MiNoteDraft['id'];
+} | {
 	type: 'scheduledNoteError';
 	id: string;
 	createdAt: string;

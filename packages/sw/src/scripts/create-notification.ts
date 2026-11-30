@@ -245,7 +245,7 @@ async function composeNotification(data: PushNotificationDataMap[keyof PushNotif
 
 				case 'noteScheduled':
 					return [t('_notification.noteScheduled'), {
-						body: data.body.draft.data.text ?? '',
+						body: data.body.noteDraft?.text ?? data.body.draft?.data.text ?? '',
 						badge: iconUrl('calendar-clock'),
 						data,
 					}];

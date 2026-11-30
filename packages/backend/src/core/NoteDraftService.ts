@@ -15,6 +15,7 @@ import { IdentifiableError } from '@/misc/identifiable-error.js';
 import { isRenote, isQuote } from '@/misc/is-renote.js';
 import { NoteEntityService } from '@/core/entities/NoteEntityService.js';
 import { QueueService } from '@/core/QueueService.js';
+import { NotificationService } from '@/core/NotificationService.js';
 import type Logger from '@/logger.js';
 import { LoggerService } from '@/core/LoggerService.js';
 
@@ -51,6 +52,7 @@ export class NoteDraftService {
 		private idService: IdService,
 		private noteEntityService: NoteEntityService,
 		private queueService: QueueService,
+		private notificationService: NotificationService,
 		private loggerService: LoggerService,
 	) {
 		this.logger = this.loggerService.getLogger('note-draft');
@@ -108,6 +110,9 @@ export class NoteDraftService {
 
 		if (draft.scheduledAt && draft.isActuallyScheduled) {
 			await this.trySchedule(draft);
+			this.notificationService.createNotification(me.id, 'noteScheduled', {
+				noteDraftId: draft.id,
+			});
 		}
 
 		return draft;
@@ -188,6 +193,11 @@ export class NoteDraftService {
 		await this.tryClearSchedule(draftId, draft.scheduledAt);
 		if (updatedDraft.scheduledAt != null && updatedDraft.isActuallyScheduled) {
 			await this.trySchedule(updatedDraft);
+			if (!draft.isActuallyScheduled || draft.scheduledAt?.getTime() !== new Date(updatedDraft.scheduledAt).getTime()) {
+				this.notificationService.createNotification(me.id, 'noteScheduled', {
+					noteDraftId: updatedDraft.id,
+				});
+			}
 		}
 
 		return updatedDraft;

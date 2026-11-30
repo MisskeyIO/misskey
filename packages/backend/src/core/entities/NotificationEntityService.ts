@@ -108,7 +108,7 @@ export class NotificationEntityService implements OnModuleInit {
 		// if the draft has been deleted, don't show this notification
 		if (needsDraft && !draftIfNeed) return null;
 
-		const needsNoteDraft = notification.type === 'scheduledNotePostFailed';
+		const needsNoteDraft = 'noteDraftId' in notification;
 		const noteDraftIfNeed = needsNoteDraft ? await this.noteDraftEntityService.pack(notification.noteDraftId, { id: meId }).catch(err => {
 			if (err instanceof EntityNotFoundError) return null;
 			throw err;

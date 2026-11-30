@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, test, vi } from 'vitest';
-import { ApiCallService } from '@/server/api/ApiCallService.js';
+import { ApiCallService, getEndpointRateLimits } from '@/server/api/ApiCallService.js';
 import Logger from '@/logger.js';
 import { envOption } from '@/env.js';
 import { logManager } from '@/logging/logging-runtime.js';
@@ -94,5 +94,32 @@ describe('ApiCallService structured error logging', () => {
 			envOption.quiet = previousQuiet;
 			logManager.setBackend(new PrettyConsoleBackend({ output: () => undefined }));
 		}
+	});
+});
+describe('getEndpointRateLimits', () => {
+	const newestPageLimit = { duration: 60000, max: 12 };
+
+	test('limits newest page requests with a dedicated key', () => {
+		expect(getEndpointRateLimits({ name: 'notes/timeline', meta: { newestPageLimit } }, { limit: 10 })).toEqual([
+			{ duration: 60000, max: 12, key: 'notes/timeline:newest' },
+		]);
+		expect(getEndpointRateLimits({ name: 'notes/timeline', meta: { newestPageLimit } }, undefined)).toHaveLength(1);
+	});
+
+	test.each([
+		{ untilId: 'abc' },
+		{ untilDate: 1700000000000 },
+		{ sinceId: 'abc' },
+		{ sinceDate: 1700000000000 },
+	])('does not limit paged requests: %o', (data) => {
+		expect(getEndpointRateLimits({ name: 'notes/timeline', meta: { newestPageLimit } }, data)).toEqual([]);
+	});
+
+	test('keeps the endpoint limit alongside the newest page limit', () => {
+		const limit = { duration: 60000, max: 300 };
+		expect(getEndpointRateLimits({ name: 'notes/local-timeline', meta: { limit, newestPageLimit } }, {})).toEqual([
+			{ duration: 60000, max: 300, key: 'notes/local-timeline' },
+			{ duration: 60000, max: 12, key: 'notes/local-timeline:newest' },
+		]);
 	});
 });

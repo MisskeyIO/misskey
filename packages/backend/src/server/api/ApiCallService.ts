@@ -50,6 +50,20 @@ type PreparedFile = {
 	size: number;
 };
 
+type EndpointRateLimit = IEndpointMeta['limit'] & { key: NonNullable<string> };
+
+export function getEndpointRateLimits(ep: Pick<IEndpoint, 'name' | 'meta'>, data: Record<string, unknown> | null | undefined): EndpointRateLimit[] {
+	const limits: EndpointRateLimit[] = [];
+	if (ep.meta.limit) {
+		limits.push({ ...ep.meta.limit, key: ep.meta.limit.key ?? ep.name });
+	}
+	const isNewestPage = data?.untilId == null && data?.untilDate == null && data?.sinceId == null && data?.sinceDate == null;
+	if (ep.meta.newestPageLimit && isNewestPage) {
+		limits.push({ ...ep.meta.newestPageLimit, key: `${ep.name}:newest` });
+	}
+	return limits;
+}
+
 @Injectable()
 export class ApiCallService implements OnApplicationShutdown {
 	private logger: Logger;
@@ -371,13 +385,7 @@ export class ApiCallService implements OnApplicationShutdown {
 			header,
 			value,
 		}) => request.headers[header] === value) ?? false;
-		const limits: (IEndpointMeta['limit'] & { key: NonNullable<string> })[] = [];
-		if (ep.meta.limit) {
-			limits.push({ ...ep.meta.limit, key: ep.meta.limit.key ?? ep.name });
-		}
-		if (ep.meta.newestPageLimit && data?.untilId == null && data?.untilDate == null) {
-			limits.push({ ...ep.meta.newestPageLimit, key: `${ep.name}:newest` });
-		}
+		const limits = getEndpointRateLimits(ep, data);
 
 		if (limits.length > 0 && !bypassRateLimit) {
 			let limitActor: string | null = null;

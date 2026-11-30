@@ -107,6 +107,7 @@ export class Paginator<
 	private searchParamName: keyof E['req'] | 'search';
 	private canFetchDetection: 'safe' | 'limit' | null = null;
 	private aheadQueue: T[] = [];
+	private firstPageRequestId = 0;
 	private useShallowRef: SRef;
 
 	// 配列内の要素をどのような順序で並べるか
@@ -197,7 +198,9 @@ export class Paginator<
 		this.queuedAheadItemsCount.value = 0;
 		this.fetching.value = true;
 
+		const requestId = ++this.firstPageRequestId;
 		const apiRes = await this.fetchFirstPage().catch(() => null);
+		if (requestId !== this.firstPageRequestId) return;
 
 		if (apiRes == null) {
 			this.error.value = true;
@@ -209,7 +212,9 @@ export class Paginator<
 	}
 
 	public async refresh(): Promise<void> {
+		const requestId = ++this.firstPageRequestId;
 		const apiRes = await this.fetchFirstPage();
+		if (requestId !== this.firstPageRequestId) return;
 
 		this.items.value = [];
 		this.aheadQueue = [];

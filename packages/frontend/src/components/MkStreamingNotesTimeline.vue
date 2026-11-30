@@ -7,7 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <component :is="prefer.s.enablePullToRefresh ? MkPullToRefresh : 'div'" :refresher="() => reloadTimeline()">
 	<MkLoading v-if="paginator.fetching.value"/>
 
-	<MkError v-else-if="paginator.error.value" @retry="reloadTimeline()"/>
+	<MkError v-else-if="paginator.error.value" @retry="prefer.s.disableStreamingTimeline ? reloadTimeline() : paginator.init()"/>
 
 	<div v-else-if="paginator.items.value.length === 0" key="_empty_">
 		<slot name="empty"><MkResult type="empty" :text="i18n.ts.noNotes"/></slot>
@@ -565,6 +565,12 @@ function notifyCooldown() {
 }
 
 async function reloadTimeline(): Promise<void> {
+	if (!prefer.s.disableStreamingTimeline) {
+		adInsertionCounter = 0;
+		await paginator.reload();
+		return;
+	}
+
 	if (refreshing || paginator.fetching.value) return;
 	if (Date.now() < refreshCooldownUntil) {
 		notifyCooldown();

@@ -1013,6 +1013,8 @@ async function post(ev?: PointerEvent) {
 
 		await postAsScheduled();
 		clear();
+		emit('posting');
+		emit('posted');
 		return;
 	}
 

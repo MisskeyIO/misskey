@@ -6,7 +6,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <template>
 <div
 	ref="rootEl"
-	:class="$style.root"
+	:class="[$style.root, { [$style.noAnimation]: !animation && !forceAnimation }]"
 >
 	<div
 		v-if="!blocked"
@@ -26,8 +26,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<div
 			:class="[$style.transformer, { [$style.transition]: enableTransition }]"
 			:style="{ transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})` }"
-			@transitionend.self="enableTransition = false"
-			@transitioncancel.self="enableTransition = false"
+			@transitionend.self="onTransformTransitionFinished"
+			@transitioncancel.self="onTransformTransitionFinished"
 		>
 			<div :class="[$style.contentWrapper, { [$style.hideForFallback]: hideForFallback }]">
 				<div
@@ -115,7 +115,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<div :class="$style.titleText">
 				<MkCondensedLine :minScale="0.5">{{ content.filename }}</MkCondensedLine>
 			</div>
-			<button class="_button" :class="$style.titleButton" @click="closeThis"><i class="ti ti-x"></i></button>
+			<button class="_button" :class="$style.titleButton" @click="closeThis()"><i class="ti ti-x"></i></button>
 		</div>
 	</div>
 
@@ -202,7 +202,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-	(ev: 'close'): void;
+	(ev: 'close', withAnimation: boolean): void;
 	(ev: 'horizontalSwipe', offset: number): void;
 	(ev: 'next'): void;
 	(ev: 'prev'): void;
@@ -223,6 +223,8 @@ const infoShowing = ref(false);
 const hide = ref(true);
 const isVideoPlaying = computed(() => videoControl.value?.isPlaying ?? false);
 const isVideoActuallyPlaying = computed(() => videoControl.value?.isActuallyPlaying ?? false);
+const animation = prefer.s.animation;
+const forceAnimation = ref(false);
 let canOpenAnimation = false;
 
 const videoAspectRatio = ref<number | null>(
@@ -330,7 +332,7 @@ function getScaleAndTranslationForSourceElement() {
 	});
 }
 
-if (props.content.sourceElement != null && props.activated) {
+if (animation && props.content.sourceElement != null && props.activated) {
 	const sourceTransform = getScaleAndTranslationForSourceElement();
 	if (sourceTransform != null) {
 		transform.value.scale = sourceTransform.scale;
@@ -340,7 +342,7 @@ if (props.content.sourceElement != null && props.activated) {
 	}
 }
 
-const hideForFallback = ref(!canOpenAnimation);
+const hideForFallback = ref(animation && !canOpenAnimation);
 
 const isZooming = ref(false);
 
@@ -380,7 +382,7 @@ function zoomInTo(x: number, y: number, factor = 1.1, withAnimation = false, cla
 	const newTranslationX = offsetX - (offsetX - transform.value.x) * factor;
 	const newTranslationY = offsetY - (offsetY - transform.value.y) * factor;
 
-	if (withAnimation) {
+	if (withAnimation && animation) {
 		enableTransition.value = true;
 	}
 
@@ -397,24 +399,33 @@ function zoomInTo(x: number, y: number, factor = 1.1, withAnimation = false, cla
 		};
 }
 
-function resetToNeutral() {
+function onTransformTransitionFinished() {
+	enableTransition.value = false;
+	forceAnimation.value = false;
+}
+
+function resetToNeutral(withAnimation = animation) {
 	if (rootEl.value == null) return;
 
 	isZooming.value = false;
 
-	enableTransition.value = true;
+	const isNeutral = transform.value.x === 0 && transform.value.y === 0 && transform.value.scale === 1;
+	enableTransition.value = withAnimation;
+	forceAnimation.value = withAnimation && !animation && !isNeutral;
 	rootEl.value.offsetHeight; // reflow
 	transform.value.scale = 1;
 	transform.value.x = 0;
 	transform.value.y = 0;
 }
 
-function closeThis() {
-	emit('close');
+function closeThis(withAnimation = animation) {
+	emit('close', withAnimation);
 
 	infoShowing.value = false;
 
-	if (rootEl.value == null) return;
+	if (rootEl.value == null || !withAnimation) return;
+
+	forceAnimation.value = !animation;
 
 	const sourceTransform = getScaleAndTranslationForSourceElement();
 	if (sourceTransform != null) {
@@ -465,7 +476,7 @@ function onZoomGestureEnd() {
 		return;
 	}
 
-	enableTransition.value = true;
+	enableTransition.value = animation;
 	transform.value = clampedTransform;
 }
 
@@ -675,11 +686,11 @@ function onPointerup(ev: PointerEvent) {
 			const shouldCloseByUpwardSwipe = totalSwipeY < -closeThreshold || (totalSwipeY < 0 && pointerVec.y < -MIN_VELOCITY_TO_SWIPE); // 上の方で離された、または上に向かって強めに弾かれた
 			const shouldCloseByDownwardSwipe = totalSwipeY > closeThreshold || (totalSwipeY > 0 && pointerVec.y > MIN_VELOCITY_TO_SWIPE); // 下の方で離された、または下に向かって強めに弾かれた
 			if (shouldCloseByUpwardSwipe || shouldCloseByDownwardSwipe) {
-				closeThis();
+				closeThis(true);
 				return;
 			}
 
-			resetToNeutral();
+			resetToNeutral(true);
 		} else if (isHorizontalSwiping) {
 			const shouldNext = totalSwipeX < -HORIZONTAL_SWIPE_DISTANCE_THRESHOLD || (totalSwipeX < 0 && pointerVec.x < -MIN_VELOCITY_TO_SWIPE); // 左の方で離された、または左に向かって強めに弾かれた
 			const shouldPrev = totalSwipeX > HORIZONTAL_SWIPE_DISTANCE_THRESHOLD || (totalSwipeX > 0 && pointerVec.x > MIN_VELOCITY_TO_SWIPE); // 右の方で離された、または右に向かって強めに弾かれた
@@ -729,7 +740,7 @@ function cancelPointerGesture() {
 	isHorizontalSwiping = false;
 	doubleTapDetector.reset();
 
-	if (wasVerticalSwiping) resetToNeutral();
+	if (wasVerticalSwiping) resetToNeutral(true);
 	if (wasHorizontalSwiping) emit('cancelHorizontalSwipe');
 }
 
@@ -773,7 +784,7 @@ function updateInertia(timeStamp: number) {
 
 watch(isZooming, () => {
 	pointerVec = { x: 0, y: 0 };
-	if (isZooming.value) {
+	if (isZooming.value && animation) {
 		rafHandle = window.requestAnimationFrame(updateInertia);
 	} else {
 		if (rafHandle != null) window.cancelAnimationFrame(rafHandle);
@@ -787,7 +798,7 @@ function animateFromSourceToNeutral() {
 	const sourceElement = props.content.sourceElement;
 	if (sourceElement == null || !props.activated) return;
 
-	enableTransition.value = true;
+	enableTransition.value = animation;
 	rootEl.value.offsetHeight; // reflow
 	transform.value.x = 0;
 	transform.value.y = 0;
@@ -1190,5 +1201,9 @@ defineExpose({
 	.mediaControl {
 		padding: 8px 12px;
 	}
+}
+
+.root.noAnimation * {
+	transition: none !important;
 }
 </style>

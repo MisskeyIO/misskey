@@ -49,10 +49,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 				<MkTextarea v-model="license" :mfmAutocomplete="true">
 					<template #label>{{ i18n.ts.license }}</template>
 				</MkTextarea>
-				<MkInput v-model="requestedBy" autocapitalize="off">
+				<MkInput v-model="requestedBy" autocapitalize="off" :disabled="!adminFieldsLoaded">
 					<template #label>{{ i18n.ts.request }}</template>
 				</MkInput>
-				<MkTextarea v-model="memo" :mfmAutocomplete="true">
+				<MkTextarea v-model="memo" :mfmAutocomplete="true" :disabled="!adminFieldsLoaded">
 					<template #label>{{ i18n.ts.memo }}</template>
 				</MkTextarea>
 				<MkKeyValue v-if="createdAt" oneline>
@@ -147,6 +147,7 @@ const isSensitive = ref(props.emoji ? props.emoji.isSensitive : false);
 const localOnly = ref(props.emoji ? props.emoji.localOnly : false);
 const requestedBy = ref(props.emoji?.requestedBy ?? '');
 const memo = ref(props.emoji?.memo ?? '');
+const adminFieldsLoaded = ref(props.emoji == null || 'memo' in props.emoji);
 const roleIdsThatCanBeUsedThisEmojiAsReaction = ref(props.emoji?.roleIdsThatCanBeUsedThisEmojiAsReaction ?? []);
 const rolesThatCanBeUsedThisEmojiAsReaction = ref<Misskey.entities.Role[]>([]);
 const roleIdsThatCanNotBeUsedThisEmojiAsReaction = ref(props.emoji?.roleIdsThatCanNotBeUsedThisEmojiAsReaction ?? []);
@@ -160,6 +161,20 @@ watch(roleIdsThatCanBeUsedThisEmojiAsReaction, async () => {
 watch(roleIdsThatCanNotBeUsedThisEmojiAsReaction, async () => {
 	rolesThatCanNotBeUsedThisEmojiAsReaction.value = (await Promise.all(roleIdsThatCanNotBeUsedThisEmojiAsReaction.value.map((id) => misskeyApi('admin/roles/show', { roleId: id }).catch(() => null)))).filter(x => x != null);
 }, { immediate: true });
+
+if (props.emoji != null && !adminFieldsLoaded.value) {
+	const target = props.emoji;
+	misskeyApi('admin/emoji/list', {
+		query: `:${target.name}:`,
+		limit: 1,
+	}).then((emojis) => {
+		const detailed = emojis.find(x => x.id === target.id);
+		if (detailed == null) return;
+		requestedBy.value = detailed.requestedBy ?? '';
+		memo.value = detailed.memo ?? '';
+		adminFieldsLoaded.value = true;
+	});
+}
 
 const imgUrl = computed(() => file.value ? file.value.url : props.emoji ? props.emoji.url : null);
 
@@ -203,8 +218,10 @@ async function done() {
 		license: license.value === '' ? null : license.value,
 		isSensitive: isSensitive.value,
 		localOnly: localOnly.value,
-		requestedBy: requestedBy.value,
-		memo: memo.value,
+		...(adminFieldsLoaded.value ? {
+			requestedBy: requestedBy.value,
+			memo: memo.value,
+		} : {}),
 		roleIdsThatCanBeUsedThisEmojiAsReaction: rolesThatCanBeUsedThisEmojiAsReaction.value.map(x => x.id),
 		roleIdsThatCanNotBeUsedThisEmojiAsReaction: rolesThatCanNotBeUsedThisEmojiAsReaction.value.map(x => x.id),
 		fileId: file.value ? file.value.id : undefined,
@@ -221,6 +238,10 @@ async function done() {
 			license: params.license,
 			isSensitive: params.isSensitive,
 			localOnly: params.localOnly,
+			...(adminFieldsLoaded.value ? {
+				requestedBy: params.requestedBy,
+				memo: params.memo,
+			} : {}),
 			roleIdsThatCanBeUsedThisEmojiAsReaction: params.roleIdsThatCanBeUsedThisEmojiAsReaction,
 		} satisfies Misskey.entities.EmojiDetailed;
 

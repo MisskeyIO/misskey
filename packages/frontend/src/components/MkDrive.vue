@@ -83,7 +83,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</div>
 			<MkButton v-if="foldersPaginator.canFetchOlder.value" :class="$style.loadMore" primary rounded @click="foldersPaginator.fetchOlder()">{{ i18n.ts.loadMore }}</MkButton>
 
-			<template v-if="shouldBeGroupedByDate">
+			<template v-if="showFiles && shouldBeGroupedByDate">
 				<MkStickyContainer v-for="(item, i) in filesTimeline" :key="`${item.date.getFullYear()}/${item.date.getMonth() + 1}`">
 					<template #header>
 						<div :class="$style.date">
@@ -114,7 +114,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				</MkStickyContainer>
 			</template>
 			<TransitionGroup
-				v-else
+				v-else-if="showFiles"
 				tag="div"
 				:enterActiveClass="prefer.s.animation ? $style.transition_files_enterActive : ''"
 				:leaveActiveClass="prefer.s.animation ? $style.transition_files_leaveActive : ''"
@@ -136,6 +136,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</TransitionGroup>
 
 			<MkButton
+				v-if="showFiles"
 				v-show="canFetchFiles"
 				v-appear="shouldEnableInfiniteScroll ? fetchMoreFiles : null"
 				:class="$style.loadMore"
@@ -146,7 +147,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				{{ i18n.ts.loadMore }}
 			</MkButton>
 
-			<div v-if="filesPaginator.items.value.length == 0 && foldersPaginator.items.value.length == 0 && !fetching" :class="$style.empty">
+			<div v-if="(!showFiles || filesPaginator.items.value.length == 0) && foldersPaginator.items.value.length == 0 && !fetching" :class="$style.empty">
 				<div v-if="draghover">{{ i18n.ts.dropHereToUpload }}</div>
 				<div v-if="!draghover && folder == null"><strong>{{ i18n.ts.emptyDrive }}</strong></div>
 				<div v-if="!draghover && folder != null">{{ i18n.ts.emptyFolder }}</div>
@@ -233,6 +234,7 @@ watch([selectedFolders, isRootSelected], () => {
 });
 
 const fetching = ref(true);
+const showFiles = computed(() => props.select !== 'folder');
 
 const sortModeSelect = ref<NonNullable<Misskey.entities.DriveFilesRequest['sort']>>('+createdAt');
 
@@ -279,7 +281,7 @@ async function initialize() {
 	await foldersPaginator.reload();
 	filesPaginator.initialDirection = sortModeSelect.value === '-createdAt' ? 'newer' : 'older';
 	filesPaginator.order.value = sortModeSelect.value === '-createdAt' ? 'oldest' : 'newest';
-	await filesPaginator.reload();
+	if (showFiles.value) await filesPaginator.reload();
 	fetching.value = false;
 }
 

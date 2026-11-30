@@ -8,6 +8,7 @@ import * as Redis from 'ioredis';
 import type { MiUser } from '@/models/User.js';
 import type { UserKeypairsRepository } from '@/models/_.js';
 import { RedisKVCache } from '@/misc/cache.js';
+import { tryNormalizeRsaPrivateKey } from '@/misc/rsa-signature.js';
 import type { MiUserKeypair } from '@/models/UserKeypair.js';
 import { DI } from '@/di-symbols.js';
 import { bindThis } from '@/decorators.js';
@@ -26,9 +27,21 @@ export class UserKeypairService implements OnApplicationShutdown {
 		this.cache = new RedisKVCache<MiUserKeypair>(this.redisClient, 'userKeypair', {
 			lifetime: 1000 * 60 * 60 * 24, // 24h
 			memoryCacheLifetime: 1000 * 60 * 60, // 1h
-			fetcher: (key) => this.userKeypairsRepository.findOneByOrFail({ userId: key }),
+			fetcher: async (key) => {
+				const keypair = await this.userKeypairsRepository.findOneByOrFail({ userId: key });
+				const normalized = tryNormalizeRsaPrivateKey(keypair.privateKey);
+				return normalized !== undefined && normalized !== keypair.privateKey
+					? { ...keypair, privateKey: normalized }
+					: keypair;
+			},
 			toRedisConverter: (value) => JSON.stringify(value),
-			fromRedisConverter: (value) => JSON.parse(value),
+			fromRedisConverter: (value) => {
+				const keypair: MiUserKeypair = JSON.parse(value);
+				const normalized = tryNormalizeRsaPrivateKey(keypair.privateKey);
+				return normalized !== undefined && normalized !== keypair.privateKey
+					? { ...keypair, privateKey: normalized }
+					: keypair;
+			},
 		});
 	}
 

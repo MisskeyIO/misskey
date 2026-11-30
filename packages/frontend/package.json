@@ -124,7 +124,7 @@
 		"eslint-plugin-storybook": "10.3.6",
 		"eslint-plugin-vue": "10.9.2",
 		"execa": "9.6.1",
-		"happy-dom": "20.10.6",
+		"happy-dom": "21.0.4",
 		"intersection-observer": "0.12.2",
 		"jsdom": "26.1.0",
 		"lightningcss": "1.32.0",

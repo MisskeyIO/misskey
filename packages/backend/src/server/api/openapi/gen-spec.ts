@@ -182,7 +182,7 @@ export function genOpenapiSpec(config: Config, includeSelfRef = false) {
 						},
 					},
 				},
-				...(endpoint.meta.limit ? {
+				...(endpoint.meta.limit || endpoint.meta.newestPageLimit ? {
 					'429': {
 						description: 'Too many requests',
 						content: {

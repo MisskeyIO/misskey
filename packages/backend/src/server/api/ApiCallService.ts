@@ -50,6 +50,20 @@ type PreparedFile = {
 	size: number;
 };
 
+type EndpointRateLimit = IEndpointMeta['limit'] & { key: NonNullable<string> };
+
+export function getEndpointRateLimits(ep: Pick<IEndpoint, 'name' | 'meta'>, data: Record<string, unknown> | null | undefined): EndpointRateLimit[] {
+	const limits: EndpointRateLimit[] = [];
+	if (ep.meta.limit) {
+		limits.push({ ...ep.meta.limit, key: ep.meta.limit.key ?? ep.name });
+	}
+	const isNewestPage = data?.untilId == null && data?.untilDate == null && data?.sinceId == null && data?.sinceDate == null;
+	if (ep.meta.newestPageLimit && isNewestPage) {
+		limits.push({ ...ep.meta.newestPageLimit, key: `${ep.name}:newest` });
+	}
+	return limits;
+}
+
 @Injectable()
 export class ApiCallService implements OnApplicationShutdown {
 	private logger: Logger;
@@ -371,7 +385,9 @@ export class ApiCallService implements OnApplicationShutdown {
 			header,
 			value,
 		}) => request.headers[header] === value) ?? false;
-		if (ep.meta.limit && !bypassRateLimit) {
+		const limits = getEndpointRateLimits(ep, data);
+
+		if (limits.length > 0 && !bypassRateLimit) {
 			let limitActor: string | null = null;
 			if (user) {
 				limitActor = user.id;
@@ -383,25 +399,20 @@ export class ApiCallService implements OnApplicationShutdown {
 				limitActor = getIpHash(request.ip);
 			}
 
-			const limit = Object.assign({}, ep.meta.limit);
-
-			if (limit.key == null) {
-				(limit as any).key = ep.name;
-			}
-
 			// TODO: 毎リクエスト計算するのもあれだしキャッシュしたい
 			const factor = user ? (await this.roleService.getUserPolicies(user.id)).rateLimitFactor : 1;
 
 			if (limitActor != null && factor > 0) {
-				// Rate limit
-				const rateLimit = await this.rateLimiterService.limit(limit as IEndpointMeta['limit'] & { key: NonNullable<string> }, limitActor, factor);
-				if (rateLimit != null) {
-					throw new ApiError({
-						message: 'Rate limit exceeded. Please try again later.',
-						code: 'RATE_LIMIT_EXCEEDED',
-						id: 'd5826d14-3982-4d2e-8011-b9e9f02499ef',
-						httpStatusCode: 429,
-					}, rateLimit.info);
+				for (const limit of limits) {
+					const rateLimit = await this.rateLimiterService.limit(limit, limitActor, factor);
+					if (rateLimit != null) {
+						throw new ApiError({
+							message: 'Rate limit exceeded. Please try again later.',
+							code: 'RATE_LIMIT_EXCEEDED',
+							id: 'd5826d14-3982-4d2e-8011-b9e9f02499ef',
+							httpStatusCode: 429,
+						}, rateLimit.info);
+					}
 				}
 			}
 		}

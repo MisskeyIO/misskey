@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import ms from 'ms';
 import { Inject, Injectable } from '@nestjs/common';
 import * as Redis from 'ioredis';
 import { Brackets } from 'typeorm';
@@ -19,6 +20,11 @@ import { ChannelMutingService } from '@/core/ChannelMutingService.js';
 import { ApiError } from '../../error.js';
 
 export const meta = {
+	newestPageLimit: {
+		duration: ms('1min'),
+		max: 12,
+	},
+
 	tags: ['antennas', 'account', 'notes'],
 
 	requireCredential: true,

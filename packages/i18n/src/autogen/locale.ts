@@ -5187,6 +5187,18 @@ export interface Locale extends ILocale {
      */
     "keepScreenOn": string;
     /**
+     * タイムラインのリアルタイム更新を無効にする
+     */
+    "disableStreamingTimeline": string;
+    /**
+     * 新しいノートは手動で更新したときに読み込みます。続けて更新すると、しばらく待つ必要があります。
+     */
+    "disableStreamingTimelineDescription": string;
+    /**
+     * 更新頻度が早すぎます！{sec}秒後にまた試してください！
+     */
+    "timelineRefreshCooldown": ParameterizedString<"sec">;
+    /**
      * このリンク先の所有者であることが確認されました
      */
     "verifiedLink": string;

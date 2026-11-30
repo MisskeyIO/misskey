@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import ms from 'ms';
 import { Inject, Injectable } from '@nestjs/common';
 import { Endpoint } from '@/server/api/endpoint-base.js';
 import type { ChannelsRepository, MiMeta, NotesRepository } from '@/models/_.js';
@@ -18,6 +19,11 @@ import { ApiError } from '../../error.js';
 import { Brackets } from 'typeorm';
 
 export const meta = {
+	newestPageLimit: {
+		duration: ms('1min'),
+		max: 12,
+	},
+
 	tags: ['notes', 'channels'],
 
 	requireCredential: false,

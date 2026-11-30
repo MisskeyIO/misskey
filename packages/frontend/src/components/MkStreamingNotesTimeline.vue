@@ -7,7 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <component :is="prefer.s.enablePullToRefresh ? MkPullToRefresh : 'div'" :refresher="() => reloadTimeline()">
 	<MkLoading v-if="paginator.fetching.value"/>
 
-	<MkError v-else-if="paginator.error.value" @retry="paginator.init()"/>
+	<MkError v-else-if="paginator.error.value" @retry="prefer.s.disableStreamingTimeline ? reloadTimeline() : paginator.init()"/>
 
 	<div v-else-if="paginator.items.value.length === 0" key="_empty_">
 		<slot name="empty"><MkResult type="empty" :text="i18n.ts.noNotes"/></slot>
@@ -76,6 +76,7 @@ import { instance } from '@/instance.js';
 import { prefer } from '@/preferences.js';
 import MkNote from '@/components/MkNote.vue';
 import { i18n } from '@/i18n.js';
+import * as os from '@/os.js';
 import { DI } from '@/di.js';
 import { useGlobalEvent } from '@/events.js';
 import { isSeparatorNeeded, getSeparatorInfo } from '@/utility/timeline-date-separate.js';
@@ -528,27 +529,74 @@ function disconnectChannel() {
 	}
 }
 
-connectChannel();
+if (!prefer.s.disableStreamingTimeline) {
+	connectChannel();
+}
 
 watch(() => [props.list, props.antenna, props.channel, props.role, props.withRenotes, props.dimension], () => {
+	if (prefer.s.disableStreamingTimeline) return;
 	disconnectChannel();
 	connectChannel();
 });
-watch(() => props.withSensitive, reloadTimeline);
+watch(() => props.withSensitive, () => {
+	adInsertionCounter = 0;
+	void paginator.reload();
+});
+
+const REFRESH_COOLDOWN_MS = 1000 * 10;
+const MAX_REFRESH_COOLDOWN_MS = 1000 * 60;
+let refreshCooldownUntil = 0;
+let refreshing = false;
+
+function getRateLimitCooldownMs(err: unknown): number {
+	if (typeof err !== 'object' || err == null) return REFRESH_COOLDOWN_MS;
+	const info = (err as { info?: { resetMs?: unknown } }).info;
+	if (info == null || typeof info.resetMs !== 'number') return REFRESH_COOLDOWN_MS;
+	return Math.min(Math.max(info.resetMs - Date.now(), 1000), MAX_REFRESH_COOLDOWN_MS);
+}
+
+function isRateLimitError(err: unknown): boolean {
+	return typeof err === 'object' && err != null && (err as { code?: unknown }).code === 'RATE_LIMIT_EXCEEDED';
+}
+
+function notifyCooldown() {
+	const waitMs = Math.max(refreshCooldownUntil - Date.now(), 0);
+	os.toast(i18n.tsx.timelineRefreshCooldown({ sec: Math.max(Math.ceil(waitMs / 1000), 1) }));
+}
+
+async function reloadTimeline(): Promise<void> {
+	if (!prefer.s.disableStreamingTimeline) {
+		adInsertionCounter = 0;
+		await paginator.reload();
+		return;
+	}
+
+	if (refreshing || paginator.fetching.value) return;
+	if (Date.now() < refreshCooldownUntil) {
+		notifyCooldown();
+		return;
+	}
+
+	refreshing = true;
+	try {
+		await paginator.refresh();
+		adInsertionCounter = 0;
+		refreshCooldownUntil = Date.now() + REFRESH_COOLDOWN_MS;
+	} catch (err) {
+		if (isRateLimitError(err)) {
+			refreshCooldownUntil = Date.now() + getRateLimitCooldownMs(err);
+			notifyCooldown();
+		} else {
+			os.toast(i18n.ts.somethingHappened);
+		}
+	} finally {
+		refreshing = false;
+	}
+}
 
 onUnmounted(() => {
 	disconnectChannel();
 });
-
-function reloadTimeline() {
-	return new Promise<void>((res) => {
-		adInsertionCounter = 0;
-
-		paginator.reload().then(() => {
-			res();
-		});
-	});
-}
 
 defineExpose({
 	reloadTimeline,

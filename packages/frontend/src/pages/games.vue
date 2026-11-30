@@ -18,7 +18,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				</MkA>
 			</div>
 		</div>
-		<MkPagination v-slot="{items}" :pagination="featuredPagination">
+		<MkPagination v-slot="{items}" :paginator="featuredPaginator">
 			<MkChannelPreview v-for="channel in items" :key="channel.id" class="_margin" :channel="channel"/>
 		</MkPagination>
 	</div>
@@ -26,19 +26,20 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
+import { markRaw } from 'vue';
 import { definePage } from '@/page.js';
 import MkPagination from '@/components/MkPagination.vue';
 import MkChannelPreview from '@/components/MkChannelPreview.vue';
+import { Paginator } from '@/utility/paginator.js';
 
 definePage(() => ({
 	title: 'Misskey Games',
 	icon: 'ti ti-device-gamepad',
 }));
 
-const featuredPagination = {
-	endpoint: 'channels/featured-games' as const,
+const featuredPaginator = markRaw(new Paginator('channels/featured-games', {
 	noPaging: true,
-};
+}));
 </script>
 
 <style module>

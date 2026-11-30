@@ -54,7 +54,7 @@ const notesPaginator = markRaw(new Paginator('users/notes', {
 		userId: props.user.id,
 		withRenotes: tab.value === 'all',
 		withReplies: tab.value === 'all',
-		withChannelNotes: tab.value === 'all',
+		withChannelNotes: true,
 		withFiles: tab.value === 'files',
 	})),
 }));

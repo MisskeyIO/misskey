@@ -7,10 +7,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 <!-- durationは子Itemコンポーネントがフェードイン/アウトするdurationと合わせる -->
 <Transition
 	:enterActiveClass="prefer.s.animation ? $style.transition_root_enterActive : ''"
-	:leaveActiveClass="prefer.s.animation ? $style.transition_root_leaveActive : ''"
+	:leaveActiveClass="leaveAnimation ? $style.transition_root_leaveActive : ''"
 	:enterFromClass="prefer.s.animation ? $style.transition_root_enterFrom : ''"
-	:leaveToClass="prefer.s.animation ? $style.transition_root_leaveTo : ''"
-	:duration="{ enter: prefer.s.animation ? openAnimDuration : 0, leave: prefer.s.animation ? closeAnimDuration : 0 }"
+	:leaveToClass="leaveAnimation ? $style.transition_root_leaveTo : ''"
+	:duration="{ enter: prefer.s.animation ? openAnimDuration : 0, leave: leaveAnimation ? closeAnimDuration : 0 }"
 	appear
 	@afterLeave="onAfterLeave"
 >
@@ -99,6 +99,7 @@ const closeAnimDuration = 200;
 const slideAnimDuration = 300;
 const zIndex = os.claimZIndex('high');
 const showing = ref(true);
+const leaveAnimation = ref(prefer.s.animation);
 const screenWidth = ref(window.innerWidth);
 const contentsOffset = ref(currentIndex.value * -window.innerWidth);
 const enableSlideTransition = ref(false);
@@ -136,7 +137,8 @@ function scrollToCurrentIndex() {
 }
 
 /** ギャラリーそのものを閉じるための内部処理（閉じる処理を書く場合は `close` か、item内では `closeThis` を使う） */
-function closeGallery() {
+function closeGallery(withAnimation = prefer.s.animation) {
+	leaveAnimation.value = withAnimation;
 	showing.value = false;
 	if (window.location.hash === '#pswp') {
 		window.history.back();
@@ -179,8 +181,8 @@ function onPrev() {
 	scrollToCurrentIndex();
 }
 
-function onItemClose() {
-	closeGallery();
+function onItemClose(withAnimation: boolean) {
+	closeGallery(withAnimation);
 }
 
 function onAfterLeave() {

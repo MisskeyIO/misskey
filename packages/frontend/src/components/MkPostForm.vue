@@ -38,7 +38,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				<span v-else><i class="ti ti-rocket-off"></i></span>
 			</button>
 			<button ref="otherSettingsButton" v-tooltip="i18n.ts.other" class="_button" :class="$style.headerRightItem" @click="showOtherSettings"><i class="ti ti-dots"></i></button>
-			<button ref="submitButtonEl" v-click-anime class="_button" :class="$style.submit" :disabled="!canPost" data-testid="post-form-submit" @click="post">
+			<button ref="submitButtonEl" v-click-anime class="_button" :class="$style.submit" :disabled="!canPost" :aria-label="submitText" data-testid="post-form-submit" @click="post">
 				<div :class="$style.submitInner">
 					<template v-if="posted"></template>
 					<template v-else-if="posting"><MkEllipsis/></template>
@@ -47,7 +47,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 							{{ submitText }}
 						</span>
 					</template>
-					<i style="margin-left: 6px;" :class="submitIcon"></i>
+					<i :class="[submitIcon, $style.submitButtonIcon]"></i>
 				</div>
 			</button>
 		</div>
@@ -1752,6 +1752,10 @@ defineExpose({
 	justify-content: center;
 }
 
+.submitButtonIcon {
+	margin-left: 6px;
+}
+
 .headerRightItem {
 	margin: 0;
 	padding: 8px;
@@ -2025,11 +2029,17 @@ html[data-color-scheme=light] .preview {
 
 @container (max-width: 375px) {
 	.submitInner {
-		min-width: 20px;
+		min-width: 34px;
+		height: 34px;
+		padding: 0;
 	}
 
 	.submitButtonText {
 		display: none;
+	}
+
+	.submitButtonIcon {
+		margin-left: 0;
 	}
 }
 

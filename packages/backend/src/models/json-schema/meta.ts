@@ -444,7 +444,7 @@ export const packedMetaClientOptionsSchema = {
 	properties: {
 		entrancePageStyle: {
 			type: 'string',
-			enum: ['classic', 'simple'],
+			enum: ['classic', 'simple', 'special'],
 			optional: false, nullable: false,
 		},
 		showTimelineForVisitor: {

@@ -46,6 +46,7 @@ onMounted(() => {
 	misskeyApi('users/notes', {
 		userId: props.user.id,
 		withFiles: true,
+		withChannelNotes: true,
 		limit: 15,
 	}).then(fetchedNotes => {
 		notes.value = fetchedNotes;

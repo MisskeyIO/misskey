@@ -31,6 +31,7 @@ const paginator = markRaw(new Paginator('users/notes', {
 	computedParams: computed(() => ({
 		userId: props.user.id,
 		withFiles: true,
+		withChannelNotes: true,
 	})),
 }));
 </script>

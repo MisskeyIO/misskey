@@ -177,14 +177,7 @@ export class FileServerProxyHandler {
 
 		const rawUrl = request.params.url;
 		if (!rawUrl) return undefined;
-		const urlPart = this.getPathUrlPart(request);
-
-		let url: string;
-		try {
-			url = decodeURIComponent(urlPart);
-		} catch {
-			throw new StatusError('Invalid proxy URL', 400, 'Invalid proxy URL');
-		}
+		const url = this.getPathUrlPart(request);
 		if (/^https?:\/\//i.test(url)) return url;
 		return `https://${url}`;
 	}

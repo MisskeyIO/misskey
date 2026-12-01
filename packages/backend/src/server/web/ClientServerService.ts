@@ -459,8 +459,8 @@ export class ClientServerService {
 		// Manifest
 		fastify.get('/manifest.json', async (request, reply) => await this.manifestHandler(reply));
 
-		fastify.get('/embed.js', async (request, reply) => {
-			reply.code(404);
+		fastify.get('/embed.js', (_request, reply) => {
+			reply.code(404).send();
 		});
 
 		fastify.get('/robots.txt', async (request, reply) => {
@@ -987,8 +987,8 @@ export class ClientServerService {
 		});
 		//#endregion
 
-		fastify.get('/embed/*', async (request, reply) => {
-			reply.code(404);
+		fastify.get('/embed/*', (_request, reply) => {
+			reply.code(404).send();
 		});
 
 		fastify.get('/_info_card_', async (request, reply) => {

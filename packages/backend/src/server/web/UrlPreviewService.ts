@@ -4,7 +4,6 @@
  */
 
 import { Inject, Injectable, OnApplicationShutdown } from '@nestjs/common';
-import RE2 from 're2';
 import type { SummalyResult } from '@misskey-dev/summaly';
 import { DI } from '@/di-symbols.js';
 import type { Config } from '@/config.js';
@@ -13,6 +12,7 @@ import type Logger from '@/logger.js';
 import { appendQuery, omitHttps, query } from '@/misc/prelude/url.js';
 import { deepClone } from '@/misc/clone.js';
 import { MemoryKVCache } from '@/misc/cache.js';
+import { testRe2 } from '@/misc/re2-cache.js';
 import { LoggerService } from '@/core/LoggerService.js';
 import { UtilityService } from '@/core/UtilityService.js';
 import { bindThis } from '@/decorators.js';
@@ -125,7 +125,7 @@ export class UrlPreviewService implements OnApplicationShutdown {
 					return words.every(keyword => summary.url.includes(keyword));
 				}
 				try {
-					return new RE2(regexp[1], regexp[2]).test(summary.url);
+					return testRe2(regexp[1], regexp[2], summary.url);
 				} catch (err) {
 					// This should never happen due to input sanitisation.
 					return false;

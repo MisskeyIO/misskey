@@ -157,49 +157,52 @@ export class NoteEntityService implements OnModuleInit {
 
 	@bindThis
 	public async shouldHideNote(packedNote: Packed<'Note'>, meId: MiUser['id'] | null): Promise<boolean> {
+		const decision = this.getHideDecision(packedNote, meId);
+		if (decision != null || meId == null) return decision ?? true;
+
+		return !(await this.followingsRepository.existsBy({ followerId: meId, followeeId: packedNote.userId }));
+	}
+
+	@bindThis
+	public async shouldHideNotes(
+		packedNotes: Packed<'Note'>[],
+		meId: MiUser['id'] | null,
+		knownFollowings?: Readonly<Record<string, unknown>>,
+	): Promise<boolean[]> {
+		const followeeIds = new Set<MiUser['id']>();
+		const decisions = packedNotes.map(note => {
+			const decision = this.getHideDecision(note, meId);
+			if (decision != null) return decision;
+			if (knownFollowings != null) return !Object.hasOwn(knownFollowings, note.userId);
+			followeeIds.add(note.userId);
+			return undefined;
+		});
+
+		if (meId == null || followeeIds.size === 0) return decisions.map(decision => decision ?? true);
+
+		const followings = await this.followingsRepository.createQueryBuilder('following')
+			.select('following.followeeId', 'followeeId')
+			.where({ followerId: meId, followeeId: In([...followeeIds]) })
+			.getRawMany<{ followeeId: MiUser['id'] }>();
+		const followed = new Set(followings.map(following => following.followeeId));
+		return decisions.map((decision, i) => decision ?? !followed.has(packedNotes[i].userId));
+	}
+
+	// undefined means the decision requires a follow relationship from the viewer to the author.
+	private getHideDecision(packedNote: Packed<'Note'>, meId: MiUser['id'] | null): boolean | undefined {
 		if (meId === packedNote.userId) return false;
-		// TODO: isVisibleForMe を使うようにしても良さそう(型違うけど)
 
-		if (packedNote.user.requireSigninToViewContents && meId == null) {
-			return true;
-		}
+		if (packedNote.user.requireSigninToViewContents && meId == null) return true;
+		if (shouldHideNoteByTime(packedNote.user.makeNotesHiddenBefore, packedNote.createdAt)) return true;
 
-		const hiddenBefore = packedNote.user.makeNotesHiddenBefore;
-		if (shouldHideNoteByTime(hiddenBefore, packedNote.createdAt)) {
-			return true;
-		}
-
-		// visibility が specified かつ自分が指定されていなかったら非表示
 		if (packedNote.visibility === 'specified') {
-			if (meId == null) {
-				return true;
-			} else {
-				// 指定されているかどうか
-				const specified = packedNote.visibleUserIds!.some(id => meId === id);
-
-				if (!specified) {
-					return true;
-				}
-			}
+			return meId == null || !packedNote.visibleUserIds!.includes(meId);
 		}
 
-		// visibility が followers かつ自分が投稿者のフォロワーでなかったら非表示
 		if (packedNote.visibility === 'followers') {
-			if (meId == null) {
-				return true;
-			} else if (packedNote.reply && (meId === packedNote.reply.userId)) {
-				// 自分の投稿に対するリプライ
-				return false;
-			} else if (packedNote.mentions && packedNote.mentions.some(id => meId === id)) {
-				// 自分へのメンション
-				return false;
-			} else {
-				// フォロワーかどうか
-				const followings = await this.cacheService.userFollowingsCache.fetch(meId);
-				if (!Object.hasOwn(followings, packedNote.userId)) {
-					return true;
-				}
-			}
+			if (meId == null) return true;
+			if (packedNote.reply?.userId === meId || packedNote.mentions?.includes(meId)) return false;
+			return undefined;
 		}
 
 		return false;
@@ -657,8 +660,9 @@ export class NoteEntityService implements OnModuleInit {
 		const packedUsers = await this.userEntityService.packMany(users, me)
 			.then(users => new Map(users.map(u => [u.id, u])));
 
-		return (await Promise.allSettled(notes.map(n => this.pack(n, me, {
+		const packed = (await Promise.allSettled(notes.map(n => this.pack(n, me, {
 			...options,
+			skipHide: true,
 			_hint_: {
 				bufferedReactions,
 				myReactions: myReactionsMap,
@@ -668,6 +672,22 @@ export class NoteEntityService implements OnModuleInit {
 		}))))
 			.filter(result => result.status === 'fulfilled')
 			.map(result => (result as PromiseFulfilledResult<Packed<'Note'>>).value);
+
+		if (!options?.skipHide) {
+			// Include replies and renotes loaded during packing, after visibility conversion.
+			const packedNotes = [...packed];
+			for (const note of packedNotes) {
+				if (note.reply) packedNotes.push(note.reply);
+				if (note.renote) packedNotes.push(note.renote);
+			}
+
+			const shouldHide = await this.shouldHideNotes(packedNotes, meId);
+			for (const [i, note] of packedNotes.entries()) {
+				if (shouldHide[i]) this.hideNote(note);
+			}
+		}
+
+		return packed;
 	}
 
 	@bindThis

@@ -56,3 +56,9 @@ export async function fetchInstance(force = false, signal?: AbortSignal): Promis
 
 	return instance;
 }
+
+export type ClientOptions = {
+	entrancePageStyle: 'classic' | 'simple' | 'special';
+	showTimelineForVisitor: boolean;
+	showActivitiesForVisitor: boolean;
+};

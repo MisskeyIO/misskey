@@ -15,9 +15,9 @@ import type { TelemetryAdapter, TelemetryCaptureMessageOptions } from './adapter
  */
 const adapters: TelemetryAdapter[] = [];
 
-export async function initTelemetry(config: Config): Promise<void> {
+export async function initTelemetry(config: Pick<Config, 'sentryForBackend'>): Promise<void> {
 	if (config.sentryForBackend) {
-		const adapter = await SentryTelemetryAdapter.create(config.sentryForBackend);
+		const adapter: TelemetryAdapter = await SentryTelemetryAdapter.create(config.sentryForBackend);
 		adapters.push(adapter);
 		// Telemetryの初期化後に登録し、初期化前のBootstrapログは従来どおり出力する。
 		setLogTraceContextProvider(() => adapter.getActiveTraceContext?.());
@@ -40,6 +40,23 @@ export function startSpan<T>(name: string, fn: () => T): T {
 	// 将来複数adapterを登録する場合でも同じ処理を入れ子にラップし、呼び出し側のAPIは1回のstartSpanに保つ。
 	const wrapped = adapters.reduceRight<() => T>(
 		(inner, adapter) => () => adapter.startSpan(name, inner),
+		fn,
+	);
+	return wrapped();
+}
+
+export function runWithoutActiveSpan<T>(fn: () => T): T {
+	if (adapters.length === 0) return fn();
+	if (adapters.length === 1) {
+		const adapter = adapters[0];
+		return adapter.runWithoutActiveSpan ? adapter.runWithoutActiveSpan(fn) : fn();
+	}
+
+	const wrapped = adapters.reduceRight<() => T>(
+		(inner, adapter) => {
+			const run = adapter.runWithoutActiveSpan?.bind(adapter);
+			return run ? () => run(inner) : inner;
+		},
 		fn,
 	);
 	return wrapped();

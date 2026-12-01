@@ -4,6 +4,7 @@
  */
 
 import { MetricsTime } from 'bullmq';
+import { withDetachedRedisConnector } from '@/misc/redis-client.js';
 import type { RedisOptionsSource } from '@/config.js';
 import type * as Bull from 'bullmq';
 import type { RedisOptions } from 'ioredis';
@@ -29,7 +30,7 @@ export function baseQueueOptions(config: RedisOptions & RedisOptionsSource, queu
 	const name = formatQueueName(config, queueName);
 	return {
 		...queueOptions,
-		connection: {
+		connection: withDetachedRedisConnector({
 			...config,
 			maxRetriesPerRequest: null,
 			keyPrefix: undefined,
@@ -40,7 +41,7 @@ export function baseQueueOptions(config: RedisOptions & RedisOptionsSource, queu
 				) return 2;
 				return 1;
 			},
-		},
+		}),
 		prefix: config.prefix ? `{${config.prefix}:queue:${name}}` : `{queue:${name}}`,
 	};
 }

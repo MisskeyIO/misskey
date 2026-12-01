@@ -6,7 +6,6 @@
 import { URL, domainToASCII } from 'node:url';
 import { isIP } from 'node:net';
 import psl from 'psl';
-import RE2 from 're2';
 import semver from 'semver';
 import { Inject, Injectable } from '@nestjs/common';
 import { DI } from '@/di-symbols.js';
@@ -15,6 +14,7 @@ import { MiMeta, SoftwareSuspension } from '@/models/Meta.js';
 import { MiInstance } from '@/models/Instance.js';
 import { bindThis } from '@/decorators.js';
 import { isPslError } from '@/misc/psl.js';
+import { testRe2 } from '@/misc/re2-cache.js';
 import type { IObject } from '@/core/activitypub/type.js';
 
 @Injectable()
@@ -88,8 +88,7 @@ export class UtilityService {
 			if (!regexp) return filter === text;
 
 			try {
-				// TODO: RE2インスタンスをキャッシュ
-				return new RE2(regexp[1], regexp[2]).test(text);
+				return testRe2(regexp[1], regexp[2], text);
 			} catch (err) {
 				// This should never happen due to input sanitization.
 				return false;
@@ -111,8 +110,7 @@ export class UtilityService {
 			}
 
 			try {
-				// TODO: RE2インスタンスをキャッシュ
-				return new RE2(regexp[1], regexp[2]).test(text);
+				return testRe2(regexp[1], regexp[2], text);
 			} catch (err) {
 				// This should never happen due to input sanitization.
 				return false;

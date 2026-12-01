@@ -30,7 +30,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 						:ref="(comp) => { items.set(i, comp as InstanceType<typeof XItem>); }"
 						:content="content"
 						:activated="activatedIndexes.has(i)"
+						:sensitiveRevealed="sensitiveRevealed"
 						@close="onItemClose"
+						@revealSensitive="sensitiveRevealed = true"
 						@horizontalSwipe="onHorizontalSwipe"
 						@prev="onPrev"
 						@next="onNext"
@@ -71,6 +73,7 @@ const rootEl = useTemplateRef('rootEl');
 const activatedIndexes = ref(new Set<number>());
 const items = new Map<number, InstanceType<typeof XItem> | null>();
 const currentIndex = ref(props.defaultIndex ?? 0);
+const sensitiveRevealed = ref(props.contents.some(content => content.file?.isSensitive && content.initiallyRevealed));
 
 watch(currentIndex, (newIndex, oldIndex) => {
 	activatedIndexes.value.add(newIndex);

@@ -5,7 +5,7 @@
 
 import * as crypto from 'node:crypto';
 import { Injectable } from '@nestjs/common';
-import { HttpRequestService } from '@/core/HttpRequestService.js';
+import { discardResponseBody, HttpRequestService } from '@/core/HttpRequestService.js';
 import { signRsaSha256 } from '@/misc/rsa-signature.js';
 import { bindThis } from '@/decorators.js';
 import { IdentifiableError } from '@/misc/identifiable-error.js';
@@ -221,6 +221,7 @@ export class JsonLd {
 			},
 		).then(res => {
 			if (!res.ok) {
+				discardResponseBody(res);
 				throw new Error(`${res.status} ${res.statusText}`);
 			} else {
 				return res.json();

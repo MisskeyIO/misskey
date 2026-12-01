@@ -144,7 +144,7 @@
 		"storybook-addon-misskey-theme": "github:misskey-dev/storybook-addon-misskey-theme",
 		"tsx": "4.23.0",
 		"typescript": "6.0.2",
-		"vite": "8.1.4",
+		"vite": "8.1.6",
 		"vite-plugin-glsl": "1.6.0",
 		"vite-plugin-turbosnap": "1.0.3",
 		"vitest": "4.1.10",

@@ -95,6 +95,49 @@ describe('telemetry-registry', () => {
 		expect(adapterStartSpan).toHaveBeenCalledWith('test', fn);
 	});
 
+	test('runWithoutActiveSpan calls the callback once when no adapter is registered', async () => {
+		const { runWithoutActiveSpan } = await import('@/core/telemetry/telemetry-registry.js');
+		const value = { result: true };
+		const fn = vi.fn(() => value);
+		expect(runWithoutActiveSpan(fn)).toBe(value);
+		expect(fn).toHaveBeenCalledOnce();
+	});
+
+	test.each([false, true])('runWithoutActiveSpan unwinds nested adapters (callback throws: %s)', async throws => {
+		const { initTelemetry, runWithoutActiveSpan } = await import('@/core/telemetry/telemetry-registry.js');
+		const order: string[] = [];
+		const adapter = (name: string) => ({
+			runWithoutActiveSpan<T>(fn: () => T): T {
+				order.push(`${name}:enter`);
+				try {
+					return fn();
+				} finally {
+					order.push(`${name}:exit`);
+				}
+			},
+		});
+		mocks.sentryCreate.mockResolvedValueOnce(adapter('outer')).mockResolvedValueOnce({}).mockResolvedValueOnce(adapter('inner'));
+
+		const sentryForBackend = { options: {}, enableNodeProfiling: false };
+		await initTelemetry(config({ sentryForBackend }));
+		await initTelemetry(config({ sentryForBackend }));
+		await initTelemetry(config({ sentryForBackend }));
+
+		const value = { result: true };
+		const error = new Error('callback failed');
+		const run = () => runWithoutActiveSpan(() => {
+			order.push('callback');
+			if (throws) throw error;
+			return value;
+		});
+		if (throws) {
+			expect(run).toThrow(expect.toSatisfy((thrown: unknown) => thrown === error));
+		} else {
+			expect(run()).toBe(value);
+		}
+		expect(order).toEqual(['outer:enter', 'inner:enter', 'callback', 'inner:exit', 'outer:exit']);
+	});
+
 	test('shutdownTelemetry waits for all registered adapters even when one rejects', async () => {
 		const { initTelemetry, shutdownTelemetry } = await import('@/core/telemetry/telemetry-registry.js');
 		const firstShutdown = vi.fn().mockRejectedValue(new Error('first failed'));

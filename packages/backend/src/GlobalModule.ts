@@ -15,6 +15,7 @@ import { Config, loadConfig } from './config.js';
 import { createPostgresDataSource } from './postgres.js';
 import { RepositoryModule } from './models/RepositoryModule.js';
 import { allSettled } from './misc/promise-tracker.js';
+import { createRedisClient } from './misc/redis-client.js';
 import { GlobalEvents } from './core/GlobalEventService.js';
 import type { Provider, OnApplicationShutdown } from '@nestjs/common';
 
@@ -83,7 +84,7 @@ const $opensearch: Provider = {
 const $redis: Provider = {
 	provide: DI.redis,
 	useFactory: (config: Config) => {
-		const redis = new Redis.Redis({
+		const redis = createRedisClient({
 			...config.redis,
 			reconnectOnError: (err: Error) => {
 				if ( err.message.includes('READONLY')
@@ -121,7 +122,7 @@ const $redis: Provider = {
 const $redisForPub: Provider = {
 	provide: DI.redisForPub,
 	useFactory: (config: Config) => {
-		const redis = new Redis.Redis({
+		const redis = createRedisClient({
 			...config.redisForPubsub,
 			reconnectOnError: (err: Error) => {
 				if ( err.message.includes('READONLY')
@@ -139,7 +140,7 @@ const $redisForPub: Provider = {
 const $redisForSub: Provider = {
 	provide: DI.redisForSub,
 	useFactory: (config: Config) => {
-		const redis = new Redis.Redis({
+		const redis = createRedisClient({
 			...config.redisForPubsub,
 			reconnectOnError: (err: Error) => {
 				if ( err.message.includes('READONLY')
@@ -158,7 +159,7 @@ const $redisForSub: Provider = {
 const $redisForTimelines: Provider = {
 	provide: DI.redisForTimelines,
 	useFactory: (config: Config) => {
-		const redis = new Redis.Redis({
+		const redis = createRedisClient({
 			...config.redisForTimelines,
 			reconnectOnError: (err: Error) => {
 				if ( err.message.includes('READONLY')
@@ -196,7 +197,7 @@ const $redisForTimelines: Provider = {
 const $redisForReactions: Provider = {
 	provide: DI.redisForReactions,
 	useFactory: (config: Config) => {
-		const redis = new Redis.Redis({
+		const redis = createRedisClient({
 			...config.redisForReactions,
 			reconnectOnError: (err: Error) => {
 				if ( err.message.includes('READONLY')

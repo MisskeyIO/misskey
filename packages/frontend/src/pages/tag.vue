@@ -4,7 +4,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 -->
 
 <template>
-<PageWithHeader v-model:tab="tab" :actions="headerActions" :tabs="headerTabs">
+<PageWithHeader v-model:tab="tab" :tabs="headerTabs">
 	<div class="_spacer" style="--MI_SPACER-w: 800px;">
 		<MkNotesTimeline :paginator="paginator"/>
 	</div>
@@ -20,7 +20,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <script lang="ts" setup>
 import { computed, markRaw, ref } from 'vue';
-import type { PageHeaderItem } from '@/types/page-header.js';
 import MkNotesTimeline from '@/components/MkNotesTimeline.vue';
 import MkButton from '@/components/MkButton.vue';
 import { definePage } from '@/page.js';
@@ -28,7 +27,6 @@ import { i18n } from '@/i18n.js';
 import { $i } from '@/i.js';
 import { store } from '@/store.js';
 import * as os from '@/os.js';
-import { genEmbedCode } from '@/utility/get-embed-code.js';
 import { Paginator } from '@/utility/paginator.js';
 
 const tab = ref('all');
@@ -54,36 +52,6 @@ async function post() {
 	store.set('postFormWithHashtags', false);
 	paginator.reload();
 }
-
-const headerActions = computed<PageHeaderItem[]>(() => [{
-	icon: 'ti ti-dots',
-	text: i18n.ts.more,
-	handler: (ev) => {
-		os.popupMenu([{
-			text: i18n.ts.embed,
-			icon: 'ti ti-code',
-			action: () => {
-				genEmbedCode('tags', props.tag);
-			},
-		}], ev.currentTarget ?? ev.target);
-	},
-}]);
-
-// computed(() => [
-// 	{
-// 	icon: 'ti ti-dots',
-// 	label: i18n.ts.more,
-// 	handler: (ev: MouseEvent) => {
-// 		os.popupMenu([{
-// 			text: i18n.ts.embed,
-// 			icon: 'ti ti-code',
-// 			action: () => {
-// 				genEmbedCode('tags', props.tag);
-// 			},
-// 		}], ev.currentTarget ?? ev.target);
-// 	},
-// }
-// 	]);
 
 const headerTabs = computed(() => [{
 	key: 'all',

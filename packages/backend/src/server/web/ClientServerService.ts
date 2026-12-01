@@ -74,7 +74,6 @@ import { GalleryPostPage } from './views/gallery-post.js';
 import { ChannelPage } from './views/channel.js';
 import { ReversiGamePage } from './views/reversi-game.js';
 import { AnnouncementPage } from './views/announcement.js';
-import { BaseEmbed } from './views/base-embed.js';
 import { InfoCardPage } from './views/info-card.js';
 import { BiosPage } from './views/bios.js';
 import { CliPage } from './views/cli.js';
@@ -92,7 +91,6 @@ export class ClientServerService {
 	private readonly fluentEmojiDir: string;
 	private readonly twemojiDir: string;
 	private readonly frontendViteOut: string;
-	private readonly frontendEmbedViteOut: string;
 
 	constructor(
 		@Inject(DI.config)
@@ -167,7 +165,6 @@ export class ClientServerService {
 		this.fluentEmojiDir = resolve(backendRootdir, 'node_modules/@misskey-dev/emoji-assets/built/fluent-emoji');
 		this.twemojiDir = resolve(backendRootdir, 'node_modules/@misskey-dev/emoji-assets/built/twemoji');
 		this.frontendViteOut = resolve(this.config.rootDir, 'built/_frontend_vite_');
-		this.frontendEmbedViteOut = resolve(this.config.rootDir, 'built/_frontend_embed_vite_');
 	}
 
 	@bindThis
@@ -333,13 +330,6 @@ export class ClientServerService {
 					immutable: true,
 					decorateReply: false,
 				});
-				fastify.register(fastifyStatic, {
-					root: this.frontendEmbedViteOut,
-					prefix: '/embed_vite/',
-					maxAge: ms('30 days'),
-					immutable: true,
-					decorateReply: false,
-				});
 				fastify.addHook('onRequest', handleRequestRedirectToOmitSearch);
 				done();
 			});
@@ -352,13 +342,6 @@ export class ClientServerService {
 				upstream: urlOriginWithoutPort + ':' + port,
 				prefix: '/vite',
 				rewritePrefix: '/vite',
-			});
-
-			const embedPort = (process.env.EMBED_VITE_PORT ?? '5174');
-			fastify.register(fastifyProxy, {
-				upstream: urlOriginWithoutPort + ':' + embedPort,
-				prefix: '/embed_vite',
-				rewritePrefix: '/embed_vite',
 			});
 		}
 		//#endregion
@@ -476,11 +459,8 @@ export class ClientServerService {
 		// Manifest
 		fastify.get('/manifest.json', async (request, reply) => await this.manifestHandler(reply));
 
-		// Embed Javascript
-		fastify.get('/embed.js', async (request, reply) => {
-			return await reply.sendFile('/embed.js', this.staticAssets, {
-				maxAge: ms('1 day'),
-			});
+		fastify.get('/embed.js', (_request, reply) => {
+			reply.code(404).send();
 		});
 
 		fastify.get('/robots.txt', async (request, reply) => {
@@ -1007,88 +987,8 @@ export class ClientServerService {
 		});
 		//#endregion
 
-		//#region embed pages
-		fastify.get<{ Params: { user: string; } }>('/embed/user-timeline/:user', async (request, reply) => {
-			reply.removeHeader('X-Frame-Options');
-
-			const user = await this.usersRepository.findOneBy({
-				id: request.params.user,
-			});
-
-			if (user == null) return;
-			if (user.host != null) return;
-
-			const _user = await this.userEntityService.pack(user, null);
-
-			reply.header('Cache-Control', 'public, max-age=3600');
-			return await HtmlTemplateService.replyHtml(reply, BaseEmbed({
-				title: this.meta.name ?? 'Misskey',
-				...(await this.htmlTemplateService.getCommonData()),
-				embedCtxJson: htmlSafeJsonStringify({
-					user: _user,
-				}),
-			}));
-		});
-
-		fastify.get<{ Params: { note: string; } }>('/embed/notes/:note', async (request, reply) => {
-			reply.removeHeader('X-Frame-Options');
-
-			const note = await this.notesRepository.findOne({
-				where: {
-					id: request.params.note,
-				},
-				relations: {
-					user: true,
-					reply: true,
-					renote: true,
-				},
-			});
-
-			if (note == null) return;
-			if (['specified', 'followers'].includes(note.visibility)) return;
-			if (note.userHost != null) return;
-
-			const _note = await this.noteEntityService.pack(note, null, { detail: true });
-
-			reply.header('Cache-Control', 'public, max-age=3600');
-			return await HtmlTemplateService.replyHtml(reply, BaseEmbed({
-				title: this.meta.name ?? 'Misskey',
-				...(await this.htmlTemplateService.getCommonData()),
-				embedCtxJson: htmlSafeJsonStringify({
-					note: _note,
-				}),
-			}));
-		});
-
-		fastify.get<{ Params: { clip: string; } }>('/embed/clips/:clip', async (request, reply) => {
-			reply.removeHeader('X-Frame-Options');
-
-			const clip = await this.clipsRepository.findOneBy({
-				id: request.params.clip,
-			});
-
-			if (clip == null) return;
-
-			const _clip = await this.clipEntityService.pack(clip, null);
-
-			reply.header('Cache-Control', 'public, max-age=3600');
-			return await HtmlTemplateService.replyHtml(reply, BaseEmbed({
-				title: this.meta.name ?? 'Misskey',
-				...(await this.htmlTemplateService.getCommonData()),
-				embedCtxJson: htmlSafeJsonStringify({
-					clip: _clip,
-				}),
-			}));
-		});
-
-		fastify.get('/embed/*', async (request, reply) => {
-			reply.removeHeader('X-Frame-Options');
-
-			reply.header('Cache-Control', 'public, max-age=3600');
-			return await HtmlTemplateService.replyHtml(reply, BaseEmbed({
-				title: this.meta.name ?? 'Misskey',
-				...(await this.htmlTemplateService.getCommonData()),
-			}));
+		fastify.get('/embed/*', (_request, reply) => {
+			reply.code(404).send();
 		});
 
 		fastify.get('/_info_card_', async (request, reply) => {

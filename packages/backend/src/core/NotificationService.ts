@@ -254,10 +254,31 @@ export class NotificationService implements OnApplicationShutdown {
 		this.#shutdownController.abort();
 	}
 
-	private toXListId(id: string): string {
+	private toXListId(id: string, sequenceBits = 64): string {
 		const { date, additional } = this.idService.parseFull(id);
 		// Redis Stream sequenceはunit64制約があるため、収まらない場合は下位64bitを取る
-		return date.toString() + '-' + BigInt.asUintN(64, additional).toString();
+		return date.toString() + '-' + BigInt.asUintN(sequenceBits, additional).toString();
+	}
+
+	private async resolvePaginationCursor(key: string, id: string): Promise<string> {
+		const current = this.toXListId(id);
+		const legacy = this.toXListId(id, 24);
+		const normalizedId = id.toLowerCase();
+
+		// Older notification streams used 24 bits for the sequence. Match the payload
+		// as different notification IDs can map to the same legacy Stream ID.
+		const candidates = await Promise.all([...new Set([current, legacy])].map(streamId =>
+			this.redisClient.xrange(key, streamId, streamId)));
+		for (const entries of candidates) {
+			if (entries.length === 0) continue;
+			const [streamId, fields] = entries[0];
+			if ((JSON.parse(fields[1]) as MiNotification).id.toLowerCase() === normalizedId) {
+				return streamId;
+			}
+		}
+
+		// Date-based cursors and IDs outside the retained stream use the computed bound.
+		return current;
 	}
 
 	@bindThis
@@ -278,23 +299,27 @@ export class NotificationService implements OnApplicationShutdown {
 			excludeTypes?: (MiNotification['type'] | string)[],
 		},
 	): Promise<MiNotification[]> {
-		let sinceTime = sinceId ? this.toXListId(sinceId) : null;
-		let untilTime = untilId ? this.toXListId(untilId) : null;
+		const key = `notificationTimeline:${userId}`;
+		let [sinceTime, untilTime] = await Promise.all([
+			sinceId ? this.resolvePaginationCursor(key, sinceId) : null,
+			untilId ? this.resolvePaginationCursor(key, untilId) : null,
+		]);
+		const forward = sinceTime != null && untilTime == null;
 
 		let notifications: MiNotification[];
 		for (; ;) {
 			let notificationsRes: [id: string, fields: string[]][];
 
 			// sinceidのみの場合は古い順、そうでない場合は新しい順。 QueryService.makePaginationQueryも参照
-			if (sinceTime && !untilTime) {
+			if (forward) {
 				notificationsRes = await this.redisClient.xrange(
-					`notificationTimeline:${userId}`,
+					key,
 					'(' + sinceTime,
 					'+',
 					'COUNT', limit);
 			} else {
 				notificationsRes = await this.redisClient.xrevrange(
-					`notificationTimeline:${userId}`,
+					key,
 					untilTime ? '(' + untilTime : '+',
 					sinceTime ? '(' + sinceTime : '-',
 					'COUNT', limit);
@@ -318,7 +343,7 @@ export class NotificationService implements OnApplicationShutdown {
 			}
 
 			// フィルタしたことで通知が0件になった場合、次のページを取得する
-			if (sinceId && !untilId) {
+			if (forward) {
 				sinceTime = notificationsRes[notificationsRes.length - 1][0];
 			} else {
 				untilTime = notificationsRes[notificationsRes.length - 1][0];

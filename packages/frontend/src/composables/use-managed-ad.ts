@@ -403,21 +403,21 @@ export function sendImpressionBeacon(event: ImpressionEventBody): void {
 	} catch {
 		// keepalive fetch へフォールバック
 	}
-	let req: Promise<Response>;
-	try {
-		req = globalThis.fetch(url, {
-			method: 'POST',
-			body,
-			keepalive: true,
-			mode: 'same-origin',
-			credentials: 'omit',
-			cache: 'no-store',
-			headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-		});
-	} catch {
-		return;
-	}
-	void req.catch(() => {});
+	void (async () => {
+		try {
+			await globalThis.fetch(url, {
+				method: 'POST',
+				body,
+				keepalive: true,
+				mode: 'same-origin',
+				credentials: 'omit',
+				cache: 'no-store',
+				headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+			});
+		} catch {
+			// 再送しない
+		}
+	})();
 }
 
 // ---- タブ内で全枠が共有する状態 ----
@@ -754,7 +754,7 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 
 	function onView(entries: IntersectionObserverEntry[]): void {
 		const entry = entries.at(-1);
-		if (entry == null || entry.target !== img) return;
+		if (img == null || entry?.target !== img) return;
 		inView = entry.isIntersecting;
 		void evaluate();
 	}

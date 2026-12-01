@@ -462,7 +462,7 @@ describe('managed-ad-history', () => {
 		vi.stubGlobal('navigator', { locks: { request } });
 		const action = vi.fn(() => true);
 
-		expect(withAdvertiserHistoryLock(action)).toBe(true);
+		await expect(withAdvertiserHistoryLock(action)).resolves.toBe(true);
 		await expect(withAdvertiserHistoryLock(action)).resolves.toBe(true);
 		action.mockImplementationOnce(() => { throw error; });
 		await expect(withAdvertiserHistoryLock(action)).rejects.toThrow(error);

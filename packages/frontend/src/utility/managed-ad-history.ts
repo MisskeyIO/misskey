@@ -102,30 +102,32 @@ export function resetManagedAdHistoryForTest(): void {
 	lastTouch = -Infinity;
 }
 
-export function withAdvertiserHistoryLock<T>(action: () => T, signal?: AbortSignal): T | Promise<T> {
-	signal?.throwIfAborted();
-	const locks = globalThis.navigator?.locks;
-	if (!locks) return action();
-
+async function requestAdvertiserHistoryLock<T>(
+	locks: LockManager,
+	action: () => T,
+	signal?: AbortSignal,
+): Promise<T> {
 	let started = false;
 	const run = () => {
 		signal?.throwIfAborted();
 		started = true;
 		return action();
 	};
-	let lockPromise: Promise<T>;
 	try {
-		lockPromise = signal
+		return await (signal
 			? locks.request(STORAGE_KEY, { signal }, run)
-			: locks.request(STORAGE_KEY, run);
+			: locks.request(STORAGE_KEY, run));
 	} catch (error) {
-		if (started) throw error;
-		return run();
-	}
-	return lockPromise.catch((error: unknown) => {
 		if (started || signal?.aborted) throw error;
 		return run();
-	});
+	}
+}
+
+export function withAdvertiserHistoryLock<T>(action: () => T, signal?: AbortSignal): T | Promise<T> {
+	signal?.throwIfAborted();
+	const locks = globalThis.navigator?.locks;
+	if (!locks) return action();
+	return requestAdvertiserHistoryLock(locks, action, signal);
 }
 
 function orgHistory(hist: History, now: number) {

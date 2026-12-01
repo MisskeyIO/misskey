@@ -193,13 +193,13 @@ export class SAMLIdentifyProviderService {
 
 		fastify.all<{
 			Params: { serviceId: string };
-			Querystring?: { SAMLRequest?: string; RelayState?: string, prompt?: string };
+			Querystring?: { SAMLRequest?: string; RelayState?: string; SigAlg?: string; Signature?: string; prompt?: string };
 			Body?: { SAMLRequest?: string; RelayState?: string, prompt?: string };
 		}>('/:serviceId', async (request, reply) => {
 			const serviceId = request.params.serviceId;
 			const binding = request.query?.SAMLRequest ? 'redirect' : 'post';
 			const samlRequest = request.query?.SAMLRequest ?? request.body?.SAMLRequest;
-			const relayState = request.query?.RelayState ?? request.body?.RelayState;
+			const relayState = request.query?.RelayState ?? (binding === 'post' ? request.body?.RelayState : undefined);
 			const prompt = request.query?.prompt ?? request.body?.prompt ?? 'consent';
 
 			const ssoServiceProvider = await this.singleSignOnServiceProviderRepository.findOneBy({ id: serviceId, type: 'saml', privateKey: Not(IsNull()) });
@@ -239,7 +239,20 @@ export class SAMLIdentifyProviderService {
 			});
 
 			try {
-				const parsed = await idp.parseLoginRequest(sp, binding, { query: request.query, body: request.body });
+				const samlHttpRequest: Parameters<typeof idp.parseLoginRequest>[2] = { query: request.query, body: request.body };
+				if (binding === 'redirect') {
+					const signedValues = [request.query?.SAMLRequest, relayState, request.query?.SigAlg, request.query?.Signature];
+					if (signedValues.some(Array.isArray)) throw new Error('Duplicate SAML HTTP-Redirect parameters');
+
+					const rawQuery = (request.raw.url ?? request.url).match(/^[^?#]*\?([^#]*)/)?.[1] ?? '';
+					const rawFields = rawQuery.split('&');
+					const signedFields = ['SAMLRequest', ...(relayState === undefined ? [] : ['RelayState']), 'SigAlg'];
+					// Use the original encoding in SAML signature order, excluding Signature and unrelated parameters.
+					samlHttpRequest.octetString = signedFields
+						.map(name => rawFields.find(field => field.startsWith(`${name}=`)) ?? '')
+						.join('&');
+				}
+				const parsed = await idp.parseLoginRequest(sp, binding, samlHttpRequest);
 				this.#logger.info('Parsed SAML request', { saml: parsed });
 
 				const transactionId = randomUUID();

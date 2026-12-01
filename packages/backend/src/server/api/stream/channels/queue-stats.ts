@@ -18,6 +18,7 @@ export class QueueStatsChannel extends Channel {
 	public readonly chName = 'queueStats';
 	public static shouldShare = true;
 	public static requireCredential = false as const;
+	private pendingLogListeners = new Set<{ event: string; listener: (statsLog: JsonObject) => void }>();
 
 	constructor(
 		@Inject(REQUEST)
@@ -45,9 +46,18 @@ export class QueueStatsChannel extends Channel {
 				if (!isJsonObject(body)) return;
 				if (typeof body.id !== 'string') return;
 				if (typeof body.length !== 'number') return;
-				ev.once(`queueStatsLog:${body.id}`, statsLog => {
-					this.send('statsLog', statsLog);
-				});
+				{
+					const event = `queueStatsLog:${body.id}`;
+					const entry = {
+						event,
+						listener: (statsLog: JsonObject) => {
+							this.pendingLogListeners.delete(entry);
+							this.send('statsLog', statsLog);
+						},
+					};
+					this.pendingLogListeners.add(entry);
+					ev.once(event, entry.listener);
+				}
 				ev.emit('requestQueueStatsLog', {
 					id: body.id,
 					length: body.length,
@@ -59,5 +69,9 @@ export class QueueStatsChannel extends Channel {
 	@bindThis
 	public dispose() {
 		ev.removeListener('queueStats', this.onStats);
+		for (const entry of this.pendingLogListeners) {
+			ev.removeListener(entry.event, entry.listener);
+		}
+		this.pendingLogListeners.clear();
 	}
 }

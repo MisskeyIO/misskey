@@ -116,21 +116,17 @@ SPDX-License-Identifier: AGPL-3.0-only
 							<MkButton inline primary @click="saveMutualLinks"><i class="ti ti-check"></i> {{ i18n.ts.save }}</MkButton>
 						</div>
 
-						<Sortable
+						<MkDraggable
 							v-model="mutualLinkSections"
-							class="_gaps_s"
-							itemKey="id"
-							:animation="150"
-							:handle="'.' + $style.dragItemHandle"
-							@start="e => e.item.classList.add('active')"
-							@end="e => e.item.classList.remove('active')"
+							direction="vertical"
+							withGaps
+							manualDragStart
+							canNest
 						>
-							<template #item="{ element: sectionElement, index: sectionIndex }">
+							<template #default="{ item: sectionElement, index: sectionIndex, dragStart: sectionDragStart }">
 								<div :class="$style.mutualLinkSectionRoot">
-									<button v-if="!mutualLinkSectionEditMode" class="_button" :class="$style.dragItemHandle" tabindex="-1"><i class="ti ti-menu"></i></button>
-
-									{{ sectionElement.length }}
-									<button v-if="mutualLinkSectionEditMode" :disabled="sectionElement.length <= 1" class="_button" :class="$style.dragItemRemove" @click="deleteMutualLinkSection(sectionIndex)"><i class="ti ti-x"></i></button>
+									<button v-if="!mutualLinkSectionEditMode" class="_button" :class="$style.dragItemHandle" tabindex="-1" :draggable="true" @dragstart.stop="sectionDragStart"><i class="ti ti-menu"></i></button>
+									<button v-if="mutualLinkSectionEditMode" class="_button" :class="$style.dragItemRemove" @click="deleteMutualLinkSection(sectionElement.id)"><i class="ti ti-x"></i></button>
 									<FormSlot :style="{flexGrow: 1}">
 										<MkFolder>
 											<template #label>{{ sectionElement.name || i18n.ts._profile.sectionNameNone }}</template>
@@ -139,22 +135,19 @@ SPDX-License-Identifier: AGPL-3.0-only
 												<MkInfo v-if="sectionIndex >= $i.policies.mutualLinkSectionLimit" warn><Mfm :text="i18n.tsx._profile.policyDisplayLimitExceeded({ max: $i.policies.mutualLinkSectionLimit })"/></MkInfo>
 												<MkInput v-if="sectionElement.name !== null" v-model="sectionElement.name" :placeholder="i18n.ts._profile.sectionName" :max="32"></MkInput>
 												<MkSwitch v-model="sectionElement.none" @update:modelValue="()=>{ sectionElement.none ? sectionElement.name = null : sectionElement.name = 'New Section' }">{{ i18n.ts._profile.sectionNameNoneDescription }}</MkSwitch>
-												<MkButton inline style="margin-right: 8px;" @click="addMutualLinks(sectionIndex)"><i class="ti ti-plus"></i> {{ i18n.ts._profile.addMutualLink }}</MkButton>
+												<MkButton inline style="margin-right: 8px;" @click="addMutualLinks(sectionElement)"><i class="ti ti-plus"></i> {{ i18n.ts._profile.addMutualLink }}</MkButton>
 											</div>
 
-											<Sortable
+											<MkDraggable
 												v-model="sectionElement.mutualLinks"
-												class="_gaps_s"
-												itemKey="id"
-												:animation="150"
-												:handle="'.' + $style.dragItemHandle"
-												@start="e => e.item.classList.add('active')"
-												@end="e => e.item.classList.remove('active')"
+												direction="vertical"
+												withGaps
+												manualDragStart
 											>
-												<template #item="{ element: linkElement, index: linkIndex }">
+												<template #default="{ item: linkElement, index: linkIndex, dragStart: linkDragStart }">
 													<div :class="$style.mutualLinkRoot">
-														<button v-if="!mutualLinkSectionEditMode" class="_button" :class="$style.dragItemHandle" tabindex="-1"><i class="ti ti-menu"></i></button>
-														<button v-if="mutualLinkSectionEditMode" class="_button" :class="$style.dragItemRemove" @click="deleteMutualLink(sectionIndex,linkIndex)"><i class="ti ti-x"></i></button>
+														<button v-if="!mutualLinkSectionEditMode" class="_button" :class="$style.dragItemHandle" tabindex="-1" :draggable="true" @dragstart.stop="linkDragStart"><i class="ti ti-menu"></i></button>
+														<button v-if="mutualLinkSectionEditMode" class="_button" :class="$style.dragItemRemove" @click="deleteMutualLink(sectionElement, linkElement.id)"><i class="ti ti-x"></i></button>
 
 														<div class="_gaps_s" :style="{flex: 1}">
 															<MkInfo v-if="linkIndex >= $i.policies.mutualLinkLimit" warn><Mfm :text="i18n.tsx._profile.policyDisplayLimitExceeded({ max: $i.policies.mutualLinkLimit })"/></MkInfo>
@@ -166,16 +159,16 @@ SPDX-License-Identifier: AGPL-3.0-only
 															</MkInput>
 															<span>{{ i18n.ts._profile.mutualLinksBanner }}</span>
 															<img :class="$style.mutualLinkImg" :src="linkElement.imgSrc">
-															<MkButton class="_button" @click="changeMutualLinkFile(sectionIndex, linkIndex)">{{ i18n.ts.selectFile }}</MkButton>
+															<MkButton class="_button" @click="changeMutualLinkFile(linkElement)">{{ i18n.ts.selectFile }}</MkButton>
 														</div>
 													</div>
 												</template>
-											</Sortable>
+											</MkDraggable>
 										</MkFolder>
 									</FormSlot>
 								</div>
 							</template>
-						</Sortable>
+						</MkDraggable>
 					</div>
 				</MkFolder>
 
@@ -243,7 +236,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue';
+import { computed, reactive, ref, watch } from 'vue';
 import * as Misskey from 'misskey-js';
 import MkButton from '@/components/MkButton.vue';
 import MkInput from '@/components/MkInput.vue';
@@ -268,7 +261,6 @@ import { genId } from '@/utility/id.js';
 
 const $i = ensureSignin();
 
-const Sortable = defineAsyncComponent(() => import('vuedraggable').then(x => x.default));
 const reactionAcceptance = store.model('reactionAcceptance');
 
 function assertVaildLang(lang: string | null): lang is keyof typeof langmap {
@@ -292,7 +284,33 @@ watch(() => profile, () => {
 	deep: true,
 });
 
-const mutualLinkSections = ref($i.mutualLinkSections.map(section => ({ ...section, id: genId(), none: !section.name })) ?? []);
+type MutualLinkEditItem = {
+	id: string;
+	url: string;
+	fileId: string;
+	imgSrc: string;
+	description: string | null;
+};
+
+type MutualLinkSectionEditItem = {
+	id: string;
+	name: string | null;
+	none: boolean;
+	mutualLinks: MutualLinkEditItem[];
+};
+
+const mutualLinkSections = ref<MutualLinkSectionEditItem[]>($i.mutualLinkSections.map(section => ({
+	id: genId(),
+	name: section.name,
+	none: !section.name,
+	mutualLinks: section.mutualLinks.map(link => ({
+		id: genId(),
+		url: link.url,
+		fileId: link.fileId,
+		imgSrc: link.imgSrc,
+		description: link.description,
+	})),
+})));
 const fields = ref($i.fields.map(field => ({ id: genId(), name: field.name, value: field.value })) ?? []);
 const fieldEditMode = ref(false);
 const mutualLinkSectionEditMode = ref(false);
@@ -305,8 +323,8 @@ function addField() {
 	});
 }
 
-function addMutualLinks(index:number) {
-	mutualLinkSections.value[index].mutualLinks.push({
+function addMutualLinks(section: MutualLinkSectionEditItem) {
+	section.mutualLinks.push({
 		id: genId(),
 		fileId: '',
 		url: '',
@@ -332,12 +350,12 @@ function deleteField(itemId: string) {
 	fields.value = fields.value.filter(f => f.id !== itemId);
 }
 
-function deleteMutualLinkSection(index: number) {
-	mutualLinkSections.value.splice(index, 1);
+function deleteMutualLinkSection(sectionId: string) {
+	mutualLinkSections.value = mutualLinkSections.value.filter(s => s.id !== sectionId);
 }
 
-function deleteMutualLink(sectionIndex:number, index: number) {
-	mutualLinkSections.value[sectionIndex].mutualLinks.splice(index, 1);
+function deleteMutualLink(section: MutualLinkSectionEditItem, linkId: string) {
+	section.mutualLinks = section.mutualLinks.filter(l => l.id !== linkId);
 }
 
 function saveFields() {
@@ -348,7 +366,14 @@ function saveFields() {
 
 function saveMutualLinks() {
 	os.apiWithDialog('i/update', {
-		mutualLinkSections: mutualLinkSections.value,
+		mutualLinkSections: mutualLinkSections.value.map(section => ({
+			name: section.none ? null : section.name,
+			mutualLinks: section.mutualLinks.map(link => ({
+				url: link.url,
+				fileId: link.fileId,
+				description: link.description,
+			})),
+		})),
 	});
 }
 
@@ -384,11 +409,11 @@ function save() {
 	}
 }
 
-async function changeMutualLinkFile(sectionIndex: number, linkIndex: number) {
+async function changeMutualLinkFile(link: MutualLinkEditItem) {
 	const [file] = await chooseDriveFile({ multiple: false });
 	if (!file) return;
-	mutualLinkSections.value[sectionIndex].mutualLinks[linkIndex].imgSrc = file.url;
-	mutualLinkSections.value[sectionIndex].mutualLinks[linkIndex].fileId = file.id;
+	link.imgSrc = file.url;
+	link.fileId = file.id;
 }
 
 function changeAvatar(ev) {

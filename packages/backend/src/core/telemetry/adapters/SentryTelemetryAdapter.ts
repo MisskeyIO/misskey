@@ -104,6 +104,11 @@ export class SentryTelemetryAdapter implements TelemetryAdapter {
 		return this.Sentry.startSpan({ name }, fn);
 	}
 
+	public runWithoutActiveSpan<T>(fn: () => T): T {
+		if (this.Sentry.getActiveSpan() == null) return fn();
+		return this.Sentry.withActiveSpan(null, fn);
+	}
+
 	public async shutdown(): Promise<void> {
 		// timeout未指定だとtransportのflushが詰まった際にプロセス終了を妨げるため、上限時間を設ける。
 		await this.Sentry.close(DEFAULT_SHUTDOWN_TIMEOUT);

@@ -217,11 +217,16 @@ export function getUserMenu(user: Misskey.entities.UserDetailed, router: Router 
 			icon: 'ti ti-search',
 			text: i18n.ts.searchThisUsersNotes,
 			action: () => {
+				const query: { username: string; host?: string } = {
+					username: user.username,
+				};
+
+				if (user.host != null) {
+					query.host = user.host;
+				}
+
 				router.push('/search', {
-					query: {
-						username: user.username,
-						host: user.host ?? undefined,
-					},
+					query,
 				});
 			},
 		});

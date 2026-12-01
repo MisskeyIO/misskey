@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/vue';
-import { defineComponent, h, nextTick } from 'vue';
+import { defineComponent, h, KeepAlive, nextTick, ref } from 'vue';
 import {
 	advertiserHints,
 	recordAdvertiserDisplay,
@@ -92,9 +92,11 @@ vi.mock('@/instance.js', () => ({
 vi.mock('@/i.js', () => ({
 	get $i() { return hostState.account; },
 }));
-vi.mock('@/preferences.js', () => ({
-	prefer: { s: hostState.preferences },
-}));
+vi.mock('@/preferences.js', async () => {
+	const { reactive } = await import('vue');
+	hostState.preferences = reactive(hostState.preferences);
+	return { prefer: { s: hostState.preferences } };
+});
 vi.mock('@/store.js', () => ({
 	store: {
 		s: {
@@ -114,9 +116,9 @@ vi.mock('@/utility/usage-report.js', () => ({
 vi.mock('@/utility/sensitive-content-consent.js', async () => {
 	const { ref } = await import('vue');
 	const consentRef = ref<boolean | null>(true);
-	Object.defineProperty(consentRef, 'value', {
-		get: () => hostState.sensitiveConsent,
-		set: (v: boolean | null) => { hostState.sensitiveConsent = v; },
+	Object.defineProperty(hostState, 'sensitiveConsent', {
+		get: () => consentRef.value,
+		set: (v: boolean | null) => { consentRef.value = v; },
 	});
 	return {
 		sensitiveContentConsent: consentRef,
@@ -205,6 +207,7 @@ function makeJsonResponse(body: unknown, status = 200): Response {
 
 const originalFetch = globalThis.fetch;
 const originalNavigator = globalThis.navigator;
+const originalLocation = globalThis.location;
 const originalIO = globalThis.IntersectionObserver;
 
 function installMemoryLocalStorage() {
@@ -222,6 +225,7 @@ beforeEach(() => {
 	resetManagedAdStateForTest();
 	resetManagedAdHistoryForTest();
 	hostState.origin = SITE;
+	vi.stubGlobal('location', new URL(SITE));
 	hostState.account = { id: 'me', policies: { canHideAds: false } };
 	hostState.preferences.forceShowAds = false;
 	hostState.preferences.displayOfSensitiveAds = 'hidden';
@@ -229,14 +233,16 @@ beforeEach(() => {
 	hostState.sensitiveConsent = true;
 	hostState.usageReport.mockClear();
 	hostState.osSuccess.mockClear();
-	hostState.requestConsent.mockClear();
+	hostState.requestConsent.mockReset().mockResolvedValue(true);
 });
 
 afterEach(() => {
 	cleanup();
+	vi.restoreAllMocks();
 	vi.useRealTimers();
 	vi.stubGlobal('fetch', originalFetch);
 	vi.stubGlobal('navigator', originalNavigator);
+	vi.stubGlobal('location', originalLocation);
 	vi.stubGlobal('IntersectionObserver', originalIO);
 });
 
@@ -382,6 +388,20 @@ describe('managed-ad contract & validator', () => {
 		);
 	});
 
+	test('ignores synchronous and asynchronous beacon fetch failures', async () => {
+		vi.stubGlobal('navigator', {});
+		const fetchSpy = vi.fn<typeof globalThis.fetch>()
+			.mockImplementationOnce(() => { throw new Error('sync'); })
+			.mockRejectedValueOnce(new Error('async'));
+		vi.stubGlobal('fetch', fetchSpy);
+		const event = { v: 1, t: TOKEN } as const;
+
+		expect(() => sendImpressionBeacon(event)).not.toThrow();
+		sendImpressionBeacon(event);
+		await Promise.resolve();
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
+	});
+
 	test('helper guards enforce MkA bypass and policy bypass', () => {
 		expect(isMkAdSelf({ url: CLICK_URL }, SITE, true)).toBe(false);
 		expect(isMkAdSelf({ url: `${SITE}/notes/1` }, SITE, false)).toBe(true);
@@ -432,6 +452,21 @@ describe('managed-ad-history', () => {
 			withAdvertiserHistoryLock(() => recordAdvertiserDisplay(org(3), adId(4), NOW)),
 		]);
 		expect(request).toHaveBeenCalledTimes(2);
+	});
+	test('retries without a Web Lock only when the callback never ran', async () => {
+		const error = new Error('unavailable');
+		const request = vi.fn()
+			.mockImplementationOnce(() => { throw error; })
+			.mockRejectedValueOnce(error)
+			.mockImplementationOnce(async (_name, callback) => callback());
+		vi.stubGlobal('navigator', { locks: { request } });
+		const action = vi.fn(() => true);
+
+		expect(withAdvertiserHistoryLock(action)).toBe(true);
+		await expect(withAdvertiserHistoryLock(action)).resolves.toBe(true);
+		action.mockImplementationOnce(() => { throw error; });
+		await expect(withAdvertiserHistoryLock(action)).rejects.toThrow(error);
+		expect(action).toHaveBeenCalledTimes(3);
 	});
 });
 
@@ -508,6 +543,267 @@ describe('MkAd.vue integration', () => {
 			i: 'legacy-ad-1',
 			a: 'v',
 		}));
+	});
+
+	test.each([
+		['404', () => Promise.resolve(new Response('Not found', { status: 404 }))],
+		['HTML', () => Promise.resolve(new Response('<!doctype html>', { headers: { 'Content-Type': 'text/html' } }))],
+		['5xx', () => Promise.resolve(new Response('Unavailable', { status: 503 }))],
+		['network error', () => Promise.reject(new TypeError('offline'))],
+	] as const)('uses legacy ads on %s from the edge', async (_case, fetcher) => {
+		const ios = installControllableIO();
+		vi.stubGlobal('fetch', vi.fn(fetcher));
+		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+
+		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
+
+		await waitFor(() => expect(container.querySelector('a[data-mka="true"]')).toBeTruthy());
+		expect(hostState.usageReport).toHaveBeenCalledTimes(1);
+	});
+
+	test('uses legacy ads immediately at a different browser origin even with a canonical misskey.io URL', () => {
+		vi.stubGlobal('location', new URL('https://misskey.example'));
+		const ios = installControllableIO();
+		const fetchSpy = vi.fn();
+		vi.stubGlobal('fetch', fetchSpy);
+		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+
+		expect(container.querySelector('a[data-mka="true"]')?.getAttribute('data-to')).toBe('/about');
+		expect(ios).toHaveLength(0);
+		expect(fetchSpy).not.toHaveBeenCalled();
+		expect(hostState.usageReport).toHaveBeenCalledTimes(1);
+	});
+
+	test('falls back when advertiser history locks delay the serve request', async () => {
+		vi.useFakeTimers();
+		const ios = installControllableIO();
+		const request = vi.fn((_name: string, { signal }: LockOptions) => new Promise((_resolve, reject) => {
+			signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+		}));
+		vi.stubGlobal('navigator', { locks: { request } });
+		const fetchSpy = vi.fn();
+		vi.stubGlobal('fetch', fetchSpy);
+		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+
+		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
+		await vi.advanceTimersByTimeAsync(1500);
+
+		expect(request.mock.calls[0][1].signal?.aborted).toBe(true);
+		expect(fetchSpy).not.toHaveBeenCalled();
+		expect(container.querySelector('a[data-mka="true"]')).toBeTruthy();
+	});
+
+	test('falls back when an in-flight serve request times out', async () => {
+		vi.useFakeTimers();
+		const ios = installControllableIO();
+		const fetchSpy = vi.fn<typeof globalThis.fetch>(() => new Promise(() => {}));
+		vi.stubGlobal('fetch', fetchSpy);
+		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+
+		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
+		await vi.advanceTimersByTimeAsync(1500);
+
+		expect(fetchSpy.mock.calls[0][1]?.signal?.aborted).toBe(true);
+		expect(container.querySelector('a[data-mka="true"]')).toBeTruthy();
+	});
+
+	test('replaces the expired ad with legacy when retryAfterSec prevents refresh', async () => {
+		vi.useFakeTimers();
+		const ios = installControllableIO();
+		const fetchSpy = vi.fn(async () => makeJsonResponse({ ...VALID_MANAGED, ttlSec: 30, retryAfterSec: 60 }));
+		vi.stubGlobal('fetch', fetchSpy);
+		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+
+		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
+		await vi.advanceTimersByTimeAsync(25_000);
+		const slot = container.firstElementChild!;
+		const proximity = ios.find(io => io.elements.has(slot))!;
+		proximity.trigger(slot, false);
+		proximity.trigger(slot, true);
+		await nextTick();
+
+		expect(container.querySelector('a[data-mka="true"]')).toBeTruthy();
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(hostState.usageReport).toHaveBeenCalledTimes(1);
+	});
+
+	test('tracks the replacement image once its latest intersection is visible', async () => {
+		vi.useFakeTimers();
+		const ios = installControllableIO();
+		const sendBeacon = vi.fn(() => true);
+		vi.stubGlobal('navigator', { sendBeacon });
+		const imageUrl = IMAGE_URL.replace('a'.repeat(64), 'b'.repeat(64));
+		const fetchSpy = vi.fn()
+			.mockResolvedValueOnce(makeJsonResponse({ ...VALID_MANAGED, ttlSec: 30 }))
+			.mockResolvedValueOnce(makeJsonResponse({
+				...VALID_MANAGED,
+				ad: { ...VALID_AD, id: 'm1123456789abcdef', imageUrl },
+			}));
+		vi.stubGlobal('fetch', fetchSpy);
+		const { container } = render(MkAd);
+
+		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
+		await vi.advanceTimersByTimeAsync(25_000);
+		const img = container.querySelector('img')!;
+		Object.defineProperty(img, 'currentSrc', { value: IMAGE_URL, configurable: true });
+		const slot = container.firstElementChild!;
+		const proximity = ios.find(io => io.elements.has(slot))!;
+		proximity.trigger(slot, false);
+		proximity.trigger(slot, true);
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(container.querySelector('img')).toBe(img);
+		expect(img.src).toBe(imageUrl);
+		Object.defineProperty(img, 'currentSrc', { value: imageUrl, configurable: true });
+		Object.defineProperty(img, 'complete', { value: true, configurable: true });
+		Object.defineProperty(img, 'naturalWidth', { value: 1200, configurable: true });
+		img.dispatchEvent(new Event('load'));
+		const viewIO = ios.find(io => io.elements.has(img))!;
+		const entries = [
+			{ target: img, isIntersecting: true },
+			{ target: img, isIntersecting: false },
+		] as IntersectionObserverEntry[];
+		viewIO.callback(entries, viewIO as unknown as IntersectionObserver);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sendBeacon).not.toHaveBeenCalled();
+
+		viewIO.trigger(img, true);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(sendBeacon).toHaveBeenCalledTimes(1);
+		expect(viewIO.disconnect).toHaveBeenCalled();
+	});
+
+	test('aborts on KeepAlive deactivation and removes shared activity listeners until reactivation', async () => {
+		const ios = installControllableIO();
+		const addListener = vi.spyOn(document, 'addEventListener');
+		const removeListener = vi.spyOn(document, 'removeEventListener');
+		const fetchSpy = vi.fn<typeof globalThis.fetch>(() => new Promise(() => {}));
+		vi.stubGlobal('fetch', fetchSpy);
+		const show = ref(true);
+		const wrapper = defineComponent({
+			setup: () => () => h(KeepAlive, null, () => show.value ? h(MkAd) : null),
+		});
+		const { container, unmount } = render(wrapper);
+		const slot = container.querySelector('[aria-hidden="true"]')!;
+		const listener = addListener.mock.calls.find(([event]) => event === 'pointerdown')?.[1];
+		expect(listener).toBeDefined();
+
+		ios[0].trigger(slot, true);
+		await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+		show.value = false;
+		await nextTick();
+
+		expect(fetchSpy.mock.calls[0][1]?.signal?.aborted).toBe(true);
+		expect(removeListener).toHaveBeenCalledWith('pointerdown', listener, true);
+
+		show.value = true;
+		await nextTick();
+		expect(ios.at(-1)?.elements.has(slot)).toBe(true);
+		expect(addListener.mock.calls.filter(([event]) => event === 'pointerdown')).toHaveLength(2);
+
+		unmount();
+		expect(ios.at(-1)?.disconnect).toHaveBeenCalled();
+		expect(removeListener.mock.calls.filter(([event]) => event === 'pointerdown')).toHaveLength(2);
+	});
+
+	test('cancels pending impression and session activity locks on unmount', async () => {
+		const ios = installControllableIO();
+		const pending: AbortSignal[] = [];
+		const request = vi.fn((_name: string, { signal }: LockOptions, _action: () => unknown) => {
+			pending.push(signal!);
+			return new Promise((_resolve, reject) => {
+				signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+			});
+		}).mockImplementationOnce(async (_name, _options, action) => action());
+		const sendBeacon = vi.fn(() => true);
+		vi.stubGlobal('navigator', { locks: { request }, sendBeacon });
+		vi.stubGlobal('fetch', vi.fn(async () => makeJsonResponse(VALID_MANAGED)));
+		const { container, unmount } = render(MkAd);
+
+		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
+		await waitFor(() => expect(container.querySelector('img')).toBeTruthy());
+		const img = container.querySelector('img')!;
+		Object.defineProperty(img, 'complete', { value: true, configurable: true });
+		Object.defineProperty(img, 'naturalWidth', { value: 1200, configurable: true });
+		img.dispatchEvent(new Event('load'));
+
+		const viewIO = ios.find(io => io.elements.has(img))!;
+		viewIO.trigger(img, true);
+		document.dispatchEvent(new Event('pointerdown'));
+		expect(pending).toHaveLength(2);
+		unmount();
+
+		expect(pending.every(signal => signal.aborted)).toBe(true);
+		expect(viewIO.disconnect).toHaveBeenCalled();
+		expect(sendBeacon).not.toHaveBeenCalled();
+	});
+
+	test('uses the latest hide policy while serve is in flight', async () => {
+		const ios = installControllableIO();
+		const fetchSpy = vi.fn<typeof globalThis.fetch>(() => new Promise(() => {}));
+		vi.stubGlobal('fetch', fetchSpy);
+		hostState.account = { id: 'me', policies: { canHideAds: true } };
+		hostState.preferences.forceShowAds = true;
+		const { container } = render(MkAd);
+		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
+		await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+		hostState.preferences.forceShowAds = false;
+		await nextTick();
+		expect(fetchSpy.mock.calls[0][1]?.signal?.aborted).toBe(true);
+		expect(container.querySelector('a')).toBeNull();
+		expect(hostState.usageReport).not.toHaveBeenCalled();
+	});
+
+	test.each(['sensitive', 'muted'] as const)('rejects a response made %s while serve is in flight', async (change) => {
+		const ios = installControllableIO();
+		const response = Promise.withResolvers<Response>();
+		const fetchSpy = vi.fn(() => response.promise);
+		vi.stubGlobal('fetch', fetchSpy);
+		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
+		await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+		if (change === 'sensitive') hostState.sensitiveConsent = false;
+		else hostState.mutedAds.push(ORG_KEY);
+		response.resolve(makeJsonResponse({ ...VALID_MANAGED, ad: { ...VALID_AD, isSensitive: true } }));
+
+		await waitFor(() => expect(container.querySelector('a[data-mka="true"]')).toBeTruthy());
+		expect(hostState.usageReport).toHaveBeenCalledTimes(1);
+	});
+
+	test('keeps a replacement ad blurred when consent resolves for a previous creative', async () => {
+		vi.useFakeTimers();
+		const ios = installControllableIO();
+		const consent = Promise.withResolvers<boolean>();
+		hostState.sensitiveConsent = null;
+		hostState.requestConsent.mockReturnValue(consent.promise);
+		const sensitive = { ...VALID_MANAGED, ttlSec: 30, ad: { ...VALID_AD, isSensitive: true } };
+		const fetchSpy = vi.fn()
+			.mockResolvedValueOnce(makeJsonResponse(sensitive))
+			.mockResolvedValueOnce(makeJsonResponse({
+				...sensitive,
+				ad: { ...sensitive.ad, id: 'm1123456789abcdef', clickUrl: `${SITE}/_p/v1/c?t=${'B'.repeat(64)}` },
+			}));
+		vi.stubGlobal('fetch', fetchSpy);
+		const { container } = render(MkAd);
+
+		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
+		await vi.advanceTimersByTimeAsync(0);
+		await fireEvent.click(container.querySelector('a')!);
+		expect(hostState.requestConsent).toHaveBeenCalledTimes(1);
+		await vi.advanceTimersByTimeAsync(25_000);
+		const slot = container.firstElementChild!;
+		const proximity = ios.find(io => io.elements.has(slot))!;
+		proximity.trigger(slot, false);
+		proximity.trigger(slot, true);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+		hostState.sensitiveConsent = true;
+		consent.resolve(true);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(container.querySelector('img')).toBeNull();
 	});
 
 	test('bypasses /_p/v1/s when specify is set or canHideAds is true', async () => {

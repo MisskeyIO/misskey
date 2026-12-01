@@ -15,7 +15,6 @@ import {
 	watch,
 } from 'vue';
 import type { ComputedRef, Ref } from 'vue';
-import type { ManagedOrgKey } from '@/utility/managed-ad-history.js';
 import {
 	advertiserHints,
 	isManagedAdId,
@@ -84,7 +83,7 @@ function isIntInRange(value: unknown, min: number, max: number): value is number
 }
 
 function isPlace(value: unknown): value is ManagedAdPlace {
-	return typeof value === 'string' && Object.prototype.hasOwnProperty.call(BOX, value);
+	return typeof value === 'string' && Object.hasOwn(BOX, value);
 }
 
 function isCanonicalHttpsUrl(raw: string, expectedOrigin: string): boolean {
@@ -106,7 +105,7 @@ function isCanonicalHttpsUrl(raw: string, expectedOrigin: string): boolean {
 
 export interface ManagedAdView {
 	readonly id: string;
-	readonly advertiserKey?: ManagedOrgKey;
+	readonly advertiserKey?: string;
 	readonly url: string;
 	readonly imageUrl: string;
 	readonly imageBlurhash: string | null;
@@ -138,64 +137,70 @@ export interface ImpressionEventBody {
 	h?: number;
 }
 
+function parseCreative(ad: Record<string, unknown>) {
+	if (typeof ad.imageUrl !== 'string' || !IMAGE_URL_RE.test(ad.imageUrl) || !isCanonicalHttpsUrl(ad.imageUrl, MEDIA_ORIGIN)) {
+		return null;
+	}
+	if (!isIntInRange(ad.width, 1, 4096) || !isIntInRange(ad.height, 1, 4096)) return null;
+	if (ad.blurhash !== null && (typeof ad.blurhash !== 'string' || !BLURHASH_RE.test(ad.blurhash))) return null;
+	if (typeof ad.alt !== 'string' || ad.alt.length > 200) return null;
+
+	return {
+		imageUrl: ad.imageUrl,
+		imageBlurhash: ad.blurhash,
+		width: ad.width,
+		height: ad.height,
+		alt: ad.alt,
+	};
+}
+
+function parseServeAd(ad: unknown): { view: ManagedAdView; impToken: string } | null {
+	if (!isPlainRecord(ad) || !hasOnlyKeys(ad, SERVE_AD_KEYS)) return null;
+	if (!isManagedAdId(ad.id)) return null;
+	if (ad.advertiserKey !== undefined && !isManagedOrgKey(ad.advertiserKey)) return null;
+	if (!isPlace(ad.place)) return null;
+	if (typeof ad.clickUrl !== 'string' || !CLICK_URL_RE.test(ad.clickUrl) || !isCanonicalHttpsUrl(ad.clickUrl, SITE)) {
+		return null;
+	}
+	if (typeof ad.impToken !== 'string' || !TOKEN_RE.test(ad.impToken)) return null;
+	if (typeof ad.isSensitive !== 'boolean') return null;
+	if (ad.poolBadge !== null && ad.poolBadge !== 'creator_support' && ad.poolBadge !== 'sponsor') return null;
+
+	const creative = parseCreative(ad);
+	if (creative == null) return null;
+
+	const view: ManagedAdView = Object.freeze({
+		...creative,
+		id: ad.id,
+		...(ad.advertiserKey === undefined ? {} : { advertiserKey: ad.advertiserKey }),
+		url: ad.clickUrl,
+		place: ad.place,
+		ratio: 1,
+		dayOfWeek: 0,
+		isSensitive: ad.isSensitive,
+		poolBadge: ad.poolBadge,
+	});
+
+	return { view, impToken: ad.impToken };
+}
+
 export function parseServe(input: unknown): ParsedServe | null {
-	if (!isPlainRecord(input)) return null;
-	if (input.v !== 1) return null;
-	if (!isIntInRange(input.retryAfterSec, 0, 86400)) return null;
+	if (!isPlainRecord(input) || input.v !== 1 || !isIntInRange(input.retryAfterSec, 0, 86400)) return null;
 
 	if (input.mode === 'fallback') {
 		if (!hasOnlyKeys(input, SERVE_FALLBACK_KEYS)) return null;
 		return { mode: 'fallback', retryAfterSec: input.retryAfterSec };
 	}
 
-	if (input.mode !== 'managed') return null;
-	if (!hasOnlyKeys(input, SERVE_MANAGED_KEYS)) return null;
-	if (!isIntInRange(input.ttlSec, 30, 3600)) return null;
-	if (!isPlainRecord(input.ad) || !hasOnlyKeys(input.ad, SERVE_AD_KEYS)) return null;
-
-	const ad = input.ad;
-	if (!isManagedAdId(ad.id)) return null;
-	if (ad.advertiserKey !== undefined && !isManagedOrgKey(ad.advertiserKey)) return null;
-	if (!isPlace(ad.place)) return null;
-	if (typeof ad.imageUrl !== 'string' || !IMAGE_URL_RE.test(ad.imageUrl) || !isCanonicalHttpsUrl(ad.imageUrl, MEDIA_ORIGIN)) {
-		return null;
-	}
-	if (!isIntInRange(ad.width, 1, 4096) || !isIntInRange(ad.height, 1, 4096)) return null;
-	if (ad.blurhash !== null && (typeof ad.blurhash !== 'string' || !BLURHASH_RE.test(ad.blurhash))) {
-		return null;
-	}
-	if (typeof ad.alt !== 'string' || ad.alt.length > 200) return null;
-	if (typeof ad.clickUrl !== 'string' || !CLICK_URL_RE.test(ad.clickUrl) || !isCanonicalHttpsUrl(ad.clickUrl, SITE)) {
-		return null;
-	}
-	if (typeof ad.impToken !== 'string' || !TOKEN_RE.test(ad.impToken)) return null;
-	if (typeof ad.isSensitive !== 'boolean') return null;
-	if (ad.poolBadge !== null && ad.poolBadge !== 'creator_support' && ad.poolBadge !== 'sponsor') {
-		return null;
-	}
-
-	const view: ManagedAdView = Object.freeze({
-		id: ad.id,
-		...(ad.advertiserKey === undefined ? {} : { advertiserKey: ad.advertiserKey }),
-		url: ad.clickUrl,
-		imageUrl: ad.imageUrl,
-		imageBlurhash: ad.blurhash,
-		place: ad.place,
-		ratio: 1,
-		dayOfWeek: 0,
-		isSensitive: ad.isSensitive,
-		alt: ad.alt,
-		width: ad.width,
-		height: ad.height,
-		poolBadge: ad.poolBadge,
-	});
+	if (input.mode !== 'managed' || !hasOnlyKeys(input, SERVE_MANAGED_KEYS) || !isIntInRange(input.ttlSec, 30, 3600)) return null;
+	const ad = parseServeAd(input.ad);
+	if (ad == null) return null;
 
 	return {
 		mode: 'managed',
 		retryAfterSec: input.retryAfterSec,
 		ttlSec: input.ttlSec,
-		impToken: ad.impToken,
-		view,
+		...ad,
 	};
 }
 
@@ -219,7 +224,7 @@ export interface ManagedAdQuery {
 	places: readonly string[];
 	mutedIds?: readonly string[];
 	seenIds?: readonly string[];
-	excludedOrgs?: readonly ManagedOrgKey[];
+	excludedOrgs?: readonly string[];
 	recentOrgs?: readonly string[];
 	excludeSensitive?: boolean;
 }
@@ -228,7 +233,7 @@ function buildServeUrl(
 	places: readonly ManagedAdPlace[],
 	exclude: readonly string[],
 	seenIds: readonly string[],
-	excludedOrgs: readonly ManagedOrgKey[],
+	excludedOrgs: readonly string[],
 	recentOrgs: readonly string[],
 	excludeSensitive: boolean,
 ) {
@@ -323,7 +328,11 @@ export async function fetchManagedAd(
 					headers: { Accept: 'application/json' },
 					signal: timeout.signal,
 				});
-				if (response.status !== 200 || !response.body) return null;
+				if (response.status !== 200) {
+					void response.body?.cancel().catch(() => {});
+					return null;
+				}
+				if (!response.body) return null;
 				const reader = response.body.getReader();
 				const bytes = new Uint8Array(MAX_BODY);
 				let size = 0;
@@ -394,8 +403,9 @@ export function sendImpressionBeacon(event: ImpressionEventBody): void {
 	} catch {
 		// keepalive fetch へフォールバック
 	}
+	let req: Promise<Response>;
 	try {
-		void globalThis.fetch(url, {
+		req = globalThis.fetch(url, {
 			method: 'POST',
 			body,
 			keepalive: true,
@@ -403,10 +413,11 @@ export function sendImpressionBeacon(event: ImpressionEventBody): void {
 			credentials: 'omit',
 			cache: 'no-store',
 			headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-		}).catch(() => {});
+		});
 	} catch {
-		// 再送しない
+		return;
 	}
+	void req.catch(() => {});
 }
 
 // ---- タブ内で全枠が共有する状態 ----
@@ -499,7 +510,8 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 		expiresAt: number;
 		sent: boolean;
 	} | null = null;
-	let active = true;
+	let active = false;
+	let stopTrackingActivity: (() => void) | undefined;
 	let gen = 0;
 	let proxIO: IntersectionObserver | null = null;
 	let viewIO: IntersectionObserver | null = null;
@@ -508,28 +520,20 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 	let expTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
 	let img: HTMLImageElement | null = null;
 	let inView = false;
-	let checkingDisplay = false;
+	let displayCheck: AbortController | null = null;
 	let leftSinceExpiry = false;
 
 	function teardown(): void {
 		gen++;
 		proxIO?.disconnect();
 		proxIO = null;
-		viewIO?.disconnect();
-		viewIO = null;
+		unbindImg();
 		domMO?.disconnect();
 		domMO = null;
 		globalThis.clearTimeout(expTimer);
 		expTimer = undefined;
 		reqAbort?.abort();
 		reqAbort = null;
-		globalThis.document?.removeEventListener('visibilitychange', evaluate);
-		if (img) {
-			img.removeEventListener('load', onImgLoad);
-			img.removeEventListener('error', onImgError);
-		}
-		img = null;
-		inView = false;
 	}
 
 	function resolve(view: ManagedAdView | null): void {
@@ -561,7 +565,7 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 		const observer = new globalThis.IntersectionObserver(
 			(entries) => {
 				if (!active || proxIO !== observer) return;
-				const hit = entries[entries.length - 1]?.isIntersecting === true;
+				const hit = entries.at(-1)?.isIntersecting === true;
 				if (phase === 'idle') {
 					if (hit) {
 						proxIO?.disconnect();
@@ -582,13 +586,23 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 	}
 
 	function restart(): void {
-		teardown();
-		if (canStart()) {
-			void request(); // 表示中の旧クリエイティブは応答まで残す（プレースホルダへ戻さない）
-		} else {
-			phase = 'done';
-			cur = null;
+		if (!canStart()) {
+			toFallback(false);
+			return;
 		}
+		teardown();
+		void request(); // 表示中の旧クリエイティブは応答まで残す（プレースホルダへ戻さない）
+	}
+
+	function isAllowed(view: ManagedAdView): boolean {
+		const muted = o.mutedIds();
+		return (
+			o.enabled() &&
+			!(view.isSensitive && o.excludeSensitive()) &&
+			!muted.includes(view.id) &&
+			(view.advertiserKey == null ||
+				(!muted.includes(view.advertiserKey) && !o.mutedAdvertiserKeys?.().includes(view.advertiserKey)))
+		);
 	}
 
 	async function request(): Promise<void> {
@@ -597,15 +611,15 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 		const ac = new globalThis.AbortController();
 		reqAbort = ac;
 		let parsed: ParsedServe | null = null;
+		const timer = globalThis.setTimeout(() => ac.abort(), SERVE_TIMEOUT_MS);
 		try {
 			const muted = o.mutedIds();
-			const hints = await withAdvertiserHistoryLock(() =>
-				advertiserHints(Date.now(), muted, [
-					...muted,
-					...(o.mutedAdvertiserKeys?.() ?? []),
-				]),
+			const mutedKeys = [...muted, ...(o.mutedAdvertiserKeys?.() ?? [])];
+			const hints = await withAdvertiserHistoryLock(
+				() => advertiserHints(Date.now(), muted, mutedKeys),
+				ac.signal,
 			);
-			if (ac.signal.aborted) return;
+			ac.signal.throwIfAborted();
 			parsed = await fetchManagedAd(
 				{
 					places: o.places(),
@@ -617,8 +631,14 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 				},
 				ac.signal,
 			);
+			if (parsed?.mode === 'managed' && !isAllowed(parsed.view)) {
+				parsed = { mode: 'fallback', retryAfterSec: parsed.retryAfterSec };
+			}
 		} catch {
 			// ホストの設定取得失敗は既存広告へ
+			parsed = null;
+		} finally {
+			globalThis.clearTimeout(timer);
 		}
 
 		if (my !== gen || !active) return; // unmount / deactivate による中断は失敗に数えない
@@ -674,6 +694,8 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 	}
 
 	function unbindImg(): void {
+		displayCheck?.abort();
+		displayCheck = null;
 		viewIO?.disconnect();
 		viewIO = null;
 		globalThis.document?.removeEventListener('visibilitychange', evaluate);
@@ -689,7 +711,7 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 		if (cur == null || cur.sent) return;
 		if (
 			img != null &&
-			(!img.isConnected || (img.currentSrc || img.src) !== cur.view.imageUrl)
+			(!img.isConnected || img.src !== cur.view.imageUrl)
 		) {
 			unbindImg(); // メニュー開閉等で <img> が作り直された
 		}
@@ -697,11 +719,11 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 		const want = cur.view.imageUrl;
 		const found =
 			[...(o.slotEl.value?.querySelectorAll('img') ?? [])].find(
-				(x) => (x.currentSrc || x.src) === want,
+				(x) => x.src === want,
 			) ?? null;
 		if (found == null) return; // isSensitive で伏せている間は <img> が無い → 表示されるまで計測しない
 		img = found;
-		if (img.complete) {
+		if (img.complete && (!img.currentSrc || img.currentSrc === want)) {
 			if (img.naturalWidth > 0) onImgLoad();
 			else onImgError();
 			return;
@@ -731,11 +753,10 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 	}
 
 	function onView(entries: IntersectionObserverEntry[]): void {
-		for (const entry of entries) {
-			if (entry.target !== img) continue;
-			inView = entry.isIntersecting;
-			evaluate();
-		}
+		const entry = entries.at(-1);
+		if (entry == null || entry.target !== img) return;
+		inView = entry.isIntersecting;
+		void evaluate();
 	}
 
 	function conditionsMet(): boolean {
@@ -747,50 +768,46 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 			img?.isConnected === true &&
 			img.complete &&
 			img.naturalWidth > 0 &&
+			img.src === cur.view.imageUrl &&
 			(img.currentSrc || img.src) === cur.view.imageUrl &&
 			Date.now() < cur.expiresAt &&
 			o.currentId() === cur.view.id
 		);
 	}
 
-	function evaluate(): void {
+	async function evaluate(): Promise<void> {
 		try {
-			if (checkingDisplay || !conditionsMet()) return;
+			if (displayCheck != null || !conditionsMet()) return;
 			const displayed = cur;
-			const key = displayed?.view.advertiserKey;
-			if (!displayed || !key) {
+			if (displayed == null) return;
+			if (!isAllowed(displayed.view)) {
+				toFallback(false);
+				return;
+			}
+			const key = displayed.view.advertiserKey;
+			if (!key) {
 				send(0);
 				return;
 			}
 
-			checkingDisplay = true;
-			const confirm = () => {
-				if (cur !== displayed || !conditionsMet()) return;
-				const muted = o.mutedIds();
-				if (
-					!recordAdvertiserDisplay(key, displayed.view.id, Date.now(), muted, [
-						...muted,
-						...(o.mutedAdvertiserKeys?.() ?? []),
-					])
-				) {
-					toFallback(false);
-				} else {
-					send(0);
-				}
-			};
-			const result = withAdvertiserHistoryLock(confirm);
-			if (result) {
-				void result
-					.catch(() => {})
-					.finally(() => {
-						checkingDisplay = false;
-						if (cur !== displayed) evaluate();
-					});
-			} else {
-				checkingDisplay = false;
+			const check = new globalThis.AbortController();
+			displayCheck = check;
+			try {
+				await withAdvertiserHistoryLock(() => {
+					if (cur !== displayed || !conditionsMet()) return;
+					const muted = o.mutedIds();
+					const mutedKeys = [...muted, ...(o.mutedAdvertiserKeys?.() ?? [])];
+					if (!isAllowed(displayed.view) || !recordAdvertiserDisplay(key, displayed.view.id, Date.now(), muted, mutedKeys)) {
+						toFallback(false);
+					} else {
+						send(0);
+					}
+				}, check.signal);
+			} finally {
+				if (displayCheck === check) displayCheck = null;
 			}
 		} catch {
-			checkingDisplay = false;
+			// 対象画像の差し替えやロックの中断後は計測しない
 		}
 	}
 
@@ -806,18 +823,19 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 			h: Math.min(Math.round(rect.height), 8192),
 		});
 
-		viewIO?.disconnect();
-		viewIO = null;
+		unbindImg();
 		domMO?.disconnect();
 		domMO = null;
-		globalThis.document?.removeEventListener('visibilitychange', evaluate);
 	}
 
 	// ---- ライフサイクル ----
 	function resume(): void {
+		if (active) return;
 		active = true;
+		if (phase === 'idle' || phase === 'managed') {
+			stopTrackingActivity = trackAdvertiserSessionActivity();
+		}
 		if (phase === 'idle') {
-			trackAdvertiserSessionActivity();
 			armProximity();
 		} else if (phase === 'managed' && cur != null) {
 			if (Date.now() >= cur.expiresAt) restart();
@@ -827,6 +845,8 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 
 	function suspend(): void {
 		active = false;
+		stopTrackingActivity?.();
+		stopTrackingActivity = undefined;
 		teardown();
 		if (phase === 'requesting') phase = cur != null ? 'managed' : 'idle';
 	}
@@ -835,6 +855,12 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 	onActivated(resume); // KeepAlive 配下では初回 mount 時にも呼ばれるため resume は冪等
 	onDeactivated(suspend);
 	onBeforeUnmount(suspend);
+
+	watch(o.enabled, (enabled) => {
+		if (!enabled && (phase === 'idle' || phase === 'requesting' || phase === 'managed')) {
+			toFallback(false);
+		}
+	});
 
 	// ホストが別の広告へ差し替えた（頻度低下・センシティブ除外）ら計測を放棄する
 	watch(

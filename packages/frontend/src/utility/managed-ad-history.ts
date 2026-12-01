@@ -13,18 +13,15 @@ const RECENT_BOOST = [2, 1] as const;
 const AD_ID_RE = /^m[0-9a-hjkmnp-tv-z]{16}$/;
 const ORG_KEY_RE = /^o[0-9a-hjkmnp-tv-z]{12}$/;
 
-export type ManagedAdId = string;
-export type ManagedOrgKey = string;
-
-export function isManagedAdId(value: unknown): value is ManagedAdId {
+export function isManagedAdId(value: unknown): value is string {
 	return typeof value === 'string' && AD_ID_RE.test(value);
 }
 
-export function isManagedOrgKey(value: unknown): value is ManagedOrgKey {
+export function isManagedOrgKey(value: unknown): value is string {
 	return typeof value === 'string' && ORG_KEY_RE.test(value);
 }
 
-type Entry = { key: ManagedOrgKey; adId: ManagedAdId; at: number };
+type Entry = { key: string; adId: string; at: number };
 type History = { activityAt: number; sessionStart: number; displays: Entry[] };
 
 let memory: History | undefined;
@@ -102,32 +99,38 @@ function save(hist: History): void {
 export function resetManagedAdHistoryForTest(): void {
 	memory = undefined;
 	storageFailed = false;
-	watchingActivity = false;
 	lastTouch = -Infinity;
 }
 
-export function withAdvertiserHistoryLock<T>(action: () => T): T | Promise<T> {
+export function withAdvertiserHistoryLock<T>(action: () => T, signal?: AbortSignal): T | Promise<T> {
+	signal?.throwIfAborted();
 	const locks = globalThis.navigator?.locks;
 	if (!locks) return action();
+
 	let started = false;
-	try {
-		return locks
-			.request(STORAGE_KEY, () => {
-				started = true;
-				return action();
-			})
-			.catch((error: unknown) => {
-				if (started) throw error;
-				return action();
-			});
-	} catch {
+	const run = () => {
+		signal?.throwIfAborted();
+		started = true;
 		return action();
+	};
+	let lockPromise: Promise<T>;
+	try {
+		lockPromise = signal
+			? locks.request(STORAGE_KEY, { signal }, run)
+			: locks.request(STORAGE_KEY, run);
+	} catch (error) {
+		if (started) throw error;
+		return run();
 	}
+	return lockPromise.catch((error: unknown) => {
+		if (started || signal?.aborted) throw error;
+		return run();
+	});
 }
 
 function orgHistory(hist: History, now: number) {
 	const currentWindow = Math.floor(now / BILLING_WINDOW_MS);
-	const recentRank = new Map<ManagedOrgKey, number>();
+	const recentRank = new Map<string, number>();
 	for (
 		let i = hist.displays.length - 1;
 		i >= 0 && recentRank.size < RECENT_BOOST.length;
@@ -138,7 +141,7 @@ function orgHistory(hist: History, now: number) {
 			recentRank.set(entry.key, recentRank.size);
 		}
 	}
-	const stats = new Map<ManagedOrgKey, { lastAt: number; inWindow: boolean }>();
+	const stats = new Map<string, { lastAt: number; inWindow: boolean }>();
 	for (const { key, at } of hist.displays) {
 		const inWindow = Math.floor(at / BILLING_WINDOW_MS) === currentWindow;
 		const existing = stats.get(key);
@@ -164,8 +167,8 @@ function mutedOrganizations(
 	hist: History,
 	mutedIds: readonly string[],
 	mutedKeys: readonly string[],
-): Set<ManagedOrgKey> {
-	const excluded = new Set<ManagedOrgKey>(mutedKeys.filter(isManagedOrgKey));
+): Set<string> {
+	const excluded = new Set<string>(mutedKeys.filter(isManagedOrgKey));
 	for (const { key, adId } of hist.displays) {
 		if (mutedIds.includes(adId)) excluded.add(key);
 	}
@@ -176,7 +179,7 @@ export function advertiserHints(
 	now: number,
 	mutedIds: readonly string[] = [],
 	mutedKeys: readonly string[] = [],
-): { excluded: ManagedOrgKey[]; recent: string[] } {
+): { excluded: string[]; recent: string[] } {
 	const hist = load(now);
 	save(hist);
 	const excluded = mutedOrganizations(hist, mutedIds, mutedKeys);
@@ -188,8 +191,8 @@ export function advertiserHints(
 }
 
 export function recordAdvertiserDisplay(
-	key: ManagedOrgKey,
-	adId: ManagedAdId,
+	key: string,
+	adId: string,
 	now: number,
 	mutedIds: readonly string[] = [],
 	mutedKeys: readonly string[] = [],
@@ -209,20 +212,36 @@ export function recordAdvertiserDisplay(
 	return true;
 }
 
-let watchingActivity = false;
+const ACTIVITY_EVENTS = ['pointerdown', 'keydown', 'scroll'] as const;
+let activitySubscribers = 0;
+let activityAbort: AbortController | undefined;
 let lastTouch = -Infinity;
 
-export function trackAdvertiserSessionActivity(): void {
-	const doc = globalThis.document;
-	if (watchingActivity || !doc?.addEventListener) return;
-	watchingActivity = true;
-	const touch = () => {
-		const now = Date.now();
-		if (now >= lastTouch && now - lastTouch < 60_000) return;
-		lastTouch = now;
-		void withAdvertiserHistoryLock(() => save(load(Date.now())));
-	};
-	for (const eventName of ['pointerdown', 'keydown', 'scroll'] as const) {
-		doc.addEventListener(eventName, touch, { passive: true, capture: true });
+async function touchActivity(): Promise<void> {
+	const now = Date.now();
+	if (now >= lastTouch && now - lastTouch < 60_000) return;
+	lastTouch = now;
+	try {
+		await withAdvertiserHistoryLock(() => save(load(Date.now())), activityAbort?.signal);
+	} catch {
+		// 監視終了で保留中の更新を中断
 	}
+}
+
+export function trackAdvertiserSessionActivity(): () => void {
+	const doc = globalThis.document;
+	if (activitySubscribers++ === 0) {
+		activityAbort = new AbortController();
+		for (const eventName of ACTIVITY_EVENTS) {
+			doc.addEventListener(eventName, touchActivity, { passive: true, capture: true });
+		}
+	}
+	return () => {
+		if (--activitySubscribers !== 0) return;
+		activityAbort?.abort();
+		activityAbort = undefined;
+		for (const eventName of ACTIVITY_EVENTS) {
+			doc.removeEventListener(eventName, touchActivity, true);
+		}
+	};
 }

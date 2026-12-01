@@ -170,7 +170,7 @@ function reportLegacyView(ad: Ad | ManagedAdView | null): void {
 
 const { pending: managedPending, reserveStyle, isManaged } = useManagedAd({
 	slotEl,
-	origin: local,
+	origin: globalThis.location.origin,
 	enabled: () => !shouldBypassManagedAd({
 		specify: props.specify,
 		forceShowAds: prefer.s.forceShowAds,
@@ -261,17 +261,18 @@ function onAdClicked(): void {
 }
 
 async function showHiddenSensitiveAd(ev: MouseEvent) {
-	if (!hideSensitive.value) return;
-	if (chosen.value == null || !chosen.value.isSensitive) return;
+	const ad = chosen.value;
+	if (!hideSensitive.value || !ad?.isSensitive) return;
 
 	ev.preventDefault();
 	ev.stopPropagation();
 
 	// `displayOfSensitiveAds` is the "master" switch; when filtered, don't allow revealing.
-	if (prefer.s.displayOfSensitiveAds === 'filtered') return;
+	if (excludeSensitive.value) return;
 
 	if (sensitiveContentConsent.value !== true) {
 		const allowed = await requestSensitiveContentConsent();
+		if (chosen.value !== ad) return;
 		if (!allowed) {
 			if (props.specify == null) {
 				chosen.value = choseAd();
@@ -281,7 +282,7 @@ async function showHiddenSensitiveAd(ev: MouseEvent) {
 		}
 	}
 
-	hideSensitive.value = false;
+	if (!shouldHide.value) hideSensitive.value = false;
 }
 
 onMounted(() => {

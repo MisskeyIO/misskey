@@ -72,7 +72,6 @@
 		"v-code-diff": "1.13.1",
 		"vue": "3.5.39",
 		"vue-gtag": "3.6.3",
-		"vuedraggable": "4.1.0",
 		"wanakana": "5.3.1",
 		"webgl-audiovisualizer": "github:MisskeyIO/webgl-audiovisualizer#0a07f95e141c558c74497dcbe01f8c6d50555a32"
 	},

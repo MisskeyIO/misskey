@@ -5,6 +5,7 @@
 
 import { Inject, Injectable, Scope } from '@nestjs/common';
 import { bindThis } from '@/decorators.js';
+import type { GlobalEvents } from '@/core/GlobalEventService.js';
 import type { JsonObject } from '@/misc/json-value.js';
 import Channel, { type ChannelRequest } from '../channel.js';
 import { REQUEST } from '@nestjs/core';
@@ -26,8 +27,17 @@ export class AdminChannel extends Channel {
 	@bindThis
 	public async init(params: JsonObject) {
 		// Subscribe admin stream
-		this.subscriber.on(`adminStream:${this.user!.id}`, data => {
-			this.send(data);
-		});
+		this.subscriber.on(`adminStream:${this.user!.id}`, this.onEvent);
+	}
+
+	@bindThis
+	private onEvent(data: GlobalEvents['admin']['payload']) {
+		this.send(data);
+	}
+
+	@bindThis
+	public dispose() {
+		if (!this.user || !this.subscriber) return;
+		this.subscriber.off(`adminStream:${this.user.id}`, this.onEvent);
 	}
 }

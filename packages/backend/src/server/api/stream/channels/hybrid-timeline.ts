@@ -104,7 +104,7 @@ export class HybridTimelineChannel extends Channel {
 
 		if (this.isNoteMutedOrBlocked(note)) return;
 
-		const filtered = await this.noteStreamingHidingService.filter(note, this.user?.id ?? null);
+		const filtered = await this.noteStreamingHidingService.filter(note, this.user?.id ?? null, this.following);
 		if (!filtered) return;
 		note = filtered;
 

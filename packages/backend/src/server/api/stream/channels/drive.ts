@@ -5,6 +5,7 @@
 
 import { Inject, Injectable, Scope } from '@nestjs/common';
 import { bindThis } from '@/decorators.js';
+import type { GlobalEvents } from '@/core/GlobalEventService.js';
 import type { JsonObject } from '@/misc/json-value.js';
 import Channel, { type ChannelRequest } from '../channel.js';
 import { REQUEST } from '@nestjs/core';
@@ -26,8 +27,17 @@ export class DriveChannel extends Channel {
 	@bindThis
 	public async init(params: JsonObject) {
 		// Subscribe drive stream
-		this.subscriber.on(`driveStream:${this.user!.id}`, data => {
-			this.send(data);
-		});
+		this.subscriber.on(`driveStream:${this.user!.id}`, this.onEvent);
+	}
+
+	@bindThis
+	private onEvent(data: GlobalEvents['drive']['payload']) {
+		this.send(data);
+	}
+
+	@bindThis
+	public dispose() {
+		if (!this.user || !this.subscriber) return;
+		this.subscriber.off(`driveStream:${this.user.id}`, this.onEvent);
 	}
 }

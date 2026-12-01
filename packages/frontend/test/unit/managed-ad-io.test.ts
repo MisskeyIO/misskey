@@ -168,7 +168,7 @@ interface MockIOInstance {
 	callback: IntersectionObserverCallback;
 	options?: IntersectionObserverInit;
 	elements: Set<Element>;
-	trigger: (target: Element, isIntersecting: boolean) => void;
+	trigger: (target: Element, ...intersections: boolean[]) => void;
 	disconnect: ReturnType<typeof vi.fn>;
 }
 
@@ -187,9 +187,9 @@ function installControllableIO() {
 			this.options = options;
 			instances.push(this);
 		}
-		trigger(target: Element, isIntersecting: boolean) {
+		trigger(target: Element, ...intersections: boolean[]) {
 			this.callback(
-				[{ target, isIntersecting } as IntersectionObserverEntry],
+				intersections.map(isIntersecting => ({ target, isIntersecting } as IntersectionObserverEntry)),
 				this as unknown as IntersectionObserver,
 			);
 		}
@@ -659,11 +659,7 @@ describe('MkAd.vue integration', () => {
 		Object.defineProperty(img, 'naturalWidth', { value: 1200, configurable: true });
 		img.dispatchEvent(new Event('load'));
 		const viewIO = ios.find(io => io.elements.has(img))!;
-		const entries = [
-			{ target: img, isIntersecting: true },
-			{ target: img, isIntersecting: false },
-		] as IntersectionObserverEntry[];
-		viewIO.callback(entries, viewIO as unknown as IntersectionObserver);
+		viewIO.trigger(img, true, false);
 		await vi.advanceTimersByTimeAsync(0);
 		expect(sendBeacon).not.toHaveBeenCalled();
 

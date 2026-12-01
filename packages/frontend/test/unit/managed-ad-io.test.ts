@@ -14,11 +14,14 @@ import {
 } from '@/utility/managed-ad-history.js';
 import {
 	fetchManagedAd,
+	fetchManagedAdList,
 	isMkAdSelf,
+	parseManagedAdListResponse,
 	parseServe,
 	resetManagedAdStateForTest,
 	sendImpressionBeacon,
 	shouldBypassManagedAd,
+	toSpecifyAd,
 } from '@/composables/use-managed-ad.js';
 
 const SITE = 'https://misskey.io';
@@ -49,6 +52,21 @@ const VALID_MANAGED = {
 	ttlSec: 300,
 	ad: VALID_AD,
 } as const;
+
+const VALID_LIST_AD = {
+	id: VALID_AD.id,
+	place: VALID_AD.place,
+	imageUrl: IMAGE_URL,
+	width: 1200,
+	height: 500,
+	blurhash: VALID_AD.blurhash,
+	alt: VALID_AD.alt,
+	url: 'https://advertiser.example/campaign?ref=misskey#details',
+	isSensitive: false,
+	poolBadge: 'creator_support',
+} as const;
+
+const VALID_LIST = { v: 1, ads: [VALID_LIST_AD] };
 
 const hostState = vi.hoisted(() => ({
 	origin: 'https://misskey.io',
@@ -155,6 +173,7 @@ vi.mock('@/components/MkButton.vue', () => ({
 }));
 
 import MkAd from '@/components/global/MkAd.vue';
+import AdsPage from '@/pages/ads.vue';
 
 const MkAStub = defineComponent({
 	name: 'MkA',
@@ -209,6 +228,7 @@ const originalFetch = globalThis.fetch;
 const originalNavigator = globalThis.navigator;
 const originalLocation = globalThis.location;
 const originalIO = globalThis.IntersectionObserver;
+const legacyAd = hostState.instanceAds[0];
 
 function installMemoryLocalStorage() {
 	const store = new Map<string, string>();
@@ -230,6 +250,7 @@ beforeEach(() => {
 	hostState.preferences.forceShowAds = false;
 	hostState.preferences.displayOfSensitiveAds = 'hidden';
 	hostState.mutedAds.length = 0;
+	hostState.instanceAds.splice(0, hostState.instanceAds.length, legacyAd);
 	hostState.sensitiveConsent = true;
 	hostState.usageReport.mockClear();
 	hostState.osSuccess.mockClear();
@@ -408,6 +429,178 @@ describe('managed-ad contract & validator', () => {
 		expect(shouldBypassManagedAd({ forceShowAds: false, canHideAds: true })).toBe(true);
 		expect(shouldBypassManagedAd({ forceShowAds: true, canHideAds: true })).toBe(false);
 		expect(shouldBypassManagedAd({ specify: VALID_AD, forceShowAds: true, canHideAds: false })).toBe(true);
+	});
+});
+
+describe('managed-ad list', () => {
+	test('parses list ads and maps the image hash for MkAd', () => {
+		const secondAd = { ...VALID_LIST_AD, id: 'm1123456789abcdef', blurhash: null, poolBadge: null, isSensitive: true };
+		const items = parseManagedAdListResponse({ v: 1, ads: [VALID_LIST_AD, secondAd] });
+		expect(items).toEqual([VALID_LIST_AD, secondAd]);
+		expect(items.map(toSpecifyAd)).toMatchObject([{
+			id: VALID_LIST_AD.id,
+			place: VALID_LIST_AD.place,
+			imageUrl: IMAGE_URL,
+			imageBlurhash: VALID_LIST_AD.blurhash,
+			url: VALID_LIST_AD.url,
+			isSensitive: false,
+			ratio: 1,
+			dayOfWeek: 0,
+		}, {
+			id: secondAd.id,
+			place: VALID_LIST_AD.place,
+			imageUrl: IMAGE_URL,
+			imageBlurhash: null,
+			url: VALID_LIST_AD.url,
+			isSensitive: true,
+			ratio: 1,
+			dayOfWeek: 0,
+		}]);
+	});
+
+	test.each([
+		{ id: 'invalid' },
+		{ place: 'unknown' },
+		{ imageUrl: IMAGE_URL.replace('media.misskeyusercontent.jp', 'evil.example') },
+		{ width: 0 },
+		{ height: 4097 },
+		{ width: 1.5 },
+		{ blurhash: '???' },
+		{ blurhash: undefined },
+		{ alt: 'a'.repeat(201) },
+		{ alt: null },
+		{ url: 'javascript:alert(1)' },
+		{ url: 'http://advertiser.example/' },
+		{ url: 'https://user:pass@advertiser.example/' },
+		{ url: 'https://' },
+		{ url: `https://advertiser.example/${'a'.repeat(2048)}` },
+		{ isSensitive: 'false' },
+		{ poolBadge: 'unknown' },
+		{ unexpected: true },
+	])('skips an invalid item (%o) while retaining valid items', (fields) => {
+		expect(parseManagedAdListResponse({
+			v: 1,
+			ads: [{ ...VALID_LIST_AD, ...fields }, null, VALID_LIST_AD],
+		})).toEqual([VALID_LIST_AD]);
+	});
+
+	test('rejects malformed envelopes and unknown envelope keys', () => {
+		expect(parseManagedAdListResponse(null)).toEqual([]);
+		expect(parseManagedAdListResponse('{"v":1,"ads":[')).toEqual([]);
+		expect(parseManagedAdListResponse({ v: 2, ads: VALID_LIST.ads })).toEqual([]);
+		expect(parseManagedAdListResponse({ v: 1, ads: VALID_LIST_AD })).toEqual([]);
+		expect(parseManagedAdListResponse({ ...VALID_LIST, extra: true })).toEqual([]);
+	});
+
+	test('fetches the same-origin list without credentials', async () => {
+		const fetcher = vi.fn(async () => makeJsonResponse(VALID_LIST));
+		vi.stubGlobal('fetch', fetcher);
+
+		await expect(fetchManagedAdList()).resolves.toEqual(VALID_LIST.ads);
+		expect(fetcher).toHaveBeenCalledExactlyOnceWith('/_p/v1/list', expect.objectContaining({
+			mode: 'same-origin',
+			credentials: 'omit',
+			redirect: 'error',
+		}));
+	});
+
+	test('returns an empty list for non-200, network failure, and malformed JSON', async () => {
+		const fetcher = vi.fn<typeof globalThis.fetch>()
+			.mockResolvedValueOnce(makeJsonResponse(VALID_LIST, 201))
+			.mockRejectedValueOnce(new TypeError('network failure'))
+			.mockResolvedValueOnce(new Response('{"v":1,"ads":['));
+		vi.stubGlobal('fetch', fetcher);
+
+		await expect(fetchManagedAdList()).resolves.toEqual([]);
+		await expect(fetchManagedAdList()).resolves.toEqual([]);
+		await expect(fetchManagedAdList()).resolves.toEqual([]);
+	});
+
+	test('skips already aborted requests and cancels in-flight requests', async () => {
+		const fetcher = vi.fn<typeof globalThis.fetch>(() => new Promise(() => {}));
+		vi.stubGlobal('fetch', fetcher);
+		const controller = new AbortController();
+
+		const pending = fetchManagedAdList(controller.signal);
+		controller.abort();
+		await expect(pending).resolves.toEqual([]);
+		expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+
+		await expect(fetchManagedAdList(controller.signal)).resolves.toEqual([]);
+		expect(fetcher).toHaveBeenCalledTimes(1);
+	});
+
+	test('times out while reading the response body', async () => {
+		vi.useFakeTimers();
+		const body = new ReadableStream<Uint8Array>();
+		const fetcher = vi.fn<typeof globalThis.fetch>(async () => new Response(body));
+		vi.stubGlobal('fetch', fetcher);
+
+		const pending = fetchManagedAdList();
+		await vi.advanceTimersByTimeAsync(1500);
+		await expect(pending).resolves.toEqual([]);
+		expect(fetcher.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+	});
+});
+
+describe('ads page', () => {
+	const global = {
+		components: {
+			MkAd,
+			MkA: MkAStub,
+			MkResult: defineComponent({
+				props: ['type'],
+				setup: (props) => () => h('div', { 'data-result': props.type }),
+			}),
+			PageWithHeader: defineComponent({
+				setup: (_, { slots }) => () => h('div', slots.default?.()),
+			}),
+		},
+	};
+
+	test('shows legacy ads during loading, then displays managed ads first and deduplicates by ID', async () => {
+		const pending = Promise.withResolvers<Response>();
+		const fetcher = vi.fn<typeof globalThis.fetch>(() => pending.promise);
+		const sendBeacon = vi.fn();
+		vi.stubGlobal('fetch', fetcher);
+		vi.stubGlobal('navigator', { sendBeacon });
+		hostState.instanceAds.push({ ...legacyAd, id: VALID_LIST_AD.id });
+
+		const { container } = render(AdsPage, { global });
+		expect(container.querySelectorAll('a[data-mka="true"]')).toHaveLength(2);
+		hostState.usageReport.mockClear();
+
+		pending.resolve(makeJsonResponse({ v: 1, ads: [VALID_LIST_AD, VALID_LIST_AD] }));
+		await waitFor(() => {
+			const links = container.querySelectorAll('a');
+			expect(links).toHaveLength(2);
+			expect(links[0]?.getAttribute('href')).toBe(VALID_LIST_AD.url);
+			expect(links[0]?.querySelector('img')?.alt).toBe(VALID_LIST_AD.alt);
+			expect(links[1]?.getAttribute('data-to')).toBe('/about');
+		});
+		expect(fetcher).toHaveBeenCalledTimes(1);
+		expect(sendBeacon).not.toHaveBeenCalled();
+		expect(hostState.usageReport).not.toHaveBeenCalled();
+	});
+
+	test('renders the empty state after an empty response', async () => {
+		hostState.instanceAds.length = 0;
+		vi.stubGlobal('fetch', vi.fn(async () => makeJsonResponse({ v: 1, ads: [] })));
+
+		const { container } = render(AdsPage, { global });
+		expect(container.querySelector('[data-result]')).toBeNull();
+		await waitFor(() => expect(container.querySelector('[data-result="empty"]')).toBeTruthy());
+	});
+
+	test('aborts the list request on unmount', () => {
+		const fetcher = vi.fn<typeof globalThis.fetch>(() => new Promise(() => {}));
+		vi.stubGlobal('fetch', fetcher);
+
+		const { unmount } = render(AdsPage, { global });
+		const signal = fetcher.mock.calls[0]?.[1]?.signal;
+		expect(signal?.aborted).toBe(false);
+		unmount();
+		expect(signal?.aborted).toBe(true);
 	});
 });
 

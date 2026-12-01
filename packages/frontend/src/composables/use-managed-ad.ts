@@ -15,6 +15,7 @@ import {
 	watch,
 } from 'vue';
 import type { ComputedRef, Ref } from 'vue';
+import type { instance } from '@/instance.js';
 import {
 	advertiserHints,
 	isManagedAdId,
@@ -63,6 +64,19 @@ const SERVE_AD_KEYS = new Set([
 	'alt',
 	'clickUrl',
 	'impToken',
+	'isSensitive',
+	'poolBadge',
+]);
+const LIST_KEYS = new Set(['v', 'ads']);
+const LIST_AD_KEYS = new Set([
+	'id',
+	'place',
+	'imageUrl',
+	'width',
+	'height',
+	'blurhash',
+	'alt',
+	'url',
 	'isSensitive',
 	'poolBadge',
 ]);
@@ -117,6 +131,92 @@ export interface ManagedAdView {
 	readonly width: number;
 	readonly height: number;
 	readonly poolBadge: ManagedAdPoolBadge;
+}
+
+const managedAdViews = new WeakSet<object>();
+
+export type ManagedAdListItem = Pick<ManagedAdView,
+	'id' | 'place' | 'imageUrl' | 'width' | 'height' | 'alt' | 'url' | 'isSensitive' | 'poolBadge'
+> & {
+	readonly blurhash: string | null;
+};
+
+function isListDestination(value: unknown): value is string {
+	if (typeof value !== 'string' || value.length > 2048) return false;
+	try {
+		const parsed = new URL(value);
+		return parsed.protocol === 'https:' && parsed.username === '' && parsed.password === '';
+	} catch {
+		return false;
+	}
+}
+
+export function parseManagedAdListResponse(raw: unknown): ManagedAdListItem[] {
+	if (!isPlainRecord(raw) || raw.v !== 1 || !Array.isArray(raw.ads) || !hasOnlyKeys(raw, LIST_KEYS)) return [];
+
+	const ads: ManagedAdListItem[] = [];
+	for (const entry of raw.ads) {
+		if (!isPlainRecord(entry) || !hasOnlyKeys(entry, LIST_AD_KEYS)) continue;
+		const { id, place, imageUrl, width, height, blurhash, alt, url, isSensitive, poolBadge } = entry;
+		if (!isManagedAdId(id) || !isPlace(place)) continue;
+		if (typeof imageUrl !== 'string' || !IMAGE_URL_RE.test(imageUrl)) continue;
+		if (!isIntInRange(width, 1, 4096) || !isIntInRange(height, 1, 4096)) continue;
+		if (blurhash !== null && (typeof blurhash !== 'string' || !BLURHASH_RE.test(blurhash))) continue;
+		if (typeof alt !== 'string' || alt.length > 200 || !isListDestination(url)) continue;
+		if (typeof isSensitive !== 'boolean') continue;
+		if (poolBadge !== null && poolBadge !== 'creator_support' && poolBadge !== 'sponsor') continue;
+		ads.push({ id, place, imageUrl, width, height, blurhash, alt, url, isSensitive, poolBadge });
+	}
+	return ads;
+}
+
+export function toSpecifyAd(ad: ManagedAdListItem): (typeof instance)['ads'][number] {
+	const { blurhash, ...item } = ad;
+	const view: ManagedAdView = Object.freeze({
+		...item,
+		imageBlurhash: blurhash,
+		ratio: 1,
+		dayOfWeek: 0,
+	});
+	managedAdViews.add(view);
+	return view;
+}
+
+export async function fetchManagedAdList(signal?: AbortSignal): Promise<ManagedAdListItem[]> {
+	if (signal?.aborted) return [];
+	const controller = new AbortController();
+	const abort = () => controller.abort();
+	const timer = globalThis.setTimeout(abort, SERVE_TIMEOUT_MS);
+	signal?.addEventListener('abort', abort, { once: true });
+
+	let resolveAbort: () => void = () => {};
+	const aborted = new Promise<ManagedAdListItem[]>((resolve) => {
+		resolveAbort = () => resolve([]);
+		controller.signal.addEventListener('abort', resolveAbort, { once: true });
+	});
+
+	try {
+		return await Promise.race([
+			aborted,
+			(async () => {
+				const response = await globalThis.fetch('/_p/v1/list', {
+					mode: 'same-origin',
+					credentials: 'omit',
+					redirect: 'error',
+					headers: { Accept: 'application/json' },
+					signal: controller.signal,
+				});
+				if (response.status !== 200) return [];
+				return parseManagedAdListResponse(await response.json());
+			})(),
+		]);
+	} catch {
+		return [];
+	} finally {
+		globalThis.clearTimeout(timer);
+		signal?.removeEventListener('abort', abort);
+		controller.signal.removeEventListener('abort', resolveAbort);
+	}
 }
 
 export type ParsedServe =
@@ -425,7 +525,6 @@ let failCount = 0;
 let openUntil = 0; // サーキットブレーカ
 let suppressUntil = 0; // retryAfterSec
 const seen: string[] = [];
-const issued = new WeakSet<object>();
 const SS_KEY = 'mkp1:hold';
 
 try {
@@ -650,7 +749,7 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 		}
 		if (parsed.mode === 'fallback') return toFallback(false);
 
-		issued.add(parsed.view);
+		managedAdViews.add(parsed.view);
 		cur = {
 			view: parsed.view,
 			impToken: parsed.impToken,
@@ -891,7 +990,7 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 	});
 
 	const isManaged = (x: unknown): x is ManagedAdView =>
-		x != null && typeof x === 'object' && issued.has(toRaw(x));
+		x != null && typeof x === 'object' && managedAdViews.has(toRaw(x));
 
 	return { pending, reserveStyle, isManaged };
 }

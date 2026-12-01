@@ -306,6 +306,13 @@ export class NotificationService implements OnApplicationShutdown {
 
 			notifications = notificationsRes.map(x => JSON.parse(x[1][1])) as MiNotification[];
 
+			if (untilId) {
+				notifications = notifications.filter(notification => notification.id < untilId);
+			}
+			if (sinceId) {
+				notifications = notifications.filter(notification => notification.id > sinceId);
+			}
+
 			if (includeTypes && includeTypes.length > 0) {
 				notifications = notifications.filter(notification => includeTypes.includes(notification.type));
 			} else if (excludeTypes && excludeTypes.length > 0) {

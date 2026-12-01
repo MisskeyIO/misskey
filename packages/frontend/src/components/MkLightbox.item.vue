@@ -199,10 +199,12 @@ import { getFileMenu } from '@/utility/get-file-menu.js';
 const props = defineProps<{
 	content: Content;
 	activated: boolean;
+	sensitiveRevealed?: boolean;
 }>();
 
 const emit = defineEmits<{
 	(ev: 'close', withAnimation: boolean): void;
+	(ev: 'revealSensitive'): void;
 	(ev: 'horizontalSwipe', offset: number): void;
 	(ev: 'next'): void;
 	(ev: 'prev'): void;
@@ -305,6 +307,10 @@ function shouldHideInGallery(content: Content): boolean {
 
 	// 表示を承認済みの画像だけ、再確認せずに開く。
 	if (content.file.isSensitive && content.initiallyRevealed) {
+		return false;
+	}
+
+	if (content.file.isSensitive && props.sensitiveRevealed && prefer.s.nsfw === 'respect') {
 		return false;
 	}
 
@@ -828,6 +834,10 @@ watch(sensitiveContentConsent, () => {
 	if (props.content.file?.isSensitive && sensitiveContentConsent.value !== true) hide.value = true;
 });
 
+watch(() => props.sensitiveRevealed, () => {
+	if (hide.value && !shouldHideInGallery(props.content)) hide.value = false;
+});
+
 watch(rootEl, (newRootEl) => {
 	if (newRootEl == null) return;
 
@@ -867,6 +877,7 @@ async function onHiddenClick() {
 	if (hide.value) {
 		if (props.content.file == null || await canRevealFile(props.content.file)) {
 			hide.value = false;
+			if (props.content.file?.isSensitive) emit('revealSensitive');
 			if (props.content.type === 'video' && videoEl.value != null) {
 				videoEl.value.play();
 			}

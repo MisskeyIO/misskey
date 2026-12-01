@@ -109,6 +109,47 @@ describe('SentryTelemetryAdapter trace context', () => {
 	});
 });
 
+describe('SentryTelemetryAdapter.runWithoutActiveSpan', () => {
+	test.each([
+		{ activeSpan: undefined, state: 'without an active span' },
+		{ activeSpan: {}, state: 'with an active span' },
+	])('preserves callback results and errors $state', async ({ activeSpan }) => {
+		const withActiveSpan = vi.fn((_span: null, fn: () => unknown) => fn());
+		vi.doMock('@sentry/node', () => ({
+			init: vi.fn(),
+			getActiveSpan: vi.fn(() => activeSpan),
+			withActiveSpan,
+		}));
+		vi.doMock('@sentry/profiling-node', () => ({
+			nodeProfilingIntegration: vi.fn(),
+		}));
+
+		try {
+			const adapter = await SentryTelemetryAdapter.create({
+				enableNodeProfiling: false,
+				options: {},
+			});
+			const value = { result: true };
+			const error = new Error('callback failed');
+			const returnValue = vi.fn(() => value);
+			const throwError = vi.fn(() => { throw error; });
+
+			expect(adapter.runWithoutActiveSpan(returnValue)).toBe(value);
+			expect(() => adapter.runWithoutActiveSpan(throwError)).toThrow(expect.toSatisfy((thrown: unknown) => thrown === error));
+			expect(returnValue).toHaveBeenCalledOnce();
+			expect(throwError).toHaveBeenCalledOnce();
+			if (activeSpan == null) {
+				expect(withActiveSpan).not.toHaveBeenCalled();
+			} else {
+				expect(withActiveSpan.mock.calls).toEqual([[null, returnValue], [null, throwError]]);
+			}
+		} finally {
+			vi.doUnmock('@sentry/node');
+			vi.doUnmock('@sentry/profiling-node');
+		}
+	});
+});
+
 describe('SentryTelemetryAdapter.shutdown', () => {
 	test('bounds Sentry.close() with a timeout so a stuck transport cannot hang process shutdown', async () => {
 		const close = vi.fn().mockResolvedValue(true);

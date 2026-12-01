@@ -58,6 +58,8 @@ export default class Connection {
 	private wsConnection: WebSocket.WebSocket;
 	public subscriber: StreamEventEmitter;
 	private channels: Map<string, Channel> = new Map();
+	private channelTokens: Map<string, symbol> = new Map();
+	private disposed = false;
 	private subscribingNotes: Partial<Record<string, number>> = {};
 	public userProfile: MiUserProfile | null = null;
 	public isModerator = false;
@@ -96,7 +98,7 @@ export default class Connection {
 
 	@bindThis
 	public async fetch() {
-		if (this.user == null) return;
+		if (this.disposed || this.user == null) return;
 		const [
 			userProfile,
 			following,
@@ -114,6 +116,8 @@ export default class Connection {
 			this.cacheService.userBlockedCache.fetch(this.user.id),
 			this.cacheService.renoteMutingsCache.fetch(this.user.id),
 		]);
+		if (this.disposed) return;
+
 		this.userProfile = userProfile;
 		this.following = following;
 		this.followingChannels = followingChannels;
@@ -126,18 +130,27 @@ export default class Connection {
 
 	@bindThis
 	public async init() {
-		if (this.user != null) {
+		if (!this.disposed && this.user != null) {
 			await this.fetch();
-			this.isModerator = await this.roleService.isModerator(this.user);
+			if (this.disposed) return;
+
+			const isModerator = await this.roleService.isModerator(this.user);
+			if (this.disposed) return;
+
+			this.isModerator = isModerator;
 
 			if (!this.fetchIntervalId) {
-				this.fetchIntervalId = setInterval(this.fetch, 1000 * 10);
+				this.fetchIntervalId = setInterval(() => {
+					this.fetch().catch(() => {});
+				}, 1000 * 10);
 			}
 		}
 	}
 
 	@bindThis
 	public async listen(subscriber: EventEmitter, wsConnection: WebSocket.WebSocket) {
+		if (this.disposed) return;
+
 		this.subscriber = subscriber;
 
 		this.wsConnection = wsConnection;
@@ -255,7 +268,8 @@ export default class Connection {
 		if (typeof channel !== 'string') return;
 		if (typeof pong !== 'boolean' && typeof pong !== 'undefined' && pong !== null) return;
 		if (typeof params !== 'undefined' && !isJsonObject(params)) return;
-		this.connectChannel(id, params, channel, pong ?? undefined);
+		// A rejected connection request has no response in the streaming protocol.
+		this.connectChannel(id, params, channel, pong ?? undefined).catch(() => {});
 	}
 
 	/**
@@ -285,11 +299,13 @@ export default class Connection {
 	 */
 	@bindThis
 	public async connectChannel(id: string, params: JsonObject | undefined, channel: string, pong = false) {
-		if (this.channels.has(id)) {
+		if (this.disposed) return;
+
+		if (this.channels.has(id) || this.channelTokens.has(id)) {
 			this.disconnectChannel(id);
 		}
 
-		if (this.channels.size >= MAX_CHANNELS_PER_CONNECTION) {
+		if (this.channelTokens.size >= MAX_CHANNELS_PER_CONNECTION) {
 			return;
 		}
 
@@ -305,25 +321,47 @@ export default class Connection {
 		}
 
 		// 共有可能チャンネルに接続しようとしていて、かつそのチャンネルに既に接続していたら無意味なので無視
-		if (channelConstructor.shouldShare) {
-			for (const c of this.channels.values()) {
-				if (c.chName === channel) {
-					return;
-				}
+		const alreadyShared = () => channelConstructor.shouldShare && this.channels.values().some(c => c.chName === channel);
+		if (alreadyShared()) return;
+
+		const token = Symbol();
+		this.channelTokens.set(id, token);
+		let ch: Channel | undefined;
+		let valid: boolean | void;
+		try {
+			const contextId = ContextIdFactory.create();
+			const dimension = typeof params?.dimension === 'number' ? params.dimension : null;
+			this.moduleRef.registerRequestByContextId<ChannelRequest>({
+				id,
+				connection: this,
+				dimension: this.normalizeDimension(dimension) ?? 0,
+			}, contextId);
+			ch = await this.moduleRef.create<Channel>(channelConstructor, contextId);
+			if (this.disposed || this.channelTokens.get(id) !== token) return;
+			if (alreadyShared()) {
+				this.channelTokens.delete(id);
+				return;
 			}
+
+			this.channels.set(ch.id, ch);
+			valid = await ch.init(params ?? {});
+		} catch (err) {
+			if (ch && this.channels.get(ch.id) === ch) this.channels.delete(ch.id);
+			if (this.channelTokens.get(id) === token) this.channelTokens.delete(id);
+			try {
+				ch?.dispose?.();
+			} catch {
+				// Preserve the initialization error.
+			}
+			throw err;
 		}
 
-		const contextId = ContextIdFactory.create();
-		const dimension = typeof params?.dimension === 'number' ? params.dimension : null;
-		this.moduleRef.registerRequestByContextId<ChannelRequest>({
-			id: id,
-			connection: this,
-			dimension: this.normalizeDimension(dimension) ?? 0,
-		}, contextId);
-		const ch: Channel = await this.moduleRef.create<Channel>(channelConstructor, contextId);
-
-		this.channels.set(ch.id, ch);
-		const valid = await ch.init(params ?? {});
+		if (this.disposed || this.channelTokens.get(id) !== token) {
+			// Initialization can add subscriptions or timers after disconnectChannel has run.
+			if (this.channels.get(ch.id) === ch) this.channels.delete(ch.id);
+			ch.dispose?.();
+			return;
+		}
 		if (typeof valid === 'boolean' && !valid) {
 			// 初期化処理の結果、接続拒否されたので切断
 			this.disconnectChannel(id);
@@ -369,12 +407,10 @@ export default class Connection {
 	 */
 	@bindThis
 	public disconnectChannel(id: string) {
+		this.channelTokens.delete(id);
 		const channel = this.channels.get(id);
-
-		if (channel) {
-			if (channel.dispose) channel.dispose();
-			this.channels.delete(id);
-		}
+		this.channels.delete(id);
+		channel?.dispose?.();
 	}
 
 	/**
@@ -399,10 +435,21 @@ export default class Connection {
 	 */
 	@bindThis
 	public dispose() {
+		if (this.disposed) return;
+		this.disposed = true;
+
 		if (this.fetchIntervalId) clearInterval(this.fetchIntervalId);
+		this.fetchIntervalId = null;
+		this.wsConnection?.off('message', this.onWsConnectionMessage);
+		this.channelTokens.clear();
 		for (const c of this.channels.values()) {
-			if (c.dispose) c.dispose();
+			try {
+				c.dispose?.();
+			} catch {
+				// Continue disposing remaining channels so their timers and listeners are released.
+			}
 		}
+		this.channels.clear();
 	}
 }
 

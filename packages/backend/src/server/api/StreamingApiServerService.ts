@@ -12,6 +12,7 @@ import type { MiAccessToken } from '@/models/_.js';
 import { bindThis } from '@/decorators.js';
 import { MiLocalUser } from '@/models/User.js';
 import { UserService } from '@/core/UserService.js';
+import { runWithoutActiveSpan } from '@/core/telemetry/telemetry-registry.js';
 import { AuthenticateService, AuthenticationError } from './AuthenticateService.js';
 import MainStreamConnection, { ConnectionRequest } from './stream/Connection.js';
 import type * as http from 'node:http';
@@ -148,8 +149,10 @@ export class StreamingApiServerService {
 		const globalEv = new EventEmitter();
 
 		this.redisForSub.on('message', (_: string, data: string) => {
-			const parsed = JSON.parse(data);
-			globalEv.emit('message', parsed);
+			runWithoutActiveSpan(() => {
+				const parsed = JSON.parse(data);
+				globalEv.emit('message', parsed);
+			});
 		});
 
 		this.#wss.on('connection', async (connection: WebSocket.WebSocket, request: http.IncomingMessage, ctx: {

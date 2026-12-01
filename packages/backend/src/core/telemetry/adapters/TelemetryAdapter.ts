@@ -40,6 +40,9 @@ export interface TelemetryAdapter {
 	 */
 	startSpan<T>(name: string, fn: () => T): T;
 
+	/** 関数とそこから始まる非同期処理を現在のSpanから切り離す。 */
+	runWithoutActiveSpan?<T>(fn: () => T): T;
+
 	/**
 	 * プロセス終了時にtelemetry backendへ残りのデータをflushする。
 	 * 実装側ではtransport停止に引きずられないよう、待機時間に上限を設ける。

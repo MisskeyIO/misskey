@@ -5,7 +5,6 @@
 
 import { URL, domainToASCII } from 'node:url';
 import { isIP } from 'node:net';
-import psl from 'psl';
 import semver from 'semver';
 import { Inject, Injectable } from '@nestjs/common';
 import { DI } from '@/di-symbols.js';
@@ -13,7 +12,7 @@ import type { Config } from '@/config.js';
 import { MiMeta, SoftwareSuspension } from '@/models/Meta.js';
 import { MiInstance } from '@/models/Instance.js';
 import { bindThis } from '@/decorators.js';
-import { isPslError } from '@/misc/psl.js';
+import { getPsl, isPslError } from '@/misc/psl.js';
 import { testRe2 } from '@/misc/re2-cache.js';
 import type { IObject } from '@/core/activitypub/type.js';
 
@@ -173,6 +172,7 @@ export class UtilityService {
 		// -----------------------------
 		// 2. ホストの場合の処理
 		// -----------------------------
+		const psl = getPsl();
 		const parsedA = psl.parse(hostA);
 		const parsedB = psl.parse(hostB);
 

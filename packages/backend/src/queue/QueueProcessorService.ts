@@ -81,19 +81,37 @@ function getJobInfo(job: Bull.Job | undefined, increment = false): string {
 	return `id=${job.id} attempts=${currentAttempts}/${maxAttempts} age=${formated}`;
 }
 
+const workerFamilies = [
+	'system',
+	'endedpollnotification',
+	'deliver',
+	'inbox',
+	'relationship',
+	'objectstorage',
+	'userwebhook',
+	'systemwebhook',
+	'db',
+] as const;
+
+type WorkerFamily = typeof workerFamilies[number];
+
+function parseWorkerAllowlist(value: string | undefined): ReadonlySet<string> | undefined {
+	if (!value?.trim()) return undefined;
+
+	const families = new Set(value.split(',').map(name => name.trim().toLowerCase()).filter(Boolean));
+	for (const name of families) {
+		if (!workerFamilies.some(family => family === name)) {
+			throw new Error(`Unknown worker family "${name}" in MK_QUEUE_WORKERS. Supported families: ${workerFamilies.join(', ')}`);
+		}
+	}
+	return families;
+}
+
 @Injectable()
 export class QueueProcessorService implements OnApplicationShutdown {
 	private logger: Logger;
-	private systemQueueWorker: Bull.Worker;
-	private dbQueueWorker: Bull.Worker;
-	private deliverQueueWorkers: Bull.Worker[];
-	private inboxQueueWorkers: Bull.Worker[];
-	private userWebhookDeliverQueueWorker: Bull.Worker;
-	private systemWebhookDeliverQueueWorker: Bull.Worker;
-	private relationshipQueueWorkers: Bull.Worker[];
-	private objectStorageQueueWorker: Bull.Worker;
-	private endedPollNotificationQueueWorker: Bull.Worker;
-	private postScheduledNoteQueueWorker: Bull.Worker;
+	private readonly workers: Bull.Worker[] = [];
+	private readonly runsSystemWorkers: boolean;
 
 	constructor(
 		@Inject(DI.config)
@@ -143,6 +161,9 @@ export class QueueProcessorService implements OnApplicationShutdown {
 		private cleanRemoteNotesProcessorService: CleanRemoteNotesProcessorService,
 	) {
 		this.logger = this.queueLoggerService.logger;
+		const allowlist = parseWorkerAllowlist(process.env.MK_QUEUE_WORKERS);
+		const enabled = (family: WorkerFamily) => allowlist?.has(family) ?? true;
+		this.runsSystemWorkers = enabled('system');
 
 		function renderError(e?: Error) {
 			// 何故かeがundefinedで来ることがある
@@ -172,7 +193,7 @@ export class QueueProcessorService implements OnApplicationShutdown {
 
 		// 以下の各 Worker はジョブの実処理全体を worker span で囲む。
 		//#region system
-		{
+		if (this.runsSystemWorkers) {
 			const processor = (job: Bull.Job) => {
 				switch (job.name) {
 					case 'scheduledNote':
@@ -205,7 +226,7 @@ export class QueueProcessorService implements OnApplicationShutdown {
 			};
 			const logger = this.logger.createSubLogger('system');
 
-			this.systemQueueWorker = new Bull.Worker(QUEUE.SYSTEM, (job) => {
+			const worker = new Bull.Worker(QUEUE.SYSTEM, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: System: ' + job.name,
@@ -223,16 +244,17 @@ export class QueueProcessorService implements OnApplicationShutdown {
 				autorun: false,
 			});
 
-			this.systemQueueWorker
+			worker
 				.on('active', (job) => logger.debug(`active id=${job.id}`))
 				.on('completed', (job, result) => logger.debug(`completed(${result}) id=${job.id}`))
 				.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
 				.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
+			this.workers.push(worker);
 		}
 		//#endregion
 
 		//#region db
-		{
+		if (enabled('db')) {
 			const processor = (job: Bull.Job) => {
 				switch (job.name) {
 					case 'deleteDriveFiles':
@@ -268,7 +290,7 @@ export class QueueProcessorService implements OnApplicationShutdown {
 			};
 			const logger = this.logger.createSubLogger('db');
 
-			this.dbQueueWorker = new Bull.Worker(QUEUE.DB, (job) => {
+			const worker = new Bull.Worker(QUEUE.DB, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: DB: ' + job.name,
@@ -286,19 +308,20 @@ export class QueueProcessorService implements OnApplicationShutdown {
 				autorun: false,
 			});
 
-			this.dbQueueWorker
+			worker
 				.on('active', (job) => logger.debug(`active id=${job.id}`))
 				.on('completed', (job, result) => logger.debug(`completed(${result}) id=${job.id}`))
 				.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
 				.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
+			this.workers.push(worker);
 		}
 		//#endregion
 
 		//#region deliver
-		{
-			this.deliverQueueWorkers = this.config.redisForDeliverQueues
+		if (enabled('deliver')) {
+			this.config.redisForDeliverQueues
 				.filter((_, index) => process.env.QUEUE_WORKER_INDEX == null || index === Number.parseInt(process.env.QUEUE_WORKER_INDEX, 10))
-				.map((config, index) => {
+				.forEach((config, index) => {
 					const logger = this.logger.createSubLogger(`deliver-${index}`);
 					const worker = new Bull.Worker(formatQueueName(config, QUEUE.DELIVER), (job) => runQueueJob(
 						this.telemetryService,
@@ -330,16 +353,16 @@ export class QueueProcessorService implements OnApplicationShutdown {
 						.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
 						.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
 
-					return worker;
+					this.workers.push(worker);
 				});
 		}
 		//#endregion
 
 		//#region inbox
-		{
-			this.inboxQueueWorkers = this.config.redisForInboxQueues
+		if (enabled('inbox')) {
+			this.config.redisForInboxQueues
 				.filter((_, index) => process.env.QUEUE_WORKER_INDEX == null || index === Number.parseInt(process.env.QUEUE_WORKER_INDEX, 10))
-				.map((config, index) => {
+				.forEach((config, index) => {
 					const logger = this.logger.createSubLogger(`inbox-${index}`);
 					const worker = new Bull.Worker(formatQueueName(config, QUEUE.INBOX), (job) => runQueueJob(
 						this.telemetryService,
@@ -372,16 +395,16 @@ export class QueueProcessorService implements OnApplicationShutdown {
 						.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
 						.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
 
-					return worker;
+					this.workers.push(worker);
 				});
 		}
 		//#endregion
 
 		// #region user-webhook deliver
-		{
+		if (enabled('userwebhook')) {
 			const logger = this.logger.createSubLogger('user-webhook');
 
-			this.userWebhookDeliverQueueWorker = new Bull.Worker(QUEUE.USER_WEBHOOK_DELIVER, (job) => {
+			const worker = new Bull.Worker(QUEUE.USER_WEBHOOK_DELIVER, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: UserWebhookDeliver',
@@ -407,19 +430,20 @@ export class QueueProcessorService implements OnApplicationShutdown {
 				},
 			});
 
-			this.userWebhookDeliverQueueWorker
+			worker
 				.on('active', (job) => logger.debug(`active ${getJobInfo(job, true)} to=${job.data.to}`))
 				.on('completed', (job, result) => logger.debug(`completed(${result}) ${getJobInfo(job, true)} to=${job.data.to}`))
 				.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
 				.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
+			this.workers.push(worker);
 		}
 		//#endregion
 
 		//#region system-webhook deliver
-		{
+		if (enabled('systemwebhook')) {
 			const logger = this.logger.createSubLogger('system-webhook');
 
-			this.systemWebhookDeliverQueueWorker = new Bull.Worker(QUEUE.SYSTEM_WEBHOOK_DELIVER, (job) => {
+			const worker = new Bull.Worker(QUEUE.SYSTEM_WEBHOOK_DELIVER, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: SystemWebhookDeliver',
@@ -445,16 +469,17 @@ export class QueueProcessorService implements OnApplicationShutdown {
 				},
 			});
 
-			this.systemWebhookDeliverQueueWorker
+			worker
 				.on('active', (job) => logger.debug(`active ${getJobInfo(job, true)} to=${job.data.to}`))
 				.on('completed', (job, result) => logger.debug(`completed(${result}) ${getJobInfo(job, true)} to=${job.data.to}`))
 				.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
 				.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
+			this.workers.push(worker);
 		}
 		//#endregion
 
 		//#region relationship
-		{
+		if (enabled('relationship')) {
 			const processor = (job: Bull.Job) => {
 				switch (job.name) {
 					case 'follow': return this.relationshipProcessorService.processFollow(job);
@@ -464,9 +489,9 @@ export class QueueProcessorService implements OnApplicationShutdown {
 					default: throw new Error(`unrecognized job type ${job.name} for relationship`);
 				}
 			};
-			this.relationshipQueueWorkers = this.config.redisForRelationshipQueues
+			this.config.redisForRelationshipQueues
 				.filter((_, index) => process.env.QUEUE_WORKER_INDEX == null || index === Number.parseInt(process.env.QUEUE_WORKER_INDEX, 10))
-				.map((config, index) => {
+				.forEach((config, index) => {
 					const logger = this.logger.createSubLogger(`relationship-${index}`);
 					const worker = new Bull.Worker(formatQueueName(config, QUEUE.RELATIONSHIP), (job) => runQueueJob(
 						this.telemetryService,
@@ -495,13 +520,13 @@ export class QueueProcessorService implements OnApplicationShutdown {
 						.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
 						.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
 
-					return worker;
+					this.workers.push(worker);
 				});
 		}
 		//#endregion
 
 		//#region object storage
-		{
+		if (enabled('objectstorage')) {
 			const processor = (job: Bull.Job) => {
 				switch (job.name) {
 					case 'deleteFile': return this.deleteFileProcessorService.process(job);
@@ -511,7 +536,7 @@ export class QueueProcessorService implements OnApplicationShutdown {
 			};
 			const logger = this.logger.createSubLogger('objectStorage');
 
-			this.objectStorageQueueWorker = new Bull.Worker(QUEUE.OBJECT_STORAGE, (job) => {
+			const worker = new Bull.Worker(QUEUE.OBJECT_STORAGE, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: ObjectStorage: ' + job.name,
@@ -530,19 +555,20 @@ export class QueueProcessorService implements OnApplicationShutdown {
 				concurrency: 16,
 			});
 
-			this.objectStorageQueueWorker
+			worker
 				.on('active', (job) => logger.debug(`active id=${job.id}`))
 				.on('completed', (job, result) => logger.debug(`completed(${result}) id=${job.id}`))
 				.on('error', (err: Error) => logger.error(`error ${err.name}: ${err.message}`, { e: renderError(err) }))
 				.on('stalled', (jobId) => logger.warn(`stalled id=${jobId}`));
+			this.workers.push(worker);
 		}
 		//#endregion
 
 		//#region ended poll notification
-		{
+		if (enabled('endedpollnotification')) {
 			const logger = this.logger.createSubLogger('ended-poll-notification');
 
-			this.endedPollNotificationQueueWorker = new Bull.Worker(QUEUE.ENDED_POLL_NOTIFICATION, (job) => {
+			const worker = new Bull.Worker(QUEUE.ENDED_POLL_NOTIFICATION, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: EndedPollNotification',
@@ -559,14 +585,15 @@ export class QueueProcessorService implements OnApplicationShutdown {
 				...baseWorkerOptions(this.config.redisForEndedPollNotificationQueue, this.config.bullmqWorkerOptions, QUEUE.ENDED_POLL_NOTIFICATION),
 				autorun: false,
 			});
+			this.workers.push(worker);
 		}
 		//#endregion
 
-		//#region post scheduled note
-		{
+		//#region post scheduled note (system family)
+		if (this.runsSystemWorkers) {
 			const logger = this.logger.createSubLogger('post-scheduled-note');
 
-			this.postScheduledNoteQueueWorker = new Bull.Worker(QUEUE.POST_SCHEDULED_NOTE, (job) => {
+			const worker = new Bull.Worker(QUEUE.POST_SCHEDULED_NOTE, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: PostScheduledNote',
@@ -583,46 +610,44 @@ export class QueueProcessorService implements OnApplicationShutdown {
 				...baseWorkerOptions(this.config.redisForSystemQueue, this.config.bullmqWorkerOptions, QUEUE.POST_SCHEDULED_NOTE),
 				autorun: false,
 			});
+			this.workers.push(worker);
 		}
 		//#endregion
+		if (allowlist && this.workers.length === 0) {
+			throw new Error('MK_QUEUE_WORKERS selected no workers. Check the family list and QUEUE_WORKER_INDEX against the configured shards.');
+		}
 	}
 
 	@bindThis
-	public async start(): Promise<void> {
-		await this.checkMissingScheduledNoteProcessorService.process();
+	public async start(waitUntilReady = false, onWorkerFailure?: () => void): Promise<void> {
+		if (this.runsSystemWorkers) {
+			await this.checkMissingScheduledNoteProcessorService.process();
+		}
 
-		await Promise.all([
-			this.systemQueueWorker.run(),
-			this.dbQueueWorker.run(),
-			...this.deliverQueueWorkers.map(worker => worker.run()),
-			...this.inboxQueueWorkers.map(worker => worker.run()),
-			this.userWebhookDeliverQueueWorker.run(),
-			this.systemWebhookDeliverQueueWorker.run(),
-			...this.relationshipQueueWorkers.map(worker => worker.run()),
-			this.objectStorageQueueWorker.run(),
-			this.endedPollNotificationQueueWorker.run(),
-			this.postScheduledNoteQueueWorker.run(),
-		]);
+		const running = Promise.all(this.workers.map(worker => worker.run()));
+		if (waitUntilReady) {
+			// run() stays pending until the workers stop. Reject startup if it fails
+			// before readiness, and keep reporting run errors after startup.
+			const ready = Promise.all(this.workers.map(worker => worker.waitUntilReady()));
+			const observedRun = running.catch(error => {
+				onWorkerFailure?.();
+				this.logger.error(error as Error);
+				throw error;
+			});
+			// The race handles both rejections even after the first promise settles.
+			await Promise.race([ready, observedRun]);
+		} else {
+			await running;
+		}
 	}
 
 	@bindThis
 	public async stop(): Promise<void> {
-		await Promise.all([
-			this.systemQueueWorker.close(),
-			this.dbQueueWorker.close(),
-			...this.deliverQueueWorkers.map(worker => worker.close()),
-			...this.inboxQueueWorkers.map(worker => worker.close()),
-			this.userWebhookDeliverQueueWorker.close(),
-			this.systemWebhookDeliverQueueWorker.close(),
-			...this.relationshipQueueWorkers.map(worker => worker.close()),
-			this.objectStorageQueueWorker.close(),
-			this.endedPollNotificationQueueWorker.close(),
-			this.postScheduledNoteQueueWorker.close(),
-		]);
+		await Promise.all(this.workers.map(worker => worker.close()));
 	}
 
 	@bindThis
-	public async onApplicationShutdown(signal?: string | undefined): Promise<void> {
+	public async onApplicationShutdown(): Promise<void> {
 		await this.stop();
 	}
 }

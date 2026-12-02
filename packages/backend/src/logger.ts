@@ -9,7 +9,7 @@ import type { LogEntryInput, LogLevel, LoggerContext, LogWriteInput } from './lo
 import type { Keyword } from 'color-convert';
 
 // 旧APIのdataは表示用の任意値を受け取り、Errorや配列も既存呼び出しで使用されています。
-type LegacyData = Record<string, any> | null;
+type LegacyData = object | null;
 
 /**
  * ロガー名の階層と従来の公開APIを提供する薄い窓口です。
@@ -35,6 +35,11 @@ export default class Logger {
 		const logger = new Logger(context, color);
 		logger.context = [...this.context, ...logger.context];
 		return logger;
+	}
+
+	/** メッセージの組み立て前にログの出力条件を確認します。 */
+	public isLevelEnabled(level: LogLevel): boolean {
+		return logManager.isLevelEnabled(level, this.context);
 	}
 
 	/**
@@ -82,9 +87,8 @@ export default class Logger {
 	public error(x: LogEntryInput | string | Error, data?: LegacyData, important = false): void {
 		if (x instanceof Error) {
 			// エラー本体も第2引数へ残し、従来どおりスタックなどを確認できるようにします。
-			data = data ?? {};
-			data.e = x;
-			this.log('error', x.toString(), data, important, undefined, x);
+			const errorData = Object.assign(data ?? {}, { e: x });
+			this.log('error', x.toString(), errorData, important, undefined, x);
 		} else if (typeof x === 'string') {
 			this.log('error', x, data, important);
 		} else {
@@ -107,7 +111,7 @@ export default class Logger {
 
 	/** 処理が成功したことを、従来のDONE表示で記録します。 */
 	@bindThis
-	public succ(message: string, data?: Record<string, any> | null, important = false): void {
+	public succ(message: string, data?: LegacyData, important = false): void {
 		this.log('info', message, data, important, 'success');
 	}
 

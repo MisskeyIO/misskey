@@ -4,6 +4,7 @@
  */
 
 import { createSecureContext } from 'node:tls';
+import { ModulesContainer } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { Redis } from 'ioredis';
 import { afterEach, assert, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -12,6 +13,7 @@ import { DI } from '@/di-symbols.js';
 import { createPostgresDataSource } from '@/postgres.js';
 import { QueueProcessorService } from '@/queue/QueueProcessorService.js';
 import type { Config, RedisOptionsSource } from '@/config.js';
+import type { ModuleRef } from '@nestjs/core';
 import type { QueueOptions, RedisConnection, WorkerOptions } from 'bullmq';
 
 const { Queue, Worker } = vi.hoisted(() => ({
@@ -39,6 +41,20 @@ vi.mock('bullmq', async (importOriginal) => ({
 	Queue,
 	Worker,
 }));
+
+vi.mock('@/core/CoreModule.js', async () => {
+	const { Module } = await import('@nestjs/common');
+	@Module({})
+	class CoreModule {}
+	return { CoreModule };
+});
+
+vi.mock('@/GlobalModule.js', async () => {
+	const { Module } = await import('@nestjs/common');
+	@Module({})
+	class GlobalModule {}
+	return { GlobalModule };
+});
 
 const redisConfig: RedisOptionsSource = { host: 'redis', port: 6379, pass: 'test', password: 'test', lazyConnect: true };
 
@@ -73,6 +89,53 @@ afterEach(() => {
 });
 
 describe('BullMQ producer Redis connections', () => {
+	beforeEach(() => {
+		vi.stubEnv('MK_ONLY_QUEUE', undefined);
+		vi.stubEnv('MK_ONLY_STREAMING', undefined);
+	});
+
+	test.each(['MK_ONLY_STREAMING', 'MK_ONLY_QUEUE'])('closes unused producers on %s without creating any queues', async role => {
+		vi.stubEnv(role, 'true');
+		const connect = vi.spyOn(Redis.prototype, 'connect');
+		const app = await createQueueModule(queueConfig());
+		await app.init();
+		expect(app.get(QueueModule).deliverQueue.queues.map(queue => queue.name)).toEqual(['deliver-0', 'deliver-1']);
+		await app.close();
+		expect(Queue).not.toHaveBeenCalled();
+		expect(connect).not.toHaveBeenCalled();
+	});
+
+	test('starts Redis on first use and closes only the initialized producer', async () => {
+		vi.stubEnv('MK_ONLY_QUEUE', 'true');
+		const { Queue: RealQueue } = await vi.importActual<typeof import('bullmq')>('bullmq');
+
+		function createRealQueue(name: string, opts: QueueOptions, Connection: typeof RedisConnection) {
+			return new RealQueue(name, { ...opts, skipMetasUpdate: true }, Connection) as unknown as InstanceType<typeof Queue>;
+		}
+
+		Queue.mockImplementationOnce(createRealQueue);
+		const connect = vi.spyOn(Redis.prototype, 'connect').mockImplementation(async function (this: Redis) {
+			this.status = 'ready';
+		});
+		vi.spyOn(Redis.prototype, 'info').mockResolvedValue('redis_version:7.2.0\n');
+		const quit = vi.spyOn(Redis.prototype, 'quit').mockResolvedValue('OK');
+		const close = vi.spyOn(RealQueue.prototype, 'close');
+		const app = await createQueueModule(queueConfig());
+		try {
+			await app.init();
+			expect(connect).not.toHaveBeenCalled();
+			const queue = app.get(QueueModule).deliverQueue.queues[1];
+			const clients = await Promise.all([queue.waitUntilReady(), queue.waitUntilReady()]);
+			expect(clients[0]).toBe(clients[1]);
+			expect(connect).toHaveBeenCalledOnce();
+			expect(Queue).toHaveBeenCalledExactlyOnceWith('deliver-1', expect.any(Object), expect.any(Function));
+		} finally {
+			await app.close();
+		}
+		expect(close).toHaveBeenCalledOnce();
+		expect(quit).toHaveBeenCalledOnce();
+	});
+
 	test('shares equivalent options across queue names and prefixes while preserving queue keys', async () => {
 		const fromUrl = { ...redisConfig, url: 'redis://redis:6379/0' };
 		const config = {
@@ -231,12 +294,15 @@ describe('MK_QUEUE_WORKERS', () => {
 
 	function createService() {
 		const logger = { createSubLogger: () => ({}) };
-		// The selected processors are only called when executing jobs, except for
-		// the pending scheduled-post recovery done as part of starting system workers.
-		const processors = Array.from({ length: QueueProcessorService.length - 2 }, () => ({ process: recoverSchedules }));
-		return new QueueProcessorService(
-			...([queueConfig(), { logger }, ...processors] as unknown as ConstructorParameters<typeof QueueProcessorService>),
+		const moduleRef = { get: () => ({ process: recoverSchedules }) } as unknown as ModuleRef;
+		const service = new QueueProcessorService(
+			queueConfig(),
+			{ logger } as unknown as ConstructorParameters<typeof QueueProcessorService>[1],
+			{} as ConstructorParameters<typeof QueueProcessorService>[2],
+			moduleRef,
 		);
+		service.onModuleInit();
+		return service;
 	}
 
 	test.each([undefined, '', '  '])('uses all configured worker families by default (%s), respecting the shard index', async allowlist => {
@@ -287,6 +353,64 @@ describe('MK_QUEUE_WORKERS', () => {
 		vi.stubEnv('MK_QUEUE_WORKERS', allowlist);
 		vi.stubEnv('QUEUE_WORKER_INDEX', index);
 		expect(createService).toThrow(error);
+		expect(Worker).not.toHaveBeenCalled();
+	});
+});
+
+describe('QueueProcessorModule', () => {
+	beforeEach(() => {
+		vi.resetModules();
+		vi.stubEnv('QUEUE_WORKER_INDEX', '1');
+	});
+
+	test.each([
+		['deliver', 1, ['DeliverProcessorService'], ['deliver-1']],
+		['inbox', 1, ['InboxProcessorService'], ['inbox-1']],
+		[undefined, 41, undefined, [
+			'system', 'db', 'deliver-1', 'inbox-1', 'userWebhookDeliver', 'systemWebhookDeliver',
+			'relationship-1', 'objectStorage', 'endedPollNotification', 'postScheduledNote',
+		]],
+	] as const)('instantiates and starts the enabled families (%s)', async (allowlist, count, processorNames, workerNames) => {
+		vi.stubEnv('MK_QUEUE_WORKERS', allowlist);
+		const { QueueProcessorModule } = await import('@/queue/QueueProcessorModule.js');
+		const { QueueProcessorService: Service } = await import('@/queue/QueueProcessorService.js');
+		const { LoggerService } = await import('@/core/LoggerService.js');
+		const { DI: tokens } = await import('@/di-symbols.js');
+		const createSubLogger = vi.fn(() => ({ info: vi.fn(), warn: vi.fn() }));
+		const app = await Test.createTestingModule({ imports: [QueueProcessorModule] })
+			.useMocker(token => {
+				if (token === tokens.config) return queueConfig();
+				if (token === LoggerService) return { getLogger: () => ({ createSubLogger }) };
+				return {};
+			})
+			.compile();
+		try {
+			const modules = app.get(ModulesContainer);
+			const processors = [...modules.values()]
+				.filter(module => module.metatype === QueueProcessorModule)
+				.flatMap(module => [...module.providers.values()])
+				.filter(provider => provider.metatype !== Service && provider.metatype?.name.endsWith('ProcessorService'));
+			expect(processors).toHaveLength(count);
+			for (const processor of processors) {
+				expect(processor.instance).toBeInstanceOf(processor.metatype);
+				expect(processor.instance).toHaveProperty('logger');
+			}
+			if (processorNames) expect(processors.map(processor => processor.metatype?.name)).toEqual(processorNames);
+
+			await app.init();
+			await app.get(Service).start(true);
+			expect(Worker.mock.calls.map(([name]) => name)).toEqual(workerNames);
+			for (const worker of Worker.mock.instances) expect(worker.run).toHaveBeenCalledOnce();
+		} finally {
+			await app.close();
+		}
+	});
+
+	test('rejects unknown worker families with the existing validation error', async () => {
+		vi.stubEnv('MK_QUEUE_WORKERS', 'deliver,xyz');
+		await expect(import('@/queue/QueueProcessorModule.js')).rejects.toThrow(
+			'Unknown worker family "xyz" in MK_QUEUE_WORKERS. Supported families: system, endedpollnotification, deliver, inbox, relationship, objectstorage, userwebhook, systemwebhook, db',
+		);
 		expect(Worker).not.toHaveBeenCalled();
 	});
 });

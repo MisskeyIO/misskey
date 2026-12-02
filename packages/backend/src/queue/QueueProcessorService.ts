@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Inject, Injectable, OnApplicationShutdown } from '@nestjs/common';
+import { Inject, Injectable, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
+import { ModuleRef } from '@nestjs/core';
 import * as Bull from 'bullmq';
 import type { Config } from '@/config.js';
 import { DI } from '@/di-symbols.js';
@@ -33,7 +34,6 @@ import { ImportMutingProcessorService } from './processors/ImportMutingProcessor
 import { ImportBlockingProcessorService } from './processors/ImportBlockingProcessorService.js';
 import { ImportUserListsProcessorService } from './processors/ImportUserListsProcessorService.js';
 import { ImportCustomEmojisProcessorService } from './processors/ImportCustomEmojisProcessorService.js';
-import { ImportAntennasProcessorService } from './processors/ImportAntennasProcessorService.js';
 import { UserSuspendProcessorService } from './processors/UserSuspendProcessorService.js';
 import { DeleteAccountProcessorService } from './processors/DeleteAccountProcessorService.js';
 import { ExportFavoritesProcessorService } from './processors/ExportFavoritesProcessorService.js';
@@ -54,6 +54,7 @@ import { CleanRemoteNotesProcessorService } from './processors/CleanRemoteNotesP
 import { QueueLoggerService } from './QueueLoggerService.js';
 import { QUEUE, baseWorkerOptions, formatQueueName } from './const.js';
 import { CleanBlockedRemoteCustomEmojisProcessorService } from './processors/CleanBlockedRemoteCustomEmojisProcessorService.js';
+import type { ImportAntennasProcessorService } from './processors/ImportAntennasProcessorService.js';
 
 // ref. https://github.com/misskey-dev/misskey/pull/7635#issue-971097019
 function httpRelatedBackoff(attemptsMade: number) {
@@ -93,77 +94,47 @@ const workerFamilies = [
 	'db',
 ] as const;
 
-type WorkerFamily = typeof workerFamilies[number];
+export type WorkerFamily = typeof workerFamilies[number];
 
-function parseWorkerAllowlist(value: string | undefined): ReadonlySet<string> | undefined {
+export function parseWorkerAllowlist(value: string | undefined): ReadonlySet<WorkerFamily> | undefined {
 	if (!value?.trim()) return undefined;
 
-	const families = new Set(value.split(',').map(name => name.trim().toLowerCase()).filter(Boolean));
-	for (const name of families) {
-		if (!workerFamilies.some(family => family === name)) {
+	const names = new Set(value.split(',').map(name => name.trim().toLowerCase()).filter(Boolean));
+	const families = new Set<WorkerFamily>();
+	for (const name of names) {
+		const family = workerFamilies.find(family => family === name);
+		if (!family) {
 			throw new Error(`Unknown worker family "${name}" in MK_QUEUE_WORKERS. Supported families: ${workerFamilies.join(', ')}`);
 		}
+		families.add(family);
 	}
 	return families;
 }
 
+export const IMPORT_ANTENNAS_PROCESSOR = Symbol('IMPORT_ANTENNAS_PROCESSOR');
+
 @Injectable()
-export class QueueProcessorService implements OnApplicationShutdown {
+export class QueueProcessorService implements OnModuleInit, OnApplicationShutdown {
 	private logger: Logger;
 	private readonly workers: Bull.Worker[] = [];
 	private readonly runsSystemWorkers: boolean;
+	private checkMissingScheduledNoteProcessorService: CheckMissingScheduledNoteProcessorService;
+	private readonly allowlist = parseWorkerAllowlist(process.env.MK_QUEUE_WORKERS);
 
 	constructor(
 		@Inject(DI.config)
 		private config: Config,
 		private queueLoggerService: QueueLoggerService,
 		private telemetryService: TelemetryService,
-		private userWebhookDeliverProcessorService: UserWebhookDeliverProcessorService,
-		private systemWebhookDeliverProcessorService: SystemWebhookDeliverProcessorService,
-		private endedPollNotificationProcessorService: EndedPollNotificationProcessorService,
-		private postScheduledNoteProcessorService: PostScheduledNoteProcessorService,
-		private deliverProcessorService: DeliverProcessorService,
-		private inboxProcessorService: InboxProcessorService,
-		private deleteDriveFilesProcessorService: DeleteDriveFilesProcessorService,
-		private exportCustomEmojisProcessorService: ExportCustomEmojisProcessorService,
-		private exportNotesProcessorService: ExportNotesProcessorService,
-		private exportClipsProcessorService: ExportClipsProcessorService,
-		private exportFavoritesProcessorService: ExportFavoritesProcessorService,
-		private exportFollowingProcessorService: ExportFollowingProcessorService,
-		private exportMutingProcessorService: ExportMutingProcessorService,
-		private exportBlockingProcessorService: ExportBlockingProcessorService,
-		private exportUserListsProcessorService: ExportUserListsProcessorService,
-		private exportAntennasProcessorService: ExportAntennasProcessorService,
-		private importFollowingProcessorService: ImportFollowingProcessorService,
-		private importMutingProcessorService: ImportMutingProcessorService,
-		private importBlockingProcessorService: ImportBlockingProcessorService,
-		private importUserListsProcessorService: ImportUserListsProcessorService,
-		private importCustomEmojisProcessorService: ImportCustomEmojisProcessorService,
-		private importAntennasProcessorService: ImportAntennasProcessorService,
-		private userSuspendProcessorService: UserSuspendProcessorService,
-		private deleteAccountProcessorService: DeleteAccountProcessorService,
-		private deleteFileProcessorService: DeleteFileProcessorService,
-		private cleanRemoteFilesProcessorService: CleanRemoteFilesProcessorService,
-		private relationshipProcessorService: RelationshipProcessorService,
-		private reportAbuseProcessorService: ReportAbuseProcessorService,
-		private resyncChartsProcessorService: ResyncChartsProcessorService,
-		private scheduledNoteProcessorService: ScheduledNoteProcessorService,
-		private tickChartsProcessorService: TickChartsProcessorService,
-		private cleanChartsProcessorService: CleanChartsProcessorService,
-		private aggregateRetentionProcessorService: AggregateRetentionProcessorService,
-		private checkExpiredMutingsProcessorService: CheckExpiredMutingsProcessorService,
-		private bakeBufferedReactionsProcessorService: BakeBufferedReactionsProcessorService,
-		private checkModeratorsActivityProcessorService: CheckModeratorsActivityProcessorService,
-		private checkMissingScheduledNoteProcessorService: CheckMissingScheduledNoteProcessorService,
-		private cleanProcessorService: CleanProcessorService,
-		private sendEmailProcessorService: SendEmailProcessorService,
-		private cleanBlockedRemoteCustomEmojisProcessorService: CleanBlockedRemoteCustomEmojisProcessorService,
-		private cleanRemoteNotesProcessorService: CleanRemoteNotesProcessorService,
+		private moduleRef: ModuleRef,
 	) {
 		this.logger = this.queueLoggerService.logger;
-		const allowlist = parseWorkerAllowlist(process.env.MK_QUEUE_WORKERS);
+		this.runsSystemWorkers = this.allowlist?.has('system') ?? true;
+	}
+
+	public onModuleInit(): void {
+		const { allowlist, moduleRef } = this;
 		const enabled = (family: WorkerFamily) => allowlist?.has(family) ?? true;
-		this.runsSystemWorkers = enabled('system');
 
 		function renderError(e?: Error) {
 			// 何故かeがundefinedで来ることがある
@@ -194,32 +165,45 @@ export class QueueProcessorService implements OnApplicationShutdown {
 		// 以下の各 Worker はジョブの実処理全体を worker span で囲む。
 		//#region system
 		if (this.runsSystemWorkers) {
+			const scheduledNoteProcessorService = moduleRef.get(ScheduledNoteProcessorService);
+			const tickChartsProcessorService = moduleRef.get(TickChartsProcessorService);
+			const resyncChartsProcessorService = moduleRef.get(ResyncChartsProcessorService);
+			const cleanChartsProcessorService = moduleRef.get(CleanChartsProcessorService);
+			const aggregateRetentionProcessorService = moduleRef.get(AggregateRetentionProcessorService);
+			const checkExpiredMutingsProcessorService = moduleRef.get(CheckExpiredMutingsProcessorService);
+			this.checkMissingScheduledNoteProcessorService = moduleRef.get(CheckMissingScheduledNoteProcessorService);
+			const bakeBufferedReactionsProcessorService = moduleRef.get(BakeBufferedReactionsProcessorService);
+			const checkModeratorsActivityProcessorService = moduleRef.get(CheckModeratorsActivityProcessorService);
+			const cleanProcessorService = moduleRef.get(CleanProcessorService);
+			const sendEmailProcessorService = moduleRef.get(SendEmailProcessorService);
+			const cleanRemoteNotesProcessorService = moduleRef.get(CleanRemoteNotesProcessorService);
+
 			const processor = (job: Bull.Job) => {
 				switch (job.name) {
 					case 'scheduledNote':
-						return this.scheduledNoteProcessorService.process(job);
+						return scheduledNoteProcessorService.process(job);
 					case 'tickCharts':
-						return this.tickChartsProcessorService.process();
+						return tickChartsProcessorService.process();
 					case 'resyncCharts':
-						return this.resyncChartsProcessorService.process();
+						return resyncChartsProcessorService.process();
 					case 'cleanCharts':
-						return this.cleanChartsProcessorService.process();
+						return cleanChartsProcessorService.process();
 					case 'aggregateRetention':
-						return this.aggregateRetentionProcessorService.process();
+						return aggregateRetentionProcessorService.process();
 					case 'checkExpiredMutings':
-						return this.checkExpiredMutingsProcessorService.process();
+						return checkExpiredMutingsProcessorService.process();
 					case 'checkMissingScheduledNote':
 						return this.checkMissingScheduledNoteProcessorService.process();
 					case 'bakeBufferedReactions':
-						return this.bakeBufferedReactionsProcessorService.process();
+						return bakeBufferedReactionsProcessorService.process();
 					case 'checkModeratorsActivity':
-						return this.checkModeratorsActivityProcessorService.process();
+						return checkModeratorsActivityProcessorService.process();
 					case 'clean':
-						return this.cleanProcessorService.process();
+						return cleanProcessorService.process();
 					case 'sendEmail':
-						return this.sendEmailProcessorService.process(job);
+						return sendEmailProcessorService.process(job);
 					case 'cleanRemoteNotes':
-						return this.cleanRemoteNotesProcessorService.process(job);
+						return cleanRemoteNotesProcessorService.process(job);
 					default:
 						throw new Error(`unrecognized job type ${job.name} for system`);
 				}
@@ -255,36 +239,57 @@ export class QueueProcessorService implements OnApplicationShutdown {
 
 		//#region db
 		if (enabled('db')) {
+			const deleteDriveFilesProcessorService = moduleRef.get(DeleteDriveFilesProcessorService);
+			const exportCustomEmojisProcessorService = moduleRef.get(ExportCustomEmojisProcessorService);
+			const exportNotesProcessorService = moduleRef.get(ExportNotesProcessorService);
+			const exportClipsProcessorService = moduleRef.get(ExportClipsProcessorService);
+			const exportFavoritesProcessorService = moduleRef.get(ExportFavoritesProcessorService);
+			const exportFollowingProcessorService = moduleRef.get(ExportFollowingProcessorService);
+			const exportMutingProcessorService = moduleRef.get(ExportMutingProcessorService);
+			const exportBlockingProcessorService = moduleRef.get(ExportBlockingProcessorService);
+			const exportUserListsProcessorService = moduleRef.get(ExportUserListsProcessorService);
+			const exportAntennasProcessorService = moduleRef.get(ExportAntennasProcessorService);
+			const importFollowingProcessorService = moduleRef.get(ImportFollowingProcessorService);
+			const importMutingProcessorService = moduleRef.get(ImportMutingProcessorService);
+			const importBlockingProcessorService = moduleRef.get(ImportBlockingProcessorService);
+			const importUserListsProcessorService = moduleRef.get(ImportUserListsProcessorService);
+			const importCustomEmojisProcessorService = moduleRef.get(ImportCustomEmojisProcessorService);
+			const importAntennasProcessorService = moduleRef.get<ImportAntennasProcessorService>(IMPORT_ANTENNAS_PROCESSOR);
+			const deleteAccountProcessorService = moduleRef.get(DeleteAccountProcessorService);
+			const userSuspendProcessorService = moduleRef.get(UserSuspendProcessorService);
+			const reportAbuseProcessorService = moduleRef.get(ReportAbuseProcessorService);
+			const cleanBlockedRemoteCustomEmojisProcessorService = moduleRef.get(CleanBlockedRemoteCustomEmojisProcessorService);
+
 			const processor = (job: Bull.Job) => {
 				switch (job.name) {
 					case 'deleteDriveFiles':
-						return this.deleteDriveFilesProcessorService.process(job);
+						return deleteDriveFilesProcessorService.process(job);
 					case 'exportCustomEmojis':
-						return this.exportCustomEmojisProcessorService.process(job);
+						return exportCustomEmojisProcessorService.process(job);
 					case 'exportNotes':
-						return this.exportNotesProcessorService.process(job);
+						return exportNotesProcessorService.process(job);
 					case 'exportClips':
-						return this.exportClipsProcessorService.process(job);
+						return exportClipsProcessorService.process(job);
 					case 'exportFavorites':
-						return this.exportFavoritesProcessorService.process(job);
+						return exportFavoritesProcessorService.process(job);
 					case 'exportFollowing':
-						return this.exportFollowingProcessorService.process(job);
-					case 'exportMuting': return this.exportMutingProcessorService.process(job);
-					case 'exportBlocking': return this.exportBlockingProcessorService.process(job);
-					case 'exportUserLists': return this.exportUserListsProcessorService.process(job);
-					case 'exportAntennas': return this.exportAntennasProcessorService.process(job);
-					case 'importFollowing': return this.importFollowingProcessorService.process(job);
-					case 'importFollowingToDb': return this.importFollowingProcessorService.processDb(job);
-					case 'importMuting': return this.importMutingProcessorService.process(job);
-					case 'importBlocking': return this.importBlockingProcessorService.process(job);
-					case 'importBlockingToDb': return this.importBlockingProcessorService.processDb(job);
-					case 'importUserLists': return this.importUserListsProcessorService.process(job);
-					case 'importCustomEmojis': return this.importCustomEmojisProcessorService.process(job);
-					case 'importAntennas': return this.importAntennasProcessorService.process(job);
-					case 'deleteAccount': return this.deleteAccountProcessorService.process(job);
-					case 'userSuspend': return this.userSuspendProcessorService.process(job);
-					case 'reportAbuse': return this.reportAbuseProcessorService.process(job);
-					case 'cleanBlockedRemoteCustomEmojis': return this.cleanBlockedRemoteCustomEmojisProcessorService.process(job);
+						return exportFollowingProcessorService.process(job);
+					case 'exportMuting': return exportMutingProcessorService.process(job);
+					case 'exportBlocking': return exportBlockingProcessorService.process(job);
+					case 'exportUserLists': return exportUserListsProcessorService.process(job);
+					case 'exportAntennas': return exportAntennasProcessorService.process(job);
+					case 'importFollowing': return importFollowingProcessorService.process(job);
+					case 'importFollowingToDb': return importFollowingProcessorService.processDb(job);
+					case 'importMuting': return importMutingProcessorService.process(job);
+					case 'importBlocking': return importBlockingProcessorService.process(job);
+					case 'importBlockingToDb': return importBlockingProcessorService.processDb(job);
+					case 'importUserLists': return importUserListsProcessorService.process(job);
+					case 'importCustomEmojis': return importCustomEmojisProcessorService.process(job);
+					case 'importAntennas': return importAntennasProcessorService.process(job);
+					case 'deleteAccount': return deleteAccountProcessorService.process(job);
+					case 'userSuspend': return userSuspendProcessorService.process(job);
+					case 'reportAbuse': return reportAbuseProcessorService.process(job);
+					case 'cleanBlockedRemoteCustomEmojis': return cleanBlockedRemoteCustomEmojisProcessorService.process(job);
 					default: throw new Error(`unrecognized job type ${job.name} for db`);
 				}
 			};
@@ -319,6 +324,8 @@ export class QueueProcessorService implements OnApplicationShutdown {
 
 		//#region deliver
 		if (enabled('deliver')) {
+			const deliverProcessorService = moduleRef.get(DeliverProcessorService);
+
 			this.config.redisForDeliverQueues
 				.filter((_, index) => process.env.QUEUE_WORKER_INDEX == null || index === Number.parseInt(process.env.QUEUE_WORKER_INDEX, 10))
 				.forEach((config, index) => {
@@ -326,7 +333,7 @@ export class QueueProcessorService implements OnApplicationShutdown {
 					const worker = new Bull.Worker(formatQueueName(config, QUEUE.DELIVER), (job) => runQueueJob(
 						this.telemetryService,
 						'Queue: Deliver',
-						() => this.deliverProcessorService.process(job),
+						() => deliverProcessorService.process(job),
 						err => {
 							logger.error(`failed(${err.name}: ${err.message}) ${getJobInfo(job)} to=${job.data.to}`, { e: renderError(err) });
 							this.telemetryService.captureMessage(`Queue: Deliver: ${err.name}: ${err.message}`, {
@@ -360,6 +367,8 @@ export class QueueProcessorService implements OnApplicationShutdown {
 
 		//#region inbox
 		if (enabled('inbox')) {
+			const inboxProcessorService = moduleRef.get(InboxProcessorService);
+
 			this.config.redisForInboxQueues
 				.filter((_, index) => process.env.QUEUE_WORKER_INDEX == null || index === Number.parseInt(process.env.QUEUE_WORKER_INDEX, 10))
 				.forEach((config, index) => {
@@ -367,7 +376,7 @@ export class QueueProcessorService implements OnApplicationShutdown {
 					const worker = new Bull.Worker(formatQueueName(config, QUEUE.INBOX), (job) => runQueueJob(
 						this.telemetryService,
 						'Queue: Inbox',
-						() => this.inboxProcessorService.process(job),
+						() => inboxProcessorService.process(job),
 						err => {
 							const activityId = job.data.activity ? job.data.activity.id : 'none';
 							logger.error(`failed(${err.name}: ${err.message}) ${getJobInfo(job)} activity=${activityId}`, { job: renderJob(job), e: renderError(err) });
@@ -402,13 +411,15 @@ export class QueueProcessorService implements OnApplicationShutdown {
 
 		// #region user-webhook deliver
 		if (enabled('userwebhook')) {
+			const userWebhookDeliverProcessorService = moduleRef.get(UserWebhookDeliverProcessorService);
+
 			const logger = this.logger.createSubLogger('user-webhook');
 
 			const worker = new Bull.Worker(QUEUE.USER_WEBHOOK_DELIVER, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: UserWebhookDeliver',
-					() => this.userWebhookDeliverProcessorService.process(job),
+					() => userWebhookDeliverProcessorService.process(job),
 					err => {
 						logger.error(`failed(${err.name}: ${err.message}) ${getJobInfo(job)} to=${job.data.to}`, { e: renderError(err) });
 						this.telemetryService.captureMessage(`Queue: UserWebhookDeliver: ${err.name}: ${err.message}`, {
@@ -441,13 +452,15 @@ export class QueueProcessorService implements OnApplicationShutdown {
 
 		//#region system-webhook deliver
 		if (enabled('systemwebhook')) {
+			const systemWebhookDeliverProcessorService = moduleRef.get(SystemWebhookDeliverProcessorService);
+
 			const logger = this.logger.createSubLogger('system-webhook');
 
 			const worker = new Bull.Worker(QUEUE.SYSTEM_WEBHOOK_DELIVER, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: SystemWebhookDeliver',
-					() => this.systemWebhookDeliverProcessorService.process(job),
+					() => systemWebhookDeliverProcessorService.process(job),
 					err => {
 						logger.error(`failed(${err.name}: ${err.message}) ${getJobInfo(job)} to=${job.data.to}`, { e: renderError(err) });
 						this.telemetryService.captureMessage(`Queue: SystemWebhookDeliver: ${err.name}: ${err.message}`, {
@@ -480,12 +493,14 @@ export class QueueProcessorService implements OnApplicationShutdown {
 
 		//#region relationship
 		if (enabled('relationship')) {
+			const relationshipProcessorService = moduleRef.get(RelationshipProcessorService);
+
 			const processor = (job: Bull.Job) => {
 				switch (job.name) {
-					case 'follow': return this.relationshipProcessorService.processFollow(job);
-					case 'unfollow': return this.relationshipProcessorService.processUnfollow(job);
-					case 'block': return this.relationshipProcessorService.processBlock(job);
-					case 'unblock': return this.relationshipProcessorService.processUnblock(job);
+					case 'follow': return relationshipProcessorService.processFollow(job);
+					case 'unfollow': return relationshipProcessorService.processUnfollow(job);
+					case 'block': return relationshipProcessorService.processBlock(job);
+					case 'unblock': return relationshipProcessorService.processUnblock(job);
 					default: throw new Error(`unrecognized job type ${job.name} for relationship`);
 				}
 			};
@@ -527,10 +542,13 @@ export class QueueProcessorService implements OnApplicationShutdown {
 
 		//#region object storage
 		if (enabled('objectstorage')) {
+			const deleteFileProcessorService = moduleRef.get(DeleteFileProcessorService);
+			const cleanRemoteFilesProcessorService = moduleRef.get(CleanRemoteFilesProcessorService);
+
 			const processor = (job: Bull.Job) => {
 				switch (job.name) {
-					case 'deleteFile': return this.deleteFileProcessorService.process(job);
-					case 'cleanRemoteFiles': return this.cleanRemoteFilesProcessorService.process(job);
+					case 'deleteFile': return deleteFileProcessorService.process(job);
+					case 'cleanRemoteFiles': return cleanRemoteFilesProcessorService.process(job);
 					default: throw new Error(`unrecognized job type ${job.name} for objectStorage`);
 				}
 			};
@@ -566,13 +584,15 @@ export class QueueProcessorService implements OnApplicationShutdown {
 
 		//#region ended poll notification
 		if (enabled('endedpollnotification')) {
+			const endedPollNotificationProcessorService = moduleRef.get(EndedPollNotificationProcessorService);
+
 			const logger = this.logger.createSubLogger('ended-poll-notification');
 
 			const worker = new Bull.Worker(QUEUE.ENDED_POLL_NOTIFICATION, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: EndedPollNotification',
-					() => this.endedPollNotificationProcessorService.process(job),
+					() => endedPollNotificationProcessorService.process(job),
 					err => {
 						logger.error(`failed(${err.name}: ${err.message}) id=${job.id}`, { job: renderJob(job), e: renderError(err) });
 						this.telemetryService.captureMessage(`Queue: EndedPollNotification: ${err.name}: ${err.message}`, {
@@ -591,13 +611,15 @@ export class QueueProcessorService implements OnApplicationShutdown {
 
 		//#region post scheduled note (system family)
 		if (this.runsSystemWorkers) {
+			const postScheduledNoteProcessorService = moduleRef.get(PostScheduledNoteProcessorService);
+
 			const logger = this.logger.createSubLogger('post-scheduled-note');
 
 			const worker = new Bull.Worker(QUEUE.POST_SCHEDULED_NOTE, (job) => {
 				return runQueueJob(
 					this.telemetryService,
 					'Queue: PostScheduledNote',
-					() => this.postScheduledNoteProcessorService.process(job),
+					() => postScheduledNoteProcessorService.process(job),
 					err => {
 						logger.error(`failed(${err.name}: ${err.message}) id=${job.id}`, { job: renderJob(job), e: renderError(err) });
 						this.telemetryService.captureMessage(`Queue: PostScheduledNote: ${err.name}: ${err.message}`, {

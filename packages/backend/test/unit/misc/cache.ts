@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import * as assert from 'node:assert';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import type { Redis } from 'ioredis';
 import { MemoryKVCache, MemorySingleCache, RedisKVCache } from '@/misc/cache.js';
+import type { Redis } from 'ioredis';
 
 describe('misc:MemoryKVCache', () => {
 	beforeEach(() => {
@@ -70,6 +71,8 @@ describe('misc:MemoryKVCache', () => {
 		cache.set('a', 1);
 		cache.set('b', 2);
 
+		assert.deepStrictEqual([...cache.entries].map(([key, entry]) => [key, entry.value]), [['a', 1], ['b', 2]]);
+
 		cache.set('a', 3);
 		expect([...cache.entries].map(([key]) => key)).toEqual(['a', 'b']);
 
@@ -80,7 +83,7 @@ describe('misc:MemoryKVCache', () => {
 		cache.dispose();
 	});
 
-	test.each([0, -1, NaN, -Infinity])('rejects a limit of %s at construction', limit => {
+	test.each([0, -1, Number.NaN, -Infinity])('rejects a limit of %s at construction', limit => {
 		const timerCount = vi.getTimerCount();
 		expect(() => new MemoryKVCache<number>(1000, limit)).toThrow('Limit must be greater than 0');
 		expect(vi.getTimerCount()).toBe(timerCount);
@@ -308,8 +311,8 @@ describe('misc:RedisKVCache', () => {
 	])('applies the $name local capacity and falls back to Redis on eviction', async ({ limit, capacity }) => {
 		const store = new Map<string, string>();
 		const redis = {
-			set: vi.fn(async (key: string, value: string) => store.set(key, value)),
-			get: vi.fn(async (key: string) => store.get(key) ?? null),
+			set: vi.fn((key: string, value: string) => Promise.resolve(store.set(key, value))),
+			get: vi.fn((key: string) => Promise.resolve(store.get(key) ?? null)),
 		};
 		const cache = new RedisKVCache<string>(redis as unknown as Redis, 'test', {
 			lifetime: Infinity,
@@ -320,9 +323,11 @@ describe('misc:RedisKVCache', () => {
 			fromRedisConverter: value => value,
 		});
 		try {
-			for (let i = 0; i <= capacity; i++) {
-				await cache.set(String(i), `value-${i}`);
-			}
+			const indices = Array.from({ length: capacity + 1 }, (_, index) => index);
+			await indices.reduce(
+				(previous, index) => previous.then(() => cache.set(String(index), `value-${index}`)),
+				Promise.resolve(),
+			);
 
 			expect([...cache['memoryCache'].entries]).toHaveLength(capacity);
 			expect(await cache.get(String(capacity))).toBe(`value-${capacity}`);

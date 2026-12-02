@@ -464,6 +464,26 @@ export class DriveService {
 		requestHeaders = null,
 		ext = null,
 	}: AddFileArgs): Promise<MiDriveFile> {
+		const md5 = user || force ? await this.fileInfoService.calcHash(path) : undefined;
+		if (user && !force) {
+			// Check if there is a file with the same hash
+			const matched = await this.driveFilesRepository.findOneBy({
+				md5,
+				userId: user.id,
+			});
+
+			if (matched) {
+				this.registerLogger.info(`file with same hash is found: ${matched.id}`);
+				if (sensitive && !matched.isSensitive) {
+					// The file is federated as sensitive for this time, but was federated as non-sensitive before.
+					// Therefore, update the file to sensitive.
+					await this.driveFilesRepository.update({ id: matched.id }, { isSensitive: true });
+					matched.isSensitive = true;
+				}
+				return matched;
+			}
+		}
+
 		let skipNsfwCheck = false;
 		const instance = this.meta;
 
@@ -478,6 +498,7 @@ export class DriveService {
 
 		const info = await this.fileInfoService.getFileInfo(path, {
 			fileName: name,
+			precomputedMd5: md5,
 			skipSensitiveDetection: skipNsfwCheck,
 			sensitiveThreshold: // 感度が高いほどしきい値は低くすることになる
 				instance.sensitiveMediaDetectionSensitivity === 'veryHigh' ? 0.1 :
@@ -502,25 +523,6 @@ export class DriveService {
 			(name && this.driveFileEntityService.validateFileName(name)) ? name : 'untitled',
 			ext ?? info.type.ext,
 		);
-
-		if (user && !force) {
-		// Check if there is a file with the same hash
-			const matched = await this.driveFilesRepository.findOneBy({
-				md5: info.md5,
-				userId: user.id,
-			});
-
-			if (matched) {
-				this.registerLogger.info(`file with same hash is found: ${matched.id}`);
-				if (sensitive && !matched.isSensitive) {
-					// The file is federated as sensitive for this time, but was federated as non-sensitive before.
-					// Therefore, update the file to sensitive.
-					await this.driveFilesRepository.update({ id: matched.id }, { isSensitive: true });
-					matched.isSensitive = true;
-				}
-				return matched;
-			}
-		}
 
 		this.registerLogger.debug(`ADD DRIVE FILE: user ${user?.id ?? 'not set'}, name ${detectedName}, tmp ${path}`);
 

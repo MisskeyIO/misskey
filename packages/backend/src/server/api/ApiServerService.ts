@@ -13,6 +13,7 @@ import type { InstancesRepository, AccessTokensRepository } from '@/models/_.js'
 import { DI } from '@/di-symbols.js';
 import { UserEntityService } from '@/core/entities/UserEntityService.js';
 import { bindThis } from '@/decorators.js';
+import { envOption } from '@/env.js';
 import endpoints from './endpoints.js';
 import { ApiCallService } from './ApiCallService.js';
 import { SignupApiService } from './SignupApiService.js';
@@ -102,6 +103,7 @@ export class ApiServerService {
 		const prefix = normalizeCase(fastify.prefix.replace(/\/$/, '') + '/');
 		const endpointMap = new Map<string, ApiEndpoint>();
 		for (const endpoint of endpoints) {
+			if (envOption.endpointAllowlist && !envOption.endpointAllowlist.has(endpoint.name)) continue;
 			const ep: ApiEndpoint = {
 				name: endpoint.name,
 				meta: endpoint.meta,

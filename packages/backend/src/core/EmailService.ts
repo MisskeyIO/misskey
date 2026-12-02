@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import * as nodemailer from 'nodemailer';
 import juice from 'juice';
 import { Inject, Injectable } from '@nestjs/common';
 import Redis from 'ioredis';
+import { loadNodemailer } from '@/misc/lazy-runtime-libraries.js';
 import { UtilityService } from '@/core/UtilityService.js';
 import { DI } from '@/di-symbols.js';
 import type Logger from '@/logger.js';
@@ -60,12 +60,14 @@ export class EmailService {
 	public async sendEmail(to: string, subject: string, html: string, text: string) {
 		if (!this.meta.enableEmail) return;
 
+		const { createTransport } = await loadNodemailer();
+
 		const iconUrl = `${this.config.url}/static-assets/mi-white.png`;
 		const emailSettingUrl = `${this.config.url}/settings/email`;
 
 		const enableAuth = this.meta.smtpUser != null && this.meta.smtpUser !== '';
 
-		const transporter = nodemailer.createTransport({
+		const transporter = createTransport({
 			host: this.meta.smtpHost,
 			port: this.meta.smtpPort,
 			secure: this.meta.smtpSecure,

@@ -18,8 +18,8 @@ import { UtilityService } from '@/core/UtilityService.js';
 import { StatusError } from '@/misc/status-error.js';
 import { bindThis } from '@/decorators.js';
 import { validateContentTypeSetAsActivityPub } from '@/core/activitypub/misc/validator.js';
-import { assertActivityMatchesUrl, FetchAllowSoftFailMask } from '@/core/activitypub/misc/check-against-url.js';
 import type { IObject } from '@/core/activitypub/type.js';
+import type { EntryObject } from 'cacheable-lookup';
 import type { BodyInit, Response } from 'node-fetch';
 import type { URL } from 'node:url';
 
@@ -123,6 +123,18 @@ class HttpsRequestServiceAgent extends https.Agent {
 	}
 }
 
+// CacheableLookup owns expiration. Bound the number of entries across all direct agents.
+class DnsCache extends Map<string, EntryObject[]> {
+	public override set(hostname: string, entries: EntryObject[]): this {
+		this.delete(hostname);
+		if (this.size >= 4096) {
+			const oldest = this.keys().next();
+			if (!oldest.done) this.delete(oldest.value);
+		}
+		return super.set(hostname, entries);
+	}
+}
+
 @Injectable()
 export class HttpRequestService {
 	/**
@@ -162,14 +174,25 @@ export class HttpRequestService {
 		private utilityService: UtilityService,
 	) {
 		const cache = new CacheableLookup({
-			maxTtl: 3600,	// 1hours
+			cache: new DnsCache(),
+			maxTtl: 300,	// 5 minutes
+			fallbackDuration: 0,
 			errorTtl: 30,	// 30secs
 			lookup: false,	// nativeのdns.lookupにfallbackしない
 		});
 
-		const agentOption = {
+		const socketOptions = {
 			keepAlive: true,
 			keepAliveMsecs: 30 * 1000,
+			maxSockets: 512,
+			maxTotalSockets: 2048,
+			maxFreeSockets: 16,
+			// Reclaim idle sockets for other origins before a queued fetch times out.
+			timeout: 4000,
+		};
+
+		const agentOption = {
+			...socketOptions,
 			lookup: cache.lookup as unknown as net.LookupFunction,
 			localAddress: config.outgoingAddress,
 		};
@@ -182,15 +205,9 @@ export class HttpRequestService {
 
 		this.https = new HttpsRequestServiceAgent(config, agentOption);
 
-		const maxSockets = Math.max(256, config.deliverJobConcurrency ?? 128);
-
 		this.httpAgent = config.proxy
 			? new HttpProxyAgent({
-				keepAlive: true,
-				keepAliveMsecs: 30 * 1000,
-				maxSockets,
-				maxFreeSockets: 256,
-				scheduling: 'lifo',
+				...socketOptions,
 				proxy: config.proxy,
 				localAddress: config.outgoingAddress,
 			})
@@ -198,11 +215,7 @@ export class HttpRequestService {
 
 		this.httpsAgent = config.proxy
 			? new HttpsProxyAgent({
-				keepAlive: true,
-				keepAliveMsecs: 30 * 1000,
-				maxSockets,
-				maxFreeSockets: 256,
-				scheduling: 'lifo',
+				...socketOptions,
 				proxy: config.proxy,
 				localAddress: config.outgoingAddress,
 			})
@@ -383,10 +396,11 @@ export class HttpRequestService {
 	// -> GET https://example.com/foo Authorization: Bearer <token>
 	private parseBearcaps(url: string): { url: string, token: string | undefined } | undefined {
 		const params = new URLSearchParams(url.split('?')[1]);
-		if (!params.has('u')) return undefined;
+		const destination = params.get('u');
+		if (destination == null) return undefined;
 
 		return {
-			url: params.get('u')!,
+			url: destination,
 			token: params.get('t') ?? undefined,
 		};
 	}

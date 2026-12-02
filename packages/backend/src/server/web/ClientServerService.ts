@@ -7,7 +7,6 @@ import { randomUUID, randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { Inject, Injectable } from '@nestjs/common';
 import ms from 'ms';
-import sharp from 'sharp';
 import { In, IsNull } from 'typeorm';
 import fastifyStatic from '@fastify/static';
 import fastifyProxy from '@fastify/http-proxy';
@@ -16,6 +15,7 @@ import { FastifyAdapter as BullBoardFastifyAdapter } from '@bull-board/fastify';
 import fastifyCookie from '@fastify/cookie';
 import { BullMQAdapter } from '@bull-board/api/bullMQAdapter';
 import { createBullBoard } from '@bull-board/api';
+import { loadSharp } from '@/misc/lazy-runtime-libraries.js';
 import type { Config } from '@/config.js';
 import { isNoteCacheableForVisitor } from '@/misc/is-note-cacheable-for-visitor.js';
 import { DI } from '@/di-symbols.js';
@@ -414,6 +414,7 @@ export class ClientServerService {
 				return;
 			}
 
+			const sharp = await loadSharp();
 			const mask = await sharp(
 				`${this.twemojiDir}/${path.replace('.png', '')}.svg`,
 				{ density: 1000 },

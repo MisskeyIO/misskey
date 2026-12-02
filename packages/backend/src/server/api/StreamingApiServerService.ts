@@ -7,22 +7,21 @@ import { EventEmitter } from 'events';
 import { Inject, Injectable } from '@nestjs/common';
 import * as Redis from 'ioredis';
 import * as WebSocket from 'ws';
+import { ContextIdFactory, ModuleRef } from '@nestjs/core';
 import { DI } from '@/di-symbols.js';
 import type { MiAccessToken } from '@/models/_.js';
 import { bindThis } from '@/decorators.js';
 import { MiLocalUser } from '@/models/User.js';
 import { UserService } from '@/core/UserService.js';
-import { runWithoutActiveSpan } from '@/core/telemetry/telemetry-registry.js';
+import { getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
 import { AuthenticateService, AuthenticationError } from './AuthenticateService.js';
-import MainStreamConnection, { ConnectionRequest } from './stream/Connection.js';
+import MainStreamConnection, { ConnectionRequest, MAX_SEND_BUFFER_BYTES } from './stream/Connection.js';
 import type * as http from 'node:http';
-import { ContextIdFactory, ModuleRef } from '@nestjs/core';
+import type { Duplex } from 'node:stream';
 
 @Injectable()
 export class StreamingApiServerService {
-	#wss: WebSocket.WebSocketServer;
-	#connections = new Map<WebSocket.WebSocket, number>();
-	#cleanConnectionsIntervalId: NodeJS.Timeout | null = null;
+	#detach?: (graceMs: number) => Promise<void>;
 
 	constructor(
 		@Inject(DI.redisForSub)
@@ -36,14 +35,29 @@ export class StreamingApiServerService {
 
 	@bindThis
 	public attach(server: http.Server): void {
-		this.#wss = new WebSocket.WebSocketServer({
-			noServer: true,
-		});
+		if (this.#detach) return;
 
-		server.on('upgrade', async (request, socket, head) => {
+		const wss = new WebSocket.WebSocketServer({
+			noServer: true,
+			autoPong: false,
+			// Clients send JSON commands and IDs. File uploads use HTTP.
+			maxPayload: 1024 * 1024,
+		});
+		const connections = new Map<WebSocket.WebSocket, number>();
+		const pendingSockets = new Set<Duplex>();
+
+		const onUpgrade = async (request: http.IncomingMessage, socket: Duplex, head: Buffer) => {
+			pendingSockets.add(socket);
 			let socketClosed = false;
-			const onSocketClose = () => { socketClosed = true; };
-			const isSocketClosed = () => socketClosed || socket.destroyed || !socket.writable;
+			const onSocketClose = () => {
+				socketClosed = true;
+				pendingSockets.delete(socket);
+			};
+			const onSocketEnd = () => {
+				socketClosed = true;
+				socket.destroy();
+			};
+			const isSocketClosed = () => socketClosed || socket.destroyed || socket.readableEnded || !socket.writable;
 			// HTTP has already detached its error handler from the upgrade socket.
 			const onSocketError = () => {
 				socketClosed = true;
@@ -68,11 +82,12 @@ export class StreamingApiServerService {
 				}
 			};
 			socket.once('close', onSocketClose);
-			socket.once('end', onSocketClose);
+			socket.once('end', onSocketEnd);
 			socket.on('error', onSocketError);
 
 			let stream: MainStreamConnection | undefined;
-			let upgraded = false;
+			const upgrade = { completed: false };
+			let handledHandshake = false;
 			let authenticated = false;
 			try {
 				if (request.url == null) {
@@ -117,12 +132,13 @@ export class StreamingApiServerService {
 				if (isSocketClosed()) return;
 
 				const initializedStream = stream;
-				this.#wss.handleUpgrade(request, socket, head, (ws) => {
-					upgraded = true;
-					this.#wss.emit('connection', ws, request, {
+				wss.handleUpgrade(request, socket, head, (ws) => {
+					upgrade.completed = true;
+					wss.emit('connection', ws, request, {
 						stream: initializedStream, user, app,
 					});
 				});
+				handledHandshake = true;
 			} catch (e) {
 				if (!authenticated && e instanceof AuthenticationError) {
 					writeAndDestroySocket([
@@ -133,10 +149,13 @@ export class StreamingApiServerService {
 					writeAndDestroySocket('HTTP/1.1 500 Internal Server Error\r\n\r\n');
 				}
 			} finally {
+				pendingSockets.delete(socket);
 				socket.off('close', onSocketClose);
-				socket.off('end', onSocketClose);
+				socket.off('end', onSocketEnd);
 				socket.off('error', onSocketError);
-				if (!upgraded) {
+				if (!upgrade.completed) {
+					// ws ends rejected handshakes itself so the response can drain.
+					if (!socket.destroyed && !(handledHandshake && socket.writableEnded)) writeAndDestroySocket();
 					try {
 						stream?.dispose();
 					} catch {
@@ -144,18 +163,22 @@ export class StreamingApiServerService {
 					}
 				}
 			}
-		});
+		};
+		server.on('upgrade', onUpgrade);
 
-		const globalEv = new EventEmitter();
+		// Track each connection once per channel, even when several of its handlers share it.
+		const subscribersByChannel = new Map<string, Set<EventEmitter>>();
+		const messages = getRedisPubSubMessages(this.redisForSub);
+		const onMessage = ({ channel, message }: RedisPubSubMessage) => {
+			const subscribers = subscribersByChannel.get(channel);
+			if (!subscribers) return;
+			// Emitting can synchronously change subscriptions through the listener hooks below.
+			const snapshot = [...subscribers];
+			for (const subscriber of snapshot) subscriber.emit(channel, message);
+		};
+		messages.on('message', onMessage);
 
-		this.redisForSub.on('message', (_: string, data: string) => {
-			runWithoutActiveSpan(() => {
-				const parsed = JSON.parse(data);
-				globalEv.emit('message', parsed);
-			});
-		});
-
-		this.#wss.on('connection', async (connection: WebSocket.WebSocket, request: http.IncomingMessage, ctx: {
+		wss.on('connection', async (connection: WebSocket.WebSocket, _request: http.IncomingMessage, ctx: {
 			stream: MainStreamConnection,
 			user: MiLocalUser | null;
 			app: MiAccessToken | null
@@ -164,22 +187,45 @@ export class StreamingApiServerService {
 
 			const ev = new EventEmitter();
 
-			function onRedisMessage(data: any): void {
-				ev.emit(data.channel, data.message);
-			}
+			ev.on('newListener', channel => {
+				if (typeof channel !== 'string' || channel === 'newListener' || channel === 'removeListener') return;
+				let subscribers = subscribersByChannel.get(channel);
+				if (!subscribers) {
+					subscribers = new Set();
+					subscribersByChannel.set(channel, subscribers);
+				}
+				subscribers.add(ev);
+			});
+			ev.on('removeListener', channel => {
+				if (typeof channel !== 'string' || ev.listenerCount(channel) > 0) return;
+				const subscribers = subscribersByChannel.get(channel);
+				if (subscribers?.delete(ev) && subscribers.size === 0) subscribersByChannel.delete(channel);
+			});
 
 			let closed = false;
 			let userUpdateIntervalId: NodeJS.Timeout | null = null;
 			const isClosed = () => closed || connection.readyState === WebSocket.WebSocket.CLOSING || connection.readyState === WebSocket.WebSocket.CLOSED;
-			const onPong = () => { this.#connections.set(connection, Date.now()); };
+			const onPong = () => { connections.set(connection, Date.now()); };
+			let pendingPongs = 0;
+			const onPongSent = () => { pendingPongs--; };
+			const onPing = (data: Buffer) => {
+				if (connection.readyState !== WebSocket.WebSocket.OPEN) return;
+				// Match ws's default pending-pong limit while checking the byte budget before writing.
+				if (pendingPongs >= 60 || connection.bufferedAmount + data.byteLength + 2 > MAX_SEND_BUFFER_BYTES) {
+					connection.terminate();
+					return;
+				}
+				pendingPongs++;
+				connection.pong(data, false, onPongSent);
+			};
 			const cleanup = () => {
 				if (closed) return;
 				closed = true;
 				connection.off('close', cleanup);
 				connection.off('error', onError);
 				connection.off('pong', onPong);
-				globalEv.off('message', onRedisMessage);
-				this.#connections.delete(connection);
+				connection.off('ping', onPing);
+				connections.delete(connection);
 				if (userUpdateIntervalId) {
 					clearInterval(userUpdateIntervalId);
 					userUpdateIntervalId = null;
@@ -202,12 +248,12 @@ export class StreamingApiServerService {
 
 			connection.once('close', cleanup);
 			connection.on('error', onError);
+			connection.on('ping', onPing);
 			if (isClosed()) {
 				cleanup();
 				return;
 			}
 
-			globalEv.on('message', onRedisMessage);
 			try {
 				await stream.listen(ev, connection);
 			} catch {
@@ -224,7 +270,7 @@ export class StreamingApiServerService {
 				return;
 			}
 
-			this.#connections.set(connection, Date.now());
+			connections.set(connection, Date.now());
 			connection.on('pong', onPong);
 
 			if (user) {
@@ -236,27 +282,42 @@ export class StreamingApiServerService {
 		});
 
 		// 一定期間通信が無いコネクションは実際には切断されている可能性があるため定期的にterminateする
-		this.#cleanConnectionsIntervalId = setInterval(() => {
+		const cleanConnectionsIntervalId = setInterval(() => {
 			const now = Date.now();
-			for (const [connection, lastActive] of this.#connections.entries()) {
-				if (now - lastActive > 1000 * 60 * 2) {
+			for (const [connection, lastActive] of connections.entries()) {
+				if (now - lastActive > 1000 * 60 * 2 || connection.bufferedAmount + 2 > MAX_SEND_BUFFER_BYTES) {
 					connection.terminate();
-					this.#connections.delete(connection);
+					connections.delete(connection);
 				} else {
 					connection.ping();
 				}
 			}
 		}, 1000 * 60);
+
+		let detached: Promise<void> | undefined;
+		this.#detach = (graceMs) => detached ??= new Promise<void>(resolve => {
+			clearInterval(cleanConnectionsIntervalId);
+			server.off('upgrade', onUpgrade);
+			messages.off('message', onMessage);
+			for (const socket of pendingSockets) socket.destroy();
+			pendingSockets.clear();
+			const shutdownTimer = setTimeout(() => {
+				for (const client of wss.clients) client.terminate();
+			}, graceMs).unref();
+			wss.close(() => {
+				clearTimeout(shutdownTimer);
+				resolve();
+			});
+			for (const client of wss.clients) {
+				if (client.readyState === WebSocket.WebSocket.OPEN) client.close(1001, 'Server shutting down');
+			}
+		});
 	}
 
 	@bindThis
-	public detach(): Promise<void> {
-		if (this.#cleanConnectionsIntervalId) {
-			clearInterval(this.#cleanConnectionsIntervalId);
-			this.#cleanConnectionsIntervalId = null;
-		}
-		return new Promise((resolve) => {
-			this.#wss.close(() => resolve());
-		});
+	public async detach(graceMs = 1000): Promise<void> {
+		const detach = this.#detach;
+		await detach?.(graceMs);
+		if (this.#detach === detach) this.#detach = undefined;
 	}
 }

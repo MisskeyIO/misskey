@@ -67,11 +67,11 @@ export class InboxProcessorService implements OnApplicationShutdown {
 		const signature = job.data.signature;	// HTTP-signature
 		let activity = job.data.activity;
 
-		//#region Log
-		const info = Object.assign({}, activity);
-		delete info['@context'];
-		this.logger.debug(JSON.stringify(info, null, 2));
-		//#endregion
+		if (this.logger.isLevelEnabled('debug')) {
+			const info = Object.assign({}, activity);
+			delete info['@context'];
+			this.logger.debug(JSON.stringify(info, null, 2));
+		}
 
 		const host = this.utilityService.toPuny(new URL(signature.keyId).hostname);
 
@@ -174,11 +174,11 @@ export class InboxProcessorService implements OnApplicationShutdown {
 				} catch (error) {
 					throw new Bull.UnrecoverableError(`skip: ${error}`);
 				}
-				//#region Log
-				const compactedInfo = Object.assign({}, activity);
-				delete compactedInfo['@context'];
-				this.logger.debug(`compacted: ${JSON.stringify(compactedInfo, null, 2)}`);
-				//#endregion
+				if (this.logger.isLevelEnabled('debug')) {
+					const compactedInfo = Object.assign({}, activity);
+					delete compactedInfo['@context'];
+					this.logger.debug(`compacted: ${JSON.stringify(compactedInfo, null, 2)}`);
+				}
 
 				activity.signature = activitySignature;
 
@@ -215,7 +215,7 @@ export class InboxProcessorService implements OnApplicationShutdown {
 
 		// activity.idがあればホストが署名者のホストであることを確認する
 		if (typeof activity.id === 'string') {
-			const signerHost = this.utilityService.extractHost(authUser.user.uri!);
+			const signerHost = this.utilityService.extractHost(authUser.user.uri);
 			const activityIdHost = this.utilityService.extractHost(activity.id);
 			if (signerHost !== activityIdHost) {
 				throw new Bull.UnrecoverableError(`skip: signerHost(${signerHost}) !== activity.id host(${activityIdHost}`);
@@ -304,7 +304,7 @@ export class InboxProcessorService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	async onApplicationShutdown(signal?: string) {
+	async onApplicationShutdown(_signal?: string) {
 		await this.dispose();
 	}
 }

@@ -4,8 +4,7 @@
  */
 
 import * as fs from 'node:fs';
-import sharp from 'sharp';
-import { sharpBmp } from '@misskey-dev/sharp-read-bmp';
+import { loadSharp, loadSharpBmp } from '@/misc/lazy-runtime-libraries.js';
 import type { Config } from '@/config.js';
 import { FILE_TYPE_BROWSERSAFE } from '@/const.js';
 import { StatusError } from '@/misc/status-error.js';
@@ -150,10 +149,12 @@ export class FileServerProxyHandler {
 		}
 
 		if ('static' in query) {
+			const { sharpBmp } = await loadSharpBmp();
 			return this.imageProcessingService.convertSharpToWebpStream(await sharpBmp(file.path, file.mime), 498, 422);
 		}
 
 		if ('preview' in query) {
+			const { sharpBmp } = await loadSharpBmp();
 			return this.imageProcessingService.convertSharpToWebpStream(await sharpBmp(file.path, file.mime), 200, 200);
 		}
 
@@ -224,6 +225,7 @@ export class FileServerProxyHandler {
 			};
 		}
 
+		const { sharpBmp } = await loadSharpBmp();
 		const data = (await sharpBmp(file.path, file.mime, { animated: !('static' in query) }))
 			.resize({
 				height: 'emoji' in query ? 128 : 320,
@@ -242,6 +244,7 @@ export class FileServerProxyHandler {
 	 * バッジ用の画像を処理する
 	 */
 	private async processBadge(file: AvailableFile): Promise<IImageStreamable> {
+		const { sharpBmp } = await loadSharpBmp();
 		const mask = (await sharpBmp(file.path, file.mime))
 			.resize(96, 96, {
 				fit: 'contain',
@@ -260,6 +263,7 @@ export class FileServerProxyHandler {
 			throw new StatusError('Skip to provide badge', 404);
 		}
 
+		const sharp = await loadSharp();
 		const data = sharp({
 			create: { width: 96, height: 96, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } },
 		})

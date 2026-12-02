@@ -11,6 +11,35 @@ import type { SentryBackendConfig, TelemetryAdapter, TelemetryCaptureMessageOpti
 // Sentryのtransportが詰まってもプロセス終了を妨げないようにする。
 const DEFAULT_SHUTDOWN_TIMEOUT = 5000;
 
+// Sentry 10.65 default performance integrations for libraries absent from the runtime backend.
+// Redis covers ioredis too. The API runs on Fastify.
+const DEFAULT_DISABLED_SENTRY_INTEGRATIONS = new Set([
+	'Express',
+	'Graphql',
+	'Hono',
+	'Mongo',
+	'Mongoose',
+	'Mysql',
+	'Mysql2',
+	'Prisma',
+	'Hapi',
+	'Koa',
+	'Connect',
+	'Tedious',
+	'GenericPool',
+	'Kafka',
+	'Amqplib',
+	'LruMemoizer',
+	'LangChain',
+	'LangGraph',
+	'VercelAI',
+	'OpenAI',
+	'Anthropic_AI',
+	'Google_GenAI',
+	'PostgresJs', // The pg driver uses the Postgres integration.
+	'Firebase',
+]);
+
 type SentryIntegrationsOption = NonNullable<NodeOptions['integrations']>;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type SentryIntegrationFactory = Extract<SentryIntegrationsOption, (integrations: any[]) => any[]>;
@@ -21,6 +50,7 @@ type BuildSentryIntegrationsOptions = {
 	disabledIntegrations?: string[];
 	enableNodeProfiling: boolean;
 	nodeProfilingIntegration?: () => SentryIntegration;
+	httpIntegration?: () => SentryIntegration;
 	warn?: (message: string) => void;
 };
 
@@ -35,7 +65,8 @@ export function buildSentryIntegrations(options: BuildSentryIntegrationsOptions)
 		}
 
 		return [
-			...defaults.filter((integration) => !disabledIntegrations.has(integration.name)),
+			...defaults.filter(({ name }) => !DEFAULT_DISABLED_SENTRY_INTEGRATIONS.has(name) && !disabledIntegrations.has(name))
+				.map(integration => integration.name === 'Http' && options.httpIntegration != null ? options.httpIntegration() : integration),
 			...(options.enableNodeProfiling && options.nodeProfilingIntegration != null ? [options.nodeProfilingIntegration()] : []),
 		];
 	};
@@ -44,6 +75,7 @@ export function buildSentryIntegrations(options: BuildSentryIntegrationsOptions)
 export function buildSentryNodeOptions(
 	config: SentryBackendConfig,
 	nodeProfilingIntegration?: () => SentryIntegration,
+	httpIntegration?: () => SentryIntegration,
 ): SentryNodeOptions {
 	return {
 		// Do not send Sentry trace headers to remote ActivityPub/Webhook/etc. hosts by default.
@@ -64,6 +96,7 @@ export function buildSentryNodeOptions(
 			disabledIntegrations: config.disabledIntegrations,
 			enableNodeProfiling: config.enableNodeProfiling,
 			nodeProfilingIntegration,
+			httpIntegration,
 		}),
 	};
 }
@@ -76,9 +109,14 @@ export class SentryTelemetryAdapter implements TelemetryAdapter {
 
 	public static async create(config: SentryBackendConfig): Promise<SentryTelemetryAdapter> {
 		const Sentry = await import('@sentry/node');
-		const { nodeProfilingIntegration } = await import('@sentry/profiling-node');
+		const nodeProfilingIntegration = config.enableNodeProfiling ? (await import('@sentry/profiling-node')).nodeProfilingIntegration : undefined;
 
-		Sentry.init(buildSentryNodeOptions(config, nodeProfilingIntegration));
+		Sentry.init(buildSentryNodeOptions(
+			config,
+			nodeProfilingIntegration,
+			// Avoid buffering request bodies even when the request is unsampled.
+			() => Sentry.httpIntegration({ maxIncomingRequestBodySize: 'none' }),
+		));
 
 		return new SentryTelemetryAdapter(Sentry);
 	}

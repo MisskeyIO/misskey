@@ -8,6 +8,8 @@ import { promisify } from 'node:util';
 import { RsaKeyPair } from 'slacc';
 
 const sign = promisify(RsaKeyPair.prototype.sign);
+const MAX_KEYPAIR_CACHE_SIZE = 2_000;
+const keyPairCache = new Map<string, RsaKeyPair>();
 
 function cleanPem(pem: string): string {
 	return pem
@@ -47,7 +49,15 @@ export function tryNormalizeRsaPrivateKey(pem: unknown): string | undefined {
 	}
 }
 
-export async function signRsaSha256(data: Buffer, privateKeyPem: string): Promise<Buffer> {
+function getRsaKeyPair(privateKeyPem: string): RsaKeyPair {
+	const cached = keyPairCache.get(privateKeyPem);
+	if (cached !== undefined) {
+		// Move the hit to the end so eviction follows access order.
+		keyPairCache.delete(privateKeyPem);
+		keyPairCache.set(privateKeyPem, cached);
+		return cached;
+	}
+
 	const pem = normalizeRsaPrivateKey(privateKeyPem);
 	let keyPair: RsaKeyPair;
 	try {
@@ -56,5 +66,14 @@ export async function signRsaSha256(data: Buffer, privateKeyPem: string): Promis
 		throw new Error('Invalid RSA private key PEM', { cause });
 	}
 
-	return await sign.call(keyPair, data);
+	if (keyPairCache.size === MAX_KEYPAIR_CACHE_SIZE) {
+		const oldest = keyPairCache.keys().next().value;
+		if (oldest !== undefined) keyPairCache.delete(oldest);
+	}
+	keyPairCache.set(privateKeyPem, keyPair);
+	return keyPair;
+}
+
+export async function signRsaSha256(data: Buffer, privateKeyPem: string): Promise<Buffer> {
+	return await sign.call(getRsaKeyPair(privateKeyPem), data);
 }

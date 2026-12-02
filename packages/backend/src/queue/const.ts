@@ -7,7 +7,6 @@ import { MetricsTime } from 'bullmq';
 import { withDetachedRedisConnector } from '@/misc/redis-client.js';
 import type { RedisOptionsSource } from '@/config.js';
 import type * as Bull from 'bullmq';
-import type { RedisOptions } from 'ioredis';
 
 export const QUEUE = {
 	DELIVER: 'deliver',
@@ -26,27 +25,31 @@ export function formatQueueName(config: RedisOptionsSource, queueName: typeof QU
 	return typeof config.queueNameSuffix === 'string' ? `${queueName}-${config.queueNameSuffix}` : queueName;
 }
 
-export function baseQueueOptions(config: RedisOptions & RedisOptionsSource, queueOptions: Partial<Bull.QueueOptions>, queueName: typeof QUEUE[keyof typeof QUEUE]): Bull.QueueOptions {
+function reconnectOnError(err: Error): 1 | 2 {
+	if (err.message.includes('READONLY')
+		|| err.message.includes('ETIMEDOUT')
+		|| err.message.includes('Command timed out')) return 2;
+	return 1;
+}
+
+export function baseQueueOptions(config: RedisOptionsSource, queueOptions: Partial<Bull.QueueOptions>, queueName: typeof QUEUE[keyof typeof QUEUE]): Bull.QueueOptions & { connection: Bull.RedisOptions } {
 	const name = formatQueueName(config, queueName);
+	// These fields are used by Misskey to construct queue names and Redis options.
+	const { prefix, queueNameSuffix, pass, password = pass, ...redisOptions } = config;
 	return {
 		...queueOptions,
 		connection: withDetachedRedisConnector({
-			...config,
+			...redisOptions,
+			password,
 			maxRetriesPerRequest: null,
 			keyPrefix: undefined,
-			reconnectOnError: (err: Error) => {
-				if ( err.message.includes('READONLY')
-					|| err.message.includes('ETIMEDOUT')
-					|| err.message.includes('Command timed out')
-				) return 2;
-				return 1;
-			},
+			reconnectOnError,
 		}),
-		prefix: config.prefix ? `{${config.prefix}:queue:${name}}` : `{queue:${name}}`,
+		prefix: prefix ? `{${prefix}:queue:${name}}` : `{queue:${name}}`,
 	};
 }
 
-export function baseWorkerOptions(config: RedisOptions & RedisOptionsSource, workerOptions: Partial<Bull.WorkerOptions>, queueName: typeof QUEUE[keyof typeof QUEUE]): Bull.WorkerOptions {
+export function baseWorkerOptions(config: RedisOptionsSource, workerOptions: Partial<Bull.WorkerOptions>, queueName: typeof QUEUE[keyof typeof QUEUE]): Bull.WorkerOptions {
 	return {
 		...baseQueueOptions(config, workerOptions, queueName),
 		metrics: {

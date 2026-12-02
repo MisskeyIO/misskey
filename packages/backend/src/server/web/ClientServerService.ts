@@ -4,18 +4,16 @@
  */
 
 import { randomUUID, randomBytes } from 'node:crypto';
-import { resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
 import { Inject, Injectable } from '@nestjs/common';
 import ms from 'ms';
-import sharp from 'sharp';
 import { In, IsNull } from 'typeorm';
 import fastifyStatic from '@fastify/static';
 import fastifyProxy from '@fastify/http-proxy';
 import vary from 'vary';
-import { FastifyAdapter as BullBoardFastifyAdapter } from '@bull-board/fastify';
 import fastifyCookie from '@fastify/cookie';
-import { BullMQAdapter } from '@bull-board/api/bullMQAdapter';
-import { createBullBoard } from '@bull-board/api';
+import { loadSharp } from '@/misc/lazy-runtime-libraries.js';
 import type { Config } from '@/config.js';
 import { isNoteCacheableForVisitor } from '@/misc/is-note-cacheable-for-visitor.js';
 import { DI } from '@/di-symbols.js';
@@ -80,7 +78,7 @@ import { CliPage } from './views/cli.js';
 import { FlushPage } from './views/flush.js';
 import { ErrorPage } from './views/error.js';
 
-import type { FastifyError, FastifyInstance, FastifyPluginOptions, FastifyReply } from 'fastify';
+import type { FastifyError, FastifyInstance, FastifyPluginCallback, FastifyPluginOptions, FastifyReply } from 'fastify';
 
 @Injectable()
 export class ClientServerService {
@@ -244,7 +242,7 @@ export class ClientServerService {
 			}
 
 			// %71ueueとかでリクエストされたら困るため
-			const url = decodeURI(request.routeOptions.url ?? '');
+			const url = decodeURI(request.routeOptions.url);
 			if (url === bullBoardPath || url.startsWith(bullBoardPath + '/')) {
 				if (!url.startsWith(bullBoardPath + '/static/')) {
 					reply.header('Cache-Control', 'private, max-age=0, must-revalidate');
@@ -268,26 +266,39 @@ export class ClientServerService {
 			}
 		});
 
-		const bullBoardServerAdapter = new BullBoardFastifyAdapter();
+		if (process.env.MK_DISABLE_BULL_BOARD !== 'true') {
+			fastify.register(async (fastify) => {
+				const [{ FastifyAdapter: BullBoardFastifyAdapter }, { BullMQAdapter }, { createBullBoard }] = await Promise.all([
+					import('@bull-board/fastify'),
+					import('@bull-board/api/bullMQAdapter'),
+					import('@bull-board/api'),
+				]);
+				const bullBoardServerAdapter = new BullBoardFastifyAdapter();
 
-		createBullBoard({
-			queues: [
-				this.systemQueue,
-				this.endedPollNotificationQueue,
-				this.postScheduledNoteQueue,
-				...this.deliverQueue.queues,
-				...this.inboxQueue.queues,
-				...this.relationshipQueue.queues,
-				this.dbQueue,
-				this.objectStorageQueue,
-				this.userWebhookDeliverQueue,
-				this.systemWebhookDeliverQueue,
-			].map(q => new BullMQAdapter(q)) as any,
-			serverAdapter: bullBoardServerAdapter,
-		});
+				createBullBoard({
+					queues: [
+						this.systemQueue,
+						this.endedPollNotificationQueue,
+						this.postScheduledNoteQueue,
+						...this.deliverQueue.queues,
+						...this.inboxQueue.queues,
+						...this.relationshipQueue.queues,
+						this.dbQueue,
+						this.objectStorageQueue,
+						this.userWebhookDeliverQueue,
+						this.systemWebhookDeliverQueue,
+					].map(q => new BullMQAdapter(q as unknown as ConstructorParameters<typeof BullMQAdapter>[0])),
+					serverAdapter: bullBoardServerAdapter,
+					options: {
+						// The adapter's default eval(require.resolve(...)) cannot resolve from the ESM bundle.
+						uiBasePath: dirname(createRequire(import.meta.url).resolve('@bull-board/ui/package.json')),
+					},
+				});
 
-		bullBoardServerAdapter.setBasePath(bullBoardPath);
-		(fastify.register as any)(bullBoardServerAdapter.registerPlugin(), { prefix: bullBoardPath });
+				bullBoardServerAdapter.setBasePath(bullBoardPath);
+				fastify.register(bullBoardServerAdapter.registerPlugin() as unknown as FastifyPluginCallback, { prefix: bullBoardPath });
+			});
+		}
 		//#endregion
 		fastify.addHook('onRequest', (request, reply, done) => {
 			// クリックジャッキング防止のためiFrameの中に入れられないようにする
@@ -414,6 +425,7 @@ export class ClientServerService {
 				return;
 			}
 
+			const sharp = await loadSharp();
 			const mask = await sharp(
 				`${this.twemojiDir}/${path.replace('.png', '')}.svg`,
 				{ density: 1000 },

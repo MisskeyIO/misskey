@@ -6,6 +6,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import * as Redis from 'ioredis';
 import { In } from 'typeorm';
+import { getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
 import { FanoutTimelineService } from '@/core/FanoutTimelineService.js';
 import type { GlobalEvents } from '@/core/GlobalEventService.js';
 import { GlobalEventService } from '@/core/GlobalEventService.js';
@@ -18,14 +19,32 @@ import type { AntennasRepository, UserListMembershipsRepository } from '@/models
 import type { MiAntenna } from '@/models/Antenna.js';
 import type { MiNote } from '@/models/Note.js';
 import type { MiUser } from '@/models/User.js';
-import { CacheService } from './CacheService.js';
 import { RolePolicies, RoleService } from '@/core/RoleService.js';
+import { CacheService } from './CacheService.js';
 import type { OnApplicationShutdown } from '@nestjs/common';
+
+type AntennaNote = MiNote | Packed<'Note'>;
+type AntennaNoteUser = { id: MiUser['id']; username: string; host: string | null; isBot: boolean; };
+
+type AntennaMatchSettings = {
+	keywords: string[][];
+	keywordsLower?: string[][];
+	excludeKeywords: string[][];
+	excludeKeywordsLower?: string[][];
+	userAcctsSet?: Set<string>;
+};
+
+type AntennaNoteMatchContext = {
+	noteFullApAccountLower: string;
+	noteText: string;
+	noteTextLower?: string;
+};
 
 @Injectable()
 export class AntennaService implements OnApplicationShutdown {
 	private antennasFetched: boolean;
 	private antennas: MiAntenna[];
+	private readonly antennaMatchSettings = new WeakMap<MiAntenna, AntennaMatchSettings>();
 
 	constructor(
 		@Inject(DI.redisForTimelines)
@@ -49,47 +68,33 @@ export class AntennaService implements OnApplicationShutdown {
 		this.antennasFetched = false;
 		this.antennas = [];
 
-		this.redisForSub.on('message', this.onRedisMessage);
+		getRedisPubSubMessages(this.redisForSub).on('message', this.onRedisMessage);
 	}
 
 	@bindThis
-	private async onRedisMessage(_: string, data: string): Promise<void> {
-		const obj = JSON.parse(data);
-
+	private onRedisMessage(obj: RedisPubSubMessage): void {
 		if (obj.channel === 'internal') {
 			const { type, body } = obj.message as GlobalEvents['internal']['payload'];
 			switch (type) {
 				case 'antennaCreated':
-					this.antennas.push({ // TODO: このあたりのデシリアライズ処理は各modelファイル内に関数としてexportしたい
+				case 'antennaUpdated': {
+					const antenna = { // TODO: このあたりのデシリアライズ処理は各modelファイル内に関数としてexportしたい
 						...body,
 						createdAt: new Date(body.createdAt),
 						lastUsedAt: new Date(body.lastUsedAt),
 						user: null, // joinなカラムは通常取ってこないので
 						userList: null, // joinなカラムは通常取ってこないので
-					});
-					break;
-				case 'antennaUpdated': {
-					const idx = this.antennas.findIndex(a => a.id === body.id);
+					};
+					this.antennaMatchSettings.set(antenna, this.compileMatchSettings(antenna));
+					const idx = type === 'antennaUpdated' ? this.antennas.findIndex(a => a.id === body.id) : -1;
 					if (idx >= 0) {
-						this.antennas[idx] = { // TODO: このあたりのデシリアライズ処理は各modelファイル内に関数としてexportしたい
-							...body,
-							createdAt: new Date(body.createdAt),
-							lastUsedAt: new Date(body.lastUsedAt),
-							user: null, // joinなカラムは通常取ってこないので
-							userList: null, // joinなカラムは通常取ってこないので
-						};
+						this.antennas[idx] = antenna;
 					} else {
 						// サーバ起動時にactiveじゃなかった場合、リストに持っていないので追加する必要あり
-						this.antennas.push({ // TODO: このあたりのデシリアライズ処理は各modelファイル内に関数としてexportしたい
-							...body,
-							createdAt: new Date(body.createdAt),
-							lastUsedAt: new Date(body.lastUsedAt),
-							user: null, // joinなカラムは通常取ってこないので
-							userList: null, // joinなカラムは通常取ってこないので
-						});
+						this.antennas.push(antenna);
 					}
-				}
 					break;
+				}
 				case 'antennaDeleted':
 					this.antennas = this.antennas.filter(a => a.id !== body.id);
 					break;
@@ -100,10 +105,26 @@ export class AntennaService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	public async addNoteToAntennas(note: MiNote, noteUser: { id: MiUser['id']; username: string; host: string | null; isBot: boolean; }): Promise<void> {
+	public async addNoteToAntennas(note: MiNote, noteUser: AntennaNoteUser): Promise<void> {
 		const antennas = await this.getAntennas();
-		const antennasWithMatchResult = await Promise.all(antennas.map(antenna => this.checkHitAntenna(antenna, note, noteUser).then(hit => [antenna, hit] as const)));
-		const matchedAntennas = antennasWithMatchResult.filter(([, hit]) => hit).map(([antenna]) => antenna);
+		const context = this.getNoteMatchContext(note, noteUser);
+		const candidates: (MiAntenna | null)[] = [];
+		const pendingChecks: Promise<void>[] = [];
+		for (const antenna of antennas) {
+			const settings = this.antennaMatchSettings.get(antenna) ?? this.compileMatchSettings(antenna);
+			if (!this.checkHitAntennaSync(antenna, note, noteUser, settings, context)) continue;
+
+			const index = candidates.push(antenna) - 1;
+			if (note.visibility === 'followers' || antenna.src === 'list') {
+				pendingChecks.push(this.checkHitAntennaAsync(antenna, note).then(hit => {
+					if (!hit) candidates[index] = null;
+				}));
+			}
+		}
+		if (pendingChecks.length > 0) await Promise.all(pendingChecks);
+
+		const matchedAntennas = candidates.filter(antenna => antenna !== null);
+		if (matchedAntennas.length === 0) return;
 
 		const redisPipeline = this.redisForTimelines.pipeline();
 
@@ -121,10 +142,44 @@ export class AntennaService implements OnApplicationShutdown {
 		redisPipeline.exec();
 	}
 
-	// NOTE: フォローしているユーザーのノート、リストのユーザーのノート、グループのユーザーのノート指定はパフォーマンス上の理由で無効になっている
+	private compileMatchSettings(antenna: MiAntenna): AntennaMatchSettings {
+		const keywords = antenna.keywords.map(group => group.filter(keyword => keyword !== '')).filter(group => group.length > 0);
+		const excludeKeywords = antenna.excludeKeywords.map(group => group.filter(keyword => keyword !== '')).filter(group => group.length > 0);
+		const keywordsLower = antenna.caseSensitive ? undefined : keywords.map(group => group.map(keyword => keyword.toLowerCase()));
+		const excludeKeywordsLower = antenna.caseSensitive ? undefined : excludeKeywords.map(group => group.map(keyword => keyword.toLowerCase()));
+
+		const userAcctsSet = antenna.src === 'users' || antenna.src === 'users_blacklist'
+			? new Set(antenna.users.map(acct => {
+				const { username, host } = Acct.parse(acct);
+				return this.utilityService.getFullApAccount(username, host).toLowerCase();
+			}))
+			: undefined;
+		return { keywords, keywordsLower, excludeKeywords, excludeKeywordsLower, userAcctsSet };
+	}
+
+	private getNoteMatchContext(note: AntennaNote, noteUser: AntennaNoteUser): AntennaNoteMatchContext {
+		return {
+			noteFullApAccountLower: this.utilityService.getFullApAccount(noteUser.username, noteUser.host).toLowerCase(),
+			noteText: (note.text ?? '') + '\n' + (note.cw ?? ''),
+		};
+	}
 
 	@bindThis
-	public async checkHitAntenna(antenna: MiAntenna, note: (MiNote | Packed<'Note'>), noteUser: { id: MiUser['id']; username: string; host: string | null; isBot: boolean; }): Promise<boolean> {
+	public async checkHitAntenna(antenna: MiAntenna, note: AntennaNote, noteUser: AntennaNoteUser): Promise<boolean> {
+		const settings = this.compileMatchSettings(antenna);
+		const context = this.getNoteMatchContext(note, noteUser);
+		if (!this.checkHitAntennaSync(antenna, note, noteUser, settings, context)) return false;
+		if (note.visibility === 'followers' || antenna.src === 'list') return this.checkHitAntennaAsync(antenna, note);
+		return true;
+	}
+
+	private checkHitAntennaSync(
+		antenna: MiAntenna,
+		note: AntennaNote,
+		noteUser: AntennaNoteUser,
+		settings: AntennaMatchSettings,
+		context: AntennaNoteMatchContext,
+	): boolean {
 		if (antenna.excludeNotesInSensitiveChannel && note.channel?.isSensitive) return false;
 
 		if (antenna.excludeBots && noteUser.isBot) return false;
@@ -140,81 +195,43 @@ export class AntennaService implements OnApplicationShutdown {
 			}
 		}
 
+		if (antenna.src === 'list' && antenna.userListId == null) return false;
+
+		if (settings.userAcctsSet) {
+			const hasAcct = settings.userAcctsSet.has(context.noteFullApAccountLower);
+			if (antenna.src === 'users' ? !hasAcct : hasAcct) return false;
+		}
+
+		if (antenna.withFile && note.fileIds?.length === 0) return false;
+
+		const keywords = settings.keywordsLower ?? settings.keywords;
+		const excludeKeywords = settings.excludeKeywordsLower ?? settings.excludeKeywords;
+		if (keywords.length === 0 && excludeKeywords.length === 0) return true;
+		if (note.text == null && note.cw == null) return false;
+
+		const text = antenna.caseSensitive ? context.noteText : (context.noteTextLower ??= context.noteText.toLowerCase());
+		if (keywords.length > 0 && !keywords.some(group => group.every(keyword => text.includes(keyword)))) return false;
+		if (excludeKeywords.some(group => group.every(keyword => text.includes(keyword)))) return false;
+
+		// TODO: eval expression
+		return true;
+	}
+
+	// NOTE: フォローしているユーザーのノート、リストのユーザーのノート、グループのユーザーのノート指定はパフォーマンス上の理由で無効になっている
+	private async checkHitAntennaAsync(antenna: MiAntenna, note: AntennaNote): Promise<boolean> {
 		if (note.visibility === 'followers') {
 			const isFollowing = Object.hasOwn(await this.cacheService.userFollowingsCache.fetch(antenna.userId), note.userId);
 			if (!isFollowing && antenna.userId !== note.userId) return false;
 		}
 
-		if (antenna.src === 'home') {
-			// TODO
-		} else if (antenna.src === 'list') {
-			if (antenna.userListId == null) return false;
-			const exists = await this.userListMembershipsRepository.exists({
+		if (antenna.src === 'list' && antenna.userListId != null) {
+			return this.userListMembershipsRepository.exists({
 				where: {
 					userListId: antenna.userListId,
 					userId: note.userId,
 				},
 			});
-			if (!exists) return false;
-		} else if (antenna.src === 'users') {
-			const accts = antenna.users.map(x => {
-				const { username, host } = Acct.parse(x);
-				return this.utilityService.getFullApAccount(username, host).toLowerCase();
-			});
-			if (!accts.includes(this.utilityService.getFullApAccount(noteUser.username, noteUser.host).toLowerCase())) return false;
-		} else if (antenna.src === 'users_blacklist') {
-			const accts = antenna.users.map(x => {
-				const { username, host } = Acct.parse(x);
-				return this.utilityService.getFullApAccount(username, host).toLowerCase();
-			});
-			if (accts.includes(this.utilityService.getFullApAccount(noteUser.username, noteUser.host).toLowerCase())) return false;
 		}
-
-		const keywords = antenna.keywords
-			// Clean up
-			.map(xs => xs.filter(x => x !== ''))
-			.filter(xs => xs.length > 0);
-
-		if (keywords.length > 0) {
-			if (note.text == null && note.cw == null) return false;
-
-			const _text = (note.text ?? '') + '\n' + (note.cw ?? '');
-
-			const matched = keywords.some(and =>
-				and.every(keyword =>
-					antenna.caseSensitive
-						? _text.includes(keyword)
-						: _text.toLowerCase().includes(keyword.toLowerCase()),
-				));
-
-			if (!matched) return false;
-		}
-
-		const excludeKeywords = antenna.excludeKeywords
-			// Clean up
-			.map(xs => xs.filter(x => x !== ''))
-			.filter(xs => xs.length > 0);
-
-		if (excludeKeywords.length > 0) {
-			if (note.text == null && note.cw == null) return false;
-
-			const _text = (note.text ?? '') + '\n' + (note.cw ?? '');
-
-			const matched = excludeKeywords.some(and =>
-				and.every(keyword =>
-					antenna.caseSensitive
-						? _text.includes(keyword)
-						: _text.toLowerCase().includes(keyword.toLowerCase()),
-				));
-
-			if (matched) return false;
-		}
-
-		if (antenna.withFile) {
-			if (note.fileIds && note.fileIds.length === 0) return false;
-		}
-
-		// TODO: eval expression
 
 		return true;
 	}
@@ -222,9 +239,13 @@ export class AntennaService implements OnApplicationShutdown {
 	@bindThis
 	public async getAntennas() {
 		if (!this.antennasFetched) {
-			this.antennas = await this.antennasRepository.findBy({
+			const antennas = await this.antennasRepository.findBy({
 				isActive: true,
 			});
+			for (const antenna of antennas) {
+				this.antennaMatchSettings.set(antenna, this.compileMatchSettings(antenna));
+			}
+			this.antennas = antennas;
 			this.antennasFetched = true;
 		}
 
@@ -268,11 +289,11 @@ export class AntennaService implements OnApplicationShutdown {
 
 	@bindThis
 	public dispose(): void {
-		this.redisForSub.off('message', this.onRedisMessage);
+		getRedisPubSubMessages(this.redisForSub).off('message', this.onRedisMessage);
 	}
 
 	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
+	public onApplicationShutdown(_signal?: string | undefined): void {
 		this.dispose();
 	}
 }

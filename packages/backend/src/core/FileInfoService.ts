@@ -10,11 +10,10 @@ import * as stream from 'node:stream/promises';
 import { Injectable } from '@nestjs/common';
 import { FSWatcher } from 'chokidar';
 import { fileTypeFromFile } from 'file-type';
-import FFmpeg from 'fluent-ffmpeg';
 import isSvg from 'is-svg';
 import probeImageSize from 'probe-image-size';
-import { sharpBmp } from '@misskey-dev/sharp-read-bmp';
 import { encode } from 'blurhash';
+import { loadFFmpeg, loadSharpBmp } from '@/misc/lazy-runtime-libraries.js';
 import { createTempDir } from '@/misc/create-temp.js';
 import { AiService } from '@/core/AiService.js';
 import { LoggerService } from '@/core/LoggerService.js';
@@ -22,6 +21,7 @@ import type Logger from '@/logger.js';
 import { bindThis } from '@/decorators.js';
 import { isMimeImage } from '@/misc/is-mime-image.js';
 import type { Prediction } from '@/core/AiService.js';
+import type { FfmpegCommand } from 'fluent-ffmpeg';
 
 export type FileInfo = {
 	size: number;
@@ -66,6 +66,7 @@ export class FileInfoService {
 	@bindThis
 	public async getFileInfo(path: string, opts: {
 		fileName?: string | null;
+		precomputedMd5?: string;
 		skipSensitiveDetection: boolean;
 		sensitiveThreshold?: number;
 		sensitiveThresholdForPorn?: number;
@@ -74,7 +75,7 @@ export class FileInfoService {
 		const warnings = [] as string[];
 
 		const size = await this.getFileSize(path);
-		const md5 = await this.calcHash(path);
+		const md5 = opts.precomputedMd5 ?? await this.calcHash(path);
 
 		let type = await this.detectType(path);
 
@@ -208,6 +209,7 @@ export class FileInfoService {
 		if (analyzeVideo && (mime === 'image/apng' || mime.startsWith('video/'))) {
 			const [outDir, disposeOutDir] = await createTempDir();
 			try {
+				const FFmpeg = await loadFFmpeg();
 				const command = FFmpeg()
 					.input(source)
 					.inputOptions([
@@ -283,6 +285,7 @@ export class FileInfoService {
 			 * 判定サービス側のデコーダは限られた画像形式しか受け付けないため、sharp で PNG に変換する
 			 * せっかくなので内部処理で使われる最大サイズの299x299に事前にリサイズする
 			 */
+			const { sharpBmp } = await loadSharpBmp();
 			const png = await (await sharpBmp(source, mime))
 				.resize(299, 299, {
 					withoutEnlargement: false,
@@ -300,7 +303,7 @@ export class FileInfoService {
 		return [sensitive, porn];
 	}
 
-	private async *asyncIterateFrames(cwd: string, command: FFmpeg.FfmpegCommand): AsyncGenerator<string, void> {
+	private async *asyncIterateFrames(cwd: string, command: FfmpegCommand): AsyncGenerator<string, void> {
 		const watcher = new FSWatcher({ cwd });
 		let finished = false;
 		command.once('end', () => {
@@ -364,24 +367,24 @@ export class FileInfoService {
 	 * @returns ビデオトラックがあるかどうか（エラー発生時は常に`true`を返す）
 	 */
 	@bindThis
-	private hasVideoTrackOnVideoFile(path: string): Promise<boolean> {
+	private async hasVideoTrackOnVideoFile(path: string): Promise<boolean> {
 		const sublogger = this.logger.createSubLogger('ffprobe');
 		sublogger.info(`Checking the video file. File path: ${path}`);
-		return new Promise((resolve) => {
-			try {
+		try {
+			const FFmpeg = await loadFFmpeg();
+			return await new Promise<boolean>((resolve, reject) => {
 				FFmpeg.ffprobe(path, (err, metadata) => {
 					if (err) {
-						sublogger.warn(`Could not check the video file. Returns true. File path: ${path}`, err);
-						resolve(true);
+						reject(err);
 						return;
 					}
 					resolve(metadata.streams.some((stream) => stream.codec_type === 'video'));
 				});
-			} catch (err) {
-				sublogger.warn(`Could not check the video file. Returns true. File path: ${path}`, err as Error);
-				resolve(true);
-			}
-		});
+			});
+		} catch (err) {
+			sublogger.warn(`Could not check the video file. Returns true. File path: ${path}`, err as Error);
+			return true;
+		}
 	}
 
 	/**
@@ -462,7 +465,7 @@ export class FileInfoService {
 	 * Calculate MD5 hash
 	 */
 	@bindThis
-	private async calcHash(path: string): Promise<string> {
+	public async calcHash(path: string): Promise<string> {
 		const hash = crypto.createHash('md5').setEncoding('hex');
 		await stream.pipeline(fs.createReadStream(path), hash);
 		return hash.read();
@@ -490,6 +493,7 @@ export class FileInfoService {
 	 */
 	@bindThis
 	private async getBlurhash(path: string, type: string): Promise<string> {
+		const { sharpBmp } = await loadSharpBmp();
 		const sharp = await sharpBmp(path, type);
 		const { data, info } = await sharp
 			.resize(64, 64, { fit: 'inside' })

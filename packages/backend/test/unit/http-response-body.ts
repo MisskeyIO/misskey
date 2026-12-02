@@ -139,6 +139,8 @@ describe('HTTP response body lifecycle', () => {
 			expect(body.readableEnded).toBe(false);
 			await expectDiscarded(path, origin);
 			expect(await (await service.send(origin)).json()).toEqual(payload);
+			await service.sendStatusOnly(origin, { body: '{}', headers: {} });
+			await service.sendStatusOnly(origin, { body: '{}', headers: {} });
 			expect(connections).toBe(2);
 		} finally {
 			agent.destroy();
@@ -285,8 +287,8 @@ describe('HTTP agent and DNS bounds', () => {
 		agent.maxTotalSockets = 1;
 
 		try {
-			const first = await service.send(urlOf(originA));
-			await expect(first.text()).resolves.toBe('origin A');
+			await service.sendStatusOnly(urlOf(originA), { body: '{}', headers: {} });
+			await vi.waitFor(() => expect(Object.values(agent.freeSockets).flat()).toHaveLength(1));
 			const idle = Object.values(agent.freeSockets).flat().at(0);
 			assert(idle);
 			expect(idle.destroyed).toBe(false);

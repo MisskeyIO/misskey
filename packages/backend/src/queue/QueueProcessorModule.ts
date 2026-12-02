@@ -4,7 +4,7 @@
  */
 
 import { Module } from '@nestjs/common';
-import { CoreModule } from '@/core/CoreModule.js';
+import { envOption } from '@/env.js';
 import { GlobalModule } from '@/GlobalModule.js';
 import { QueueLoggerService } from './QueueLoggerService.js';
 import { IMPORT_ANTENNAS_PROCESSOR, parseWorkerAllowlist, QueueProcessorService } from './QueueProcessorService.js';
@@ -53,6 +53,9 @@ import type { Provider } from '@nestjs/common';
 import type { WorkerFamily } from './QueueProcessorService.js';
 
 const allowlist = parseWorkerAllowlist(process.env.MK_QUEUE_WORKERS);
+const coreModule = envOption.onlyQueue && allowlist?.size === 1 && allowlist.has('deliver')
+	? (await import('./DeliverOnlyCoreModule.js')).DeliverOnlyCoreModule
+	: (await import('@/core/CoreModule.js')).CoreModule;
 const processorsByFamily: Record<WorkerFamily, Provider[]> = {
 	system: [
 		ScheduledNoteProcessorService,
@@ -111,7 +114,7 @@ if (allowlist?.has('db') ?? true) {
 @Module({
 	imports: [
 		GlobalModule,
-		CoreModule,
+		coreModule,
 	],
 	providers: [
 		QueueLoggerService,

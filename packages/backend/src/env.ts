@@ -43,4 +43,14 @@ if (healthCheckPortValue !== undefined) {
 	}
 }
 
-export const envOption = { ...flags, healthCheckPort };
+const endpointAllowlist = process.env.MK_ENDPOINT_ALLOWLIST
+	?.split(',')
+	.map(name => name.trim())
+	.filter(Boolean);
+
+export const envOption = {
+	...flags,
+	healthCheckPort,
+	disableStreaming: process.env.MK_DISABLE_STREAMING === 'true',
+	endpointAllowlist: endpointAllowlist && new Set(endpointAllowlist),
+};

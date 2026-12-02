@@ -156,7 +156,7 @@ export class DriveService {
 		// thunbnail, webpublic を必要なら生成
 		const alts = await this.generateAlts(path, fileType, !file.uri);
 
-		if (this.meta.useObjectStorage) {
+		if (this.config.s3) {
 		//#region ObjectStorage params
 			let [ext] = (name.match(/\.([a-zA-Z0-9_-]+)$/) ?? ['']);
 
@@ -175,11 +175,11 @@ export class DriveService {
 				ext = '';
 			}
 
-			const baseUrl = this.meta.objectStorageBaseUrl
-				?? `${ this.meta.objectStorageUseSSL ? 'https' : 'http' }://${ this.meta.objectStorageEndpoint }${ this.meta.objectStoragePort ? `:${this.meta.objectStoragePort}` : '' }/${ this.meta.objectStorageBucket }`;
+			const baseUrl = this.config.s3.baseUrl
+				?? `${ this.config.s3.useSSL ? 'https' : 'http' }://${ this.config.s3.endpoint }/${ this.config.s3.bucket }`;
 
 			// for original
-			const prefix = this.meta.objectStoragePrefix ? `${this.meta.objectStoragePrefix}/` : '';
+			const prefix = this.config.s3.prefix ? `${this.config.s3.prefix}/` : '';
 			const key = `${prefix}${randomUUID()}${ext}`;
 			const url = `${ baseUrl }/${ key }`;
 
@@ -390,8 +390,13 @@ export class DriveService {
 		const contentType = !FILE_TYPE_BROWSERSAFE.includes(fileType) ? 'application/octet-stream' :
 			fileType === 'image/apng' ? 'image/png' : type;
 
+<<<<<<< HEAD
 		const params: Parameters<S3Service['upload']>[1] = {
 			Bucket: this.meta.objectStorageBucket ?? undefined,
+=======
+		const params = {
+			Bucket: this.config.s3?.bucket,
+>>>>>>> host
 			Key: key,
 			Body: body,
 			ContentType: contentType,
@@ -404,8 +409,9 @@ export class DriveService {
 			// 許可されているファイル形式でしか拡張子をつけない
 			ext ? correctFilename(filename, ext) : filename,
 		);
-		if (this.meta.objectStorageSetPublicRead) params.ACL = 'public-read';
+		if (this.config.s3?.options?.setPublicRead) params.ACL = 'public-read';
 
+<<<<<<< HEAD
 		try {
 			const result = await this.s3Service.upload(this.meta, params);
 			this.registerLogger.debug(`Uploaded: ${result.Bucket ?? params.Bucket}/${result.Key ?? key} => ${result.Location}`);
@@ -413,6 +419,22 @@ export class DriveService {
 			this.registerLogger.error(`Upload Failed: key = ${key}, filename = ${filename}`, { error: err });
 			throw err;
 		}
+=======
+		await this.s3Service.upload(params)
+			.then(
+				result => {
+					if ('Bucket' in result) { // CompleteMultipartUploadCommandOutput
+						this.registerLogger.debug(`Uploaded: ${result.Bucket}/${result.Key} => ${result.Location}`);
+					} else { // AbortMultipartUploadCommandOutput
+						this.registerLogger.error(`Upload Result Aborted: key = ${key}, filename = ${filename}`);
+					}
+				})
+			.catch(
+				err => {
+					this.registerLogger.error(`Upload Failed: key = ${key}, filename = ${filename}`, { error: err });
+				},
+			);
+>>>>>>> host
 	}
 
 	// Expire oldest file (without avatar or banner) of remote user
@@ -875,11 +897,11 @@ export class DriveService {
 	public async deleteObjectStorageFile(key: string) {
 		try {
 			const param = {
-				Bucket: this.meta.objectStorageBucket,
+				Bucket: this.config.s3?.bucket,
 				Key: key,
 			} as DeleteObjectCommandInput;
 
-			await this.s3Service.delete(this.meta, param);
+			await this.s3Service.delete(param);
 		} catch (err: any) {
 			if (err.name === 'NoSuchKey') {
 				this.deleteLogger.warn(`The object storage had no such key to delete: ${key}. Skipping this.`, err as Error);

@@ -5,7 +5,6 @@
 
 import { URL } from 'node:url';
 import { Inject, Injectable, OnApplicationShutdown } from '@nestjs/common';
-import httpSignature from '@peertube/http-signature';
 import * as Bull from 'bullmq';
 import type Logger from '@/logger.js';
 import { FederatedInstanceService } from '@/core/FederatedInstanceService.js';
@@ -31,6 +30,9 @@ import { DI } from '@/di-symbols.js';
 import { MiMeta } from '@/models/Meta.js';
 import { QueueLoggerService } from '../QueueLoggerService.js';
 import type { InboxJobData } from '../types.js';
+
+type HttpSignature = typeof import('@peertube/http-signature');
+let httpSignatureModule: Promise<HttpSignature> | undefined;
 
 type UpdateInstanceJob = {
 	latestRequestReceivedAt: Date,
@@ -132,6 +134,11 @@ export class InboxProcessorService implements OnApplicationShutdown {
 			throw new Bull.UnrecoverableError(`skip: failed to resolve user publicKey ${getApId(activity.actor)}`);
 		}
 
+		const signatureModule = await (httpSignatureModule ??= import('@peertube/http-signature').catch(err => {
+			httpSignatureModule = undefined;
+			throw err;
+		}));
+		const { default: httpSignature } = signatureModule as HttpSignature & { default: HttpSignature };
 		// HTTP-Signatureの検証
 		const httpSignatureValidated = httpSignature.verifySignature(signature, authUser.key.keyPem);
 

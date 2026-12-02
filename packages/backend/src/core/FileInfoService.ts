@@ -67,6 +67,7 @@ export class FileInfoService {
 	public async getFileInfo(path: string, opts: {
 		fileName?: string | null;
 		precomputedMd5?: string;
+		precomputedBlurhash?: string;
 		skipSensitiveDetection: boolean;
 		sensitiveThreshold?: number;
 		sensitiveThresholdForPorn?: number;
@@ -151,7 +152,7 @@ export class FileInfoService {
 			'image/avif',
 			'image/svg+xml',
 		].includes(type.mime)) {
-			blurhash = await this.getBlurhash(path, type.mime).catch(e => {
+			blurhash = opts.precomputedBlurhash ?? await this.getBlurhash(path, type.mime).catch(e => {
 				warnings.push(`getBlurhash failed: ${e}`);
 				return undefined;
 			});

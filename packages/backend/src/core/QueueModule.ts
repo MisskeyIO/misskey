@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Module, OnApplicationShutdown } from '@nestjs/common';
 import * as Bull from 'bullmq';
+import { Redis } from 'ioredis';
 import { DI } from '@/di-symbols.js';
 import type { Config, RedisOptionsSource } from '@/config.js';
 import { QUEUE, baseQueueOptions, formatQueueName } from '@/queue/const.js';
@@ -32,74 +34,155 @@ export type ObjectStorageQueue = Bull.Queue;
 export type UserWebhookDeliverQueue = Bull.Queue<UserWebhookDeliverJobData>;
 export type SystemWebhookDeliverQueue = Bull.Queue<SystemWebhookDeliverJobData>;
 
+// Preserve the retry defaults BullMQ uses when it constructs the client itself.
+function queueRetryStrategy(times: number): number {
+	return Math.max(Math.min(Math.exp(times), 20000), 1000);
+}
+
+type ProducerConnectionKey = Omit<Bull.RedisOptions, 'tls'> & { tls?: Bull.RedisOptions['tls'] | true };
+
+function producerConnectionKey(options: Bull.RedisOptions): ProducerConnectionKey {
+	const { url, ...redisOptions } = options;
+	const key: ProducerConnectionKey = {
+		port: 6379,
+		db: 0,
+		family: 0,
+		keyPrefix: '',
+		enableAutoPipelining: false,
+		autoPipeliningIgnoredCommands: [],
+		...Object.fromEntries(Object.entries<unknown>(redisOptions).filter(([, value]) => value !== undefined)),
+	};
+	if (!url) return key;
+
+	// Compare ordinary Redis URLs by their effective options. Preserve the literal
+	// URL for other formats or query parameters that ioredis interprets itself.
+	if (!/^rediss?:\/\//.test(url) || !URL.canParse(url)) return { ...key, url };
+	const parsed = new URL(url);
+	if (parsed.search || !/^(?:\/\d*)?$/.test(parsed.pathname)) return { ...key, url };
+
+	key.host = parsed.hostname.replace(/^\[(.*)\]$/, '$1') || key.host;
+	if (parsed.port) key.port = Number.parseInt(parsed.port, 10);
+	if (parsed.pathname.length > 1) key.db = Number.parseInt(parsed.pathname.slice(1), 10);
+	if (parsed.username || parsed.password) {
+		key.username = decodeURIComponent(parsed.username);
+		key.password = decodeURIComponent(parsed.password);
+	}
+	if (parsed.protocol === 'rediss:' && options.tls === undefined) key.tls = true;
+	return key;
+}
+
+class ProducerRedisConnection extends Bull.RedisConnection {
+	public override emit(event: string | symbol, ...args: unknown[]): boolean {
+		// BullMQ removes the error listeners on close. Its pending initialization
+		// can still reject when the shared Redis client disconnects afterward.
+		if (event === 'error' && this.status === 'closed') return false;
+		return super.emit(event, ...args);
+	}
+}
+
+class QueueConnections {
+	private readonly clients: { key: ProducerConnectionKey; client: Redis }[] = [];
+
+	public createQueue(name: string, config: RedisOptionsSource, queueOptions: Partial<Bull.QueueOptions>, queueName = name): Bull.Queue {
+		const { connection, ...options } = baseQueueOptions(config, queueOptions, name);
+		const redisOptionsWithDefaults = { host: '127.0.0.1', port: 6379, retryStrategy: queueRetryStrategy, ...connection };
+		const { url, ...redisOptions } = redisOptionsWithDefaults;
+		const key = producerConnectionKey(redisOptionsWithDefaults);
+		const secureContext = key.tls && key.tls !== true ? key.tls.secureContext : undefined;
+		let client = this.clients.find(({ key: other }) =>
+			(other.tls && other.tls !== true ? other.tls.secureContext : undefined) === secureContext && isDeepStrictEqual(other, key),
+		)?.client;
+		if (!client) {
+			client = url ? new Redis(url, redisOptions) : new Redis(redisOptions);
+			this.clients.push({ key, client });
+		}
+		return new Bull.Queue(queueName, { ...options, connection: client }, ProducerRedisConnection);
+	}
+
+	public async close(): Promise<void> {
+		await Promise.all(this.clients.splice(0).map(async ({ client }) => {
+			if (client.status === 'ready') {
+				try {
+					await client.quit();
+					return;
+				} catch {
+					// Fall back to disconnect if the connection went away during QUIT.
+				}
+			}
+			client.disconnect();
+		}));
+	}
+}
+
 const $system: Provider = {
 	provide: 'queue:system',
-	useFactory: (config: Config) => new Bull.Queue(QUEUE.SYSTEM, baseQueueOptions(config.redisForSystemQueue, config.bullmqQueueOptions, QUEUE.SYSTEM)),
-	inject: [DI.config],
+	useFactory: (config: Config, connections: QueueConnections) => connections.createQueue(QUEUE.SYSTEM, config.redisForSystemQueue, config.bullmqQueueOptions),
+	inject: [DI.config, QueueConnections],
 };
 
 const $endedPollNotification: Provider = {
 	provide: 'queue:endedPollNotification',
-	useFactory: (config: Config) => new Bull.Queue(QUEUE.ENDED_POLL_NOTIFICATION, baseQueueOptions(config.redisForEndedPollNotificationQueue, config.bullmqQueueOptions, QUEUE.ENDED_POLL_NOTIFICATION)),
-	inject: [DI.config],
+	useFactory: (config: Config, connections: QueueConnections) => connections.createQueue(QUEUE.ENDED_POLL_NOTIFICATION, config.redisForEndedPollNotificationQueue, config.bullmqQueueOptions),
+	inject: [DI.config, QueueConnections],
 };
 
 const $postScheduledNote: Provider = {
 	provide: 'queue:postScheduledNote',
-	useFactory: (config: Config) => new Bull.Queue(QUEUE.POST_SCHEDULED_NOTE, baseQueueOptions(config.redisForSystemQueue, config.bullmqQueueOptions, QUEUE.POST_SCHEDULED_NOTE)),
-	inject: [DI.config],
+	useFactory: (config: Config, connections: QueueConnections) => connections.createQueue(QUEUE.POST_SCHEDULED_NOTE, config.redisForSystemQueue, config.bullmqQueueOptions),
+	inject: [DI.config, QueueConnections],
 };
 
 const $deliver: Provider = {
 	provide: 'queue:deliver',
-	useFactory: (config: Config) => createQueues(QUEUE.DELIVER, config.redisForDeliverQueues, config.bullmqQueueOptions),
-	inject: [DI.config],
+	useFactory: (config: Config, connections: QueueConnections) => createQueues(QUEUE.DELIVER, config.redisForDeliverQueues, config.bullmqQueueOptions, connections),
+	inject: [DI.config, QueueConnections],
 };
 
 const $inbox: Provider = {
 	provide: 'queue:inbox',
-	useFactory: (config: Config) => createQueues(QUEUE.INBOX, config.redisForInboxQueues, config.bullmqQueueOptions),
-	inject: [DI.config],
+	useFactory: (config: Config, connections: QueueConnections) => createQueues(QUEUE.INBOX, config.redisForInboxQueues, config.bullmqQueueOptions, connections),
+	inject: [DI.config, QueueConnections],
 };
 
 const $db: Provider = {
 	provide: 'queue:db',
-	useFactory: (config: Config) => new Bull.Queue(QUEUE.DB, baseQueueOptions(config.redisForDbQueue, config.bullmqQueueOptions, QUEUE.DB)),
-	inject: [DI.config],
+	useFactory: (config: Config, connections: QueueConnections) => connections.createQueue(QUEUE.DB, config.redisForDbQueue, config.bullmqQueueOptions),
+	inject: [DI.config, QueueConnections],
 };
 
 const $relationship: Provider = {
 	provide: 'queue:relationship',
-	useFactory: (config: Config) => createQueues(QUEUE.RELATIONSHIP, config.redisForRelationshipQueues, config.bullmqQueueOptions),
-	inject: [DI.config],
+	useFactory: (config: Config, connections: QueueConnections) => createQueues(QUEUE.RELATIONSHIP, config.redisForRelationshipQueues, config.bullmqQueueOptions, connections),
+	inject: [DI.config, QueueConnections],
 };
 
 const $objectStorage: Provider = {
 	provide: 'queue:objectStorage',
-	useFactory: (config: Config) => new Bull.Queue(QUEUE.OBJECT_STORAGE, baseQueueOptions(config.redisForObjectStorageQueue, config.bullmqQueueOptions, QUEUE.OBJECT_STORAGE)),
-	inject: [DI.config],
+	useFactory: (config: Config, connections: QueueConnections) => connections.createQueue(QUEUE.OBJECT_STORAGE, config.redisForObjectStorageQueue, config.bullmqQueueOptions),
+	inject: [DI.config, QueueConnections],
 };
 
 const $userWebhookDeliver: Provider = {
 	provide: 'queue:userWebhookDeliver',
-	useFactory: (config: Config) => new Bull.Queue(QUEUE.USER_WEBHOOK_DELIVER, baseQueueOptions(config.redisForWebhookDeliverQueue, config.bullmqQueueOptions, QUEUE.USER_WEBHOOK_DELIVER)),
-	inject: [DI.config],
+	useFactory: (config: Config, connections: QueueConnections) => connections.createQueue(QUEUE.USER_WEBHOOK_DELIVER, config.redisForWebhookDeliverQueue, config.bullmqQueueOptions),
+	inject: [DI.config, QueueConnections],
 };
 
 const $systemWebhookDeliver: Provider = {
 	provide: 'queue:systemWebhookDeliver',
-	useFactory: (config: Config) => new Bull.Queue(QUEUE.SYSTEM_WEBHOOK_DELIVER, baseQueueOptions(config.redisForWebhookDeliverQueue, config.bullmqQueueOptions, QUEUE.SYSTEM_WEBHOOK_DELIVER)),
-	inject: [DI.config],
+	useFactory: (config: Config, connections: QueueConnections) => connections.createQueue(QUEUE.SYSTEM_WEBHOOK_DELIVER, config.redisForWebhookDeliverQueue, config.bullmqQueueOptions),
+	inject: [DI.config, QueueConnections],
 };
 
-function createQueues(name: typeof QUEUE[keyof typeof QUEUE], config: RedisOptionsSource[], queueOptions: Partial<Bull.QueueOptions>): Queues {
-	return new Queues(config.map(queueConfig => new Bull.Queue(formatQueueName(queueConfig, name), baseQueueOptions(queueConfig, queueOptions, name))));
+function createQueues(name: typeof QUEUE[keyof typeof QUEUE], config: RedisOptionsSource[], queueOptions: Partial<Bull.QueueOptions>, connections: QueueConnections): Queues {
+	return new Queues(config.map(queueConfig => connections.createQueue(name, queueConfig, queueOptions, formatQueueName(queueConfig, name))));
 }
 
 @Module({
 	imports: [
 	],
 	providers: [
+		QueueConnections,
 		$system,
 		$endedPollNotification,
 		$postScheduledNote,
@@ -125,7 +208,10 @@ function createQueues(name: typeof QUEUE[keyof typeof QUEUE], config: RedisOptio
 	],
 })
 export class QueueModule implements OnApplicationShutdown {
+	private disposing?: Promise<void>;
+
 	constructor(
+		@Inject(QueueConnections) private readonly connections: QueueConnections,
 		@Inject('queue:system') public systemQueue: SystemQueue,
 		@Inject('queue:endedPollNotification') public endedPollNotificationQueue: EndedPollNotificationQueue,
 		@Inject('queue:postScheduledNote') public postScheduledNoteQueue: PostScheduledNoteQueue,
@@ -138,11 +224,15 @@ export class QueueModule implements OnApplicationShutdown {
 		@Inject('queue:systemWebhookDeliver') public systemWebhookDeliverQueue: SystemWebhookDeliverQueue,
 	) {}
 
-	public async dispose(): Promise<void> {
+	public dispose(): Promise<void> {
+		return this.disposing ??= this.closeQueues();
+	}
+
+	private async closeQueues(): Promise<void> {
 		// Wait for all potential queue jobs
 		await allSettled();
 		// And then close all queues
-		await Promise.all([
+		const results = await Promise.allSettled([
 			this.systemQueue.close(),
 			this.endedPollNotificationQueue.close(),
 			this.postScheduledNoteQueue.close(),
@@ -154,9 +244,12 @@ export class QueueModule implements OnApplicationShutdown {
 			this.userWebhookDeliverQueue.close(),
 			this.systemWebhookDeliverQueue.close(),
 		]);
+		await this.connections.close();
+		const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+		if (errors.length) throw new AggregateError(errors, 'Failed to close BullMQ producer queues');
 	}
 
-	async onApplicationShutdown(signal: string): Promise<void> {
+	async onApplicationShutdown(): Promise<void> {
 		await this.dispose();
 	}
 }

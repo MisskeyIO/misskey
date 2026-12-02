@@ -24,8 +24,15 @@ export const loadS3 = lazyImport(() => import('@aws-sdk/client-s3'));
 export const loadS3Upload = lazyImport(() => import('@aws-sdk/lib-storage'));
 export const loadS3HttpHandler = lazyImport(() => import('@smithy/node-http-handler'));
 
-export const loadSharp = lazyImport(async () => (await import('sharp')).default);
-export const loadSharpBmp = lazyImport(() => import('@misskey-dev/sharp-read-bmp'));
+export const loadSharp = lazyImport(async () => {
+	const { default: sharp } = await import('sharp');
+	sharp.cache(false);
+	return sharp;
+});
+export const loadSharpBmp = lazyImport(async () => {
+	await loadSharp();
+	return import('@misskey-dev/sharp-read-bmp');
+});
 export const loadNodemailer = lazyImport(() => import('nodemailer'));
 export const loadWebPush = lazyImport(async () => (await import('web-push')).default);
 export const loadFFmpeg = lazyImport(async () => (await import('fluent-ffmpeg')).default);

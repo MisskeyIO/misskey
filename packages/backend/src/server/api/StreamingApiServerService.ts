@@ -4,16 +4,18 @@
  */
 
 import { EventEmitter } from 'events';
+import process from 'node:process';
 import { Inject, Injectable } from '@nestjs/common';
 import * as Redis from 'ioredis';
 import * as WebSocket from 'ws';
 import { ContextIdFactory, ModuleRef } from '@nestjs/core';
 import { DI } from '@/di-symbols.js';
+import type { Config } from '@/config.js';
 import type { MiAccessToken } from '@/models/_.js';
 import { bindThis } from '@/decorators.js';
 import { MiLocalUser } from '@/models/User.js';
 import { UserService } from '@/core/UserService.js';
-import { getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
+import { ensureStreamingPubSubSubscribed, getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
 import { AuthenticateService, AuthenticationError } from './AuthenticateService.js';
 import MainStreamConnection, { ConnectionRequest, MAX_SEND_BUFFER_BYTES } from './stream/Connection.js';
 import type * as http from 'node:http';
@@ -30,6 +32,9 @@ export class StreamingApiServerService {
 		private moduleRef: ModuleRef,
 		private authenticateService: AuthenticateService,
 		private usersService: UserService,
+
+		@Inject(DI.config)
+		private config?: Config,
 	) {
 	}
 
@@ -130,6 +135,11 @@ export class StreamingApiServerService {
 
 				await stream.init();
 				if (isSocketClosed()) return;
+
+				if (this.config && process.env.MK_ONLY_SERVER === 'true') {
+					await ensureStreamingPubSubSubscribed(this.redisForSub, this.config.host);
+					if (isSocketClosed()) return;
+				}
 
 				const initializedStream = stream;
 				wss.handleUpgrade(request, socket, head, (ws) => {

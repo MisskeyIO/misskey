@@ -16,16 +16,8 @@ function mockQueueProcessor(ready: Promise<void>, running: Promise<void>) {
 	Object.assign(processor, {
 		checkMissingScheduledNoteProcessorService: { process: async () => {} },
 		logger: { error: logError },
-		systemQueueWorker: worker,
-		dbQueueWorker: worker,
-		deliverQueueWorkers: [],
-		inboxQueueWorkers: [],
-		userWebhookDeliverQueueWorker: worker,
-		systemWebhookDeliverQueueWorker: worker,
-		relationshipQueueWorkers: [],
-		objectStorageQueueWorker: worker,
-		endedPollNotificationQueueWorker: worker,
-		postScheduledNoteQueueWorker: worker,
+		workers: [worker],
+		runsSystemWorkers: true,
 	});
 	return { processor, logError };
 }

@@ -9,6 +9,7 @@ import { Not } from 'typeorm';
 import { DI } from '@/di-symbols.js';
 import type { InstancesRepository, MiMeta } from '@/models/_.js';
 import type Logger from '@/logger.js';
+import type { MiInstance } from '@/models/Instance.js';
 import { ApRequestService } from '@/core/activitypub/ApRequestService.js';
 import { FederatedInstanceService } from '@/core/FederatedInstanceService.js';
 import { FetchInstanceMetadataService } from '@/core/FetchInstanceMetadataService.js';
@@ -27,6 +28,7 @@ export class DeliverProcessorService {
 	private logger: Logger;
 	private readonly suspendedHostsCache = new MemorySingleCache<Set<string>>(1000 * 60 * 60); // 1h
 	private suspendedHostsRefresh?: Promise<Set<string>>;
+	private readonly failureUpdates = new Map<string, { gone: boolean }>();
 
 	constructor(
 		@Inject(DI.meta)
@@ -45,6 +47,46 @@ export class DeliverProcessorService {
 		private queueLoggerService: QueueLoggerService,
 	) {
 		this.logger = this.queueLoggerService.logger.createSubLogger('deliver');
+	}
+
+	private async recordFailure(host: string, chartHost: string, gone: boolean): Promise<void> {
+		if (this.meta.enableChartsForFederatedInstances) {
+			this.instanceChart.requestSent(chartHost, false);
+		}
+
+		const pending = this.failureUpdates.get(host);
+		if (pending) {
+			pending.gone ||= gone;
+			return;
+		}
+
+		const failure = { gone };
+		this.failureUpdates.set(host, failure);
+		try {
+			const instance = await this.federatedInstanceService.fetchOrRegister(host);
+			const changes: Partial<MiInstance> = {};
+			if (!instance.isNotResponding) changes.isNotResponding = true;
+			if (!instance.isNotResponding || !instance.notRespondingSince) {
+				changes.notRespondingSince = new Date();
+			} else if (instance.suspensionState === 'none' && instance.notRespondingSince.getTime() <= Date.now() - 1000 * 60 * 60 * 24 * 7) {
+				changes.suspensionState = 'autoSuspendedForNotResponding';
+			}
+
+			if (failure.gone && instance.suspensionState !== 'goneSuspended') {
+				changes.suspensionState = 'goneSuspended';
+			}
+			if (Object.keys(changes).length > 0) {
+				await this.federatedInstanceService.update(instance.id, changes);
+			}
+			// A shared-inbox 410 can arrive while the health update is in flight.
+			if (failure.gone && instance.suspensionState !== 'goneSuspended' && changes.suspensionState !== 'goneSuspended') {
+				await this.federatedInstanceService.update(instance.id, { suspensionState: 'goneSuspended' });
+			}
+		} catch (error) {
+			this.logger.error(`Failed to update delivery status for ${host}: ${error}`, { error });
+		} finally {
+			this.failureUpdates.delete(host);
+		}
 	}
 
 	@bindThis
@@ -70,7 +112,8 @@ export class DeliverProcessorService {
 			});
 			suspendedHosts = await this.suspendedHostsRefresh;
 		}
-		if (suspendedHosts.has(this.utilityService.normalizeHost(host))) {
+		const normalizedHost = this.utilityService.normalizeHost(host);
+		if (suspendedHosts.has(normalizedHost)) {
 			return 'skip (suspended)';
 		}
 
@@ -114,43 +157,14 @@ export class DeliverProcessorService {
 			this.apRequestChart.deliverFail();
 			this.federationChart.deliverd(host, false);
 
-			// Update instance stats
-			this.federatedInstanceService.fetchOrRegister(host).then(i => {
-				if (!i.isNotResponding) {
-					this.federatedInstanceService.update(i.id, {
-						isNotResponding: true,
-						notRespondingSince: new Date(),
-					});
-				} else if (i.notRespondingSince) {
-					// 1週間以上不通ならサスペンド
-					if (i.suspensionState === 'none' && i.notRespondingSince.getTime() <= Date.now() - 1000 * 60 * 60 * 24 * 7) {
-						this.federatedInstanceService.update(i.id, {
-							suspensionState: 'autoSuspendedForNotResponding',
-						});
-					}
-				} else {
-					// isNotRespondingがtrueでnotRespondingSinceがnullの場合はnotRespondingSinceをセット
-					// notRespondingSinceは新たな機能なので、それ以前のデータにはnotRespondingSinceがない場合がある
-					this.federatedInstanceService.update(i.id, {
-						notRespondingSince: new Date(),
-					});
-				}
-
-				if (this.meta.enableChartsForFederatedInstances) {
-					this.instanceChart.requestSent(i.host, false);
-				}
-			});
+			const gone = job.data.isSharedInbox && res instanceof StatusError && res.statusCode === 410;
+			void this.recordFailure(host, normalizedHost, gone);
 
 			if (res instanceof StatusError) {
 				// 4xx
 				if (!res.isRetryable) {
 					// 相手が閉鎖していることを明示しているため、配送停止する
-					if (job.data.isSharedInbox && res.statusCode === 410) {
-						this.federatedInstanceService.fetchOrRegister(host).then(i => {
-							this.federatedInstanceService.update(i.id, {
-								suspensionState: 'goneSuspended',
-							});
-						});
+					if (gone) {
 						throw new Bull.UnrecoverableError(`${host} is gone`);
 					}
 					throw new Bull.UnrecoverableError(`${res.statusCode} ${res.statusMessage}`);

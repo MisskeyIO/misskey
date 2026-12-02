@@ -12,8 +12,9 @@ import type { SentryBackendConfig, TelemetryAdapter, TelemetryCaptureMessageOpti
 const DEFAULT_SHUTDOWN_TIMEOUT = 5000;
 
 // Sentry 10.65 default performance integrations for libraries absent from the runtime backend.
-// Redis covers ioredis too, and Nest can bundle Express through its optional adapter.
+// Redis covers ioredis too. The API runs on Fastify.
 const DEFAULT_DISABLED_SENTRY_INTEGRATIONS = new Set([
+	'Express',
 	'Graphql',
 	'Hono',
 	'Mongo',
@@ -49,6 +50,7 @@ type BuildSentryIntegrationsOptions = {
 	disabledIntegrations?: string[];
 	enableNodeProfiling: boolean;
 	nodeProfilingIntegration?: () => SentryIntegration;
+	httpIntegration?: () => SentryIntegration;
 	warn?: (message: string) => void;
 };
 
@@ -63,7 +65,8 @@ export function buildSentryIntegrations(options: BuildSentryIntegrationsOptions)
 		}
 
 		return [
-			...defaults.filter(({ name }) => !DEFAULT_DISABLED_SENTRY_INTEGRATIONS.has(name) && !disabledIntegrations.has(name)),
+			...defaults.filter(({ name }) => !DEFAULT_DISABLED_SENTRY_INTEGRATIONS.has(name) && !disabledIntegrations.has(name))
+				.map(integration => integration.name === 'Http' && options.httpIntegration != null ? options.httpIntegration() : integration),
 			...(options.enableNodeProfiling && options.nodeProfilingIntegration != null ? [options.nodeProfilingIntegration()] : []),
 		];
 	};
@@ -72,6 +75,7 @@ export function buildSentryIntegrations(options: BuildSentryIntegrationsOptions)
 export function buildSentryNodeOptions(
 	config: SentryBackendConfig,
 	nodeProfilingIntegration?: () => SentryIntegration,
+	httpIntegration?: () => SentryIntegration,
 ): SentryNodeOptions {
 	return {
 		// Do not send Sentry trace headers to remote ActivityPub/Webhook/etc. hosts by default.
@@ -92,6 +96,7 @@ export function buildSentryNodeOptions(
 			disabledIntegrations: config.disabledIntegrations,
 			enableNodeProfiling: config.enableNodeProfiling,
 			nodeProfilingIntegration,
+			httpIntegration,
 		}),
 	};
 }
@@ -106,7 +111,12 @@ export class SentryTelemetryAdapter implements TelemetryAdapter {
 		const Sentry = await import('@sentry/node');
 		const nodeProfilingIntegration = config.enableNodeProfiling ? (await import('@sentry/profiling-node')).nodeProfilingIntegration : undefined;
 
-		Sentry.init(buildSentryNodeOptions(config, nodeProfilingIntegration));
+		Sentry.init(buildSentryNodeOptions(
+			config,
+			nodeProfilingIntegration,
+			// Avoid buffering request bodies even when the request is unsampled.
+			() => Sentry.httpIntegration({ maxIncomingRequestBodySize: 'none' }),
+		));
 
 		return new SentryTelemetryAdapter(Sentry);
 	}

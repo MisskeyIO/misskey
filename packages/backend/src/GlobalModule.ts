@@ -7,8 +7,6 @@ import process from 'node:process';
 import { Global, Inject, Module } from '@nestjs/common';
 import * as Redis from 'ioredis';
 import { DataSource } from 'typeorm';
-import { Meilisearch } from 'meilisearch';
-import { Client as OpenSearch } from '@opensearch-project/opensearch';
 import { MiMeta } from '@/models/Meta.js';
 import { DI } from './di-symbols.js';
 import { Config, loadConfig } from './config.js';
@@ -40,12 +38,13 @@ const $db: Provider = {
 
 const $meilisearch: Provider = {
 	provide: DI.meilisearch,
-	useFactory: (config: Config) => {
+	useFactory: async (config: Config) => {
 		if (config.fulltextSearch?.provider === 'meilisearch') {
 			if (!config.meilisearch) {
 				throw new Error('Meilisearch is enabled but no configuration is provided');
 			}
 
+			const { Meilisearch } = await import('meilisearch');
 			return new Meilisearch({
 				host: `${config.meilisearch.ssl ? 'https' : 'http'}://${config.meilisearch.host}:${config.meilisearch.port}`,
 				apiKey: config.meilisearch.apiKey,
@@ -59,8 +58,9 @@ const $meilisearch: Provider = {
 
 const $opensearch: Provider = {
 	provide: DI.opensearch,
-	useFactory: (config: Config) => {
-		if (config.opensearch) {
+	useFactory: async (config: Config) => {
+		if (config.fulltextSearch?.provider === 'opensearch' && config.opensearch) {
+			const { Client: OpenSearch } = await import('@opensearch-project/opensearch');
 			return new OpenSearch({
 				nodes: {
 					url: new URL(`${config.opensearch.ssl ? 'https' : 'http'}://${config.opensearch.host}:${config.opensearch.port}`),

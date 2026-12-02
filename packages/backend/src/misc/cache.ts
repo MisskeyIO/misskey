@@ -69,6 +69,34 @@ export class RedisKVCache<T> {
 		return value;
 	}
 
+	/**
+	 * Read cached values, retaining an undefined entry for each miss.
+	 */
+	@bindThis
+	public async getMany(keys: string[]): Promise<Map<string, T | undefined>> {
+		const result = new Map<string, T | undefined>();
+		const missingKeys: string[] = [];
+		for (const key of new Set(keys)) {
+			const value = this.memoryCache?.get(key);
+			result.set(key, value);
+			if (value === undefined) missingKeys.push(key);
+		}
+		if (missingKeys.length === 0) return result;
+
+		const cached = await this.redisClient.mget(missingKeys.map(key => `kvcache:${this.name}:${key}`));
+		for (const [index, key] of missingKeys.entries()) {
+			const raw = cached[index];
+			if (raw == null) continue;
+
+			const value = this.fromRedisConverter(raw);
+			if (value !== undefined) {
+				this.memoryCache?.set(key, value);
+				result.set(key, value);
+			}
+		}
+		return result;
+	}
+
 	@bindThis
 	public async delete(key: string): Promise<void> {
 		this.memoryCache?.delete(key);

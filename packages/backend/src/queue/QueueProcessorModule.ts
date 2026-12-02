@@ -7,7 +7,7 @@ import { Module } from '@nestjs/common';
 import { CoreModule } from '@/core/CoreModule.js';
 import { GlobalModule } from '@/GlobalModule.js';
 import { QueueLoggerService } from './QueueLoggerService.js';
-import { QueueProcessorService } from './QueueProcessorService.js';
+import { IMPORT_ANTENNAS_PROCESSOR, parseWorkerAllowlist, QueueProcessorService } from './QueueProcessorService.js';
 import { DeliverProcessorService } from './processors/DeliverProcessorService.js';
 import { EndedPollNotificationProcessorService } from './processors/EndedPollNotificationProcessorService.js';
 import { PostScheduledNoteProcessorService } from './processors/PostScheduledNoteProcessorService.js';
@@ -39,7 +39,6 @@ import { ImportCustomEmojisProcessorService } from './processors/ImportCustomEmo
 import { ImportFollowingProcessorService } from './processors/ImportFollowingProcessorService.js';
 import { ImportMutingProcessorService } from './processors/ImportMutingProcessorService.js';
 import { ImportUserListsProcessorService } from './processors/ImportUserListsProcessorService.js';
-import { ImportAntennasProcessorService } from './processors/ImportAntennasProcessorService.js';
 import { ResyncChartsProcessorService } from './processors/ResyncChartsProcessorService.js';
 import { ReportAbuseProcessorService } from './processors/ReportAbuseProcessorService.js';
 import { ScheduledNoteProcessorService } from './processors/ScheduledNoteProcessorService.js';
@@ -50,20 +49,37 @@ import { RelationshipProcessorService } from './processors/RelationshipProcessor
 import { SendEmailProcessorService } from './processors/SendEmailProcessor.js';
 import { CleanBlockedRemoteCustomEmojisProcessorService } from './processors/CleanBlockedRemoteCustomEmojisProcessorService.js';
 
-@Module({
-	imports: [
-		GlobalModule,
-		CoreModule,
-	],
-	providers: [
-		QueueLoggerService,
+import type { Provider } from '@nestjs/common';
+import type { WorkerFamily } from './QueueProcessorService.js';
+
+const allowlist = parseWorkerAllowlist(process.env.MK_QUEUE_WORKERS);
+const processorsByFamily: Record<WorkerFamily, Provider[]> = {
+	system: [
+		ScheduledNoteProcessorService,
 		TickChartsProcessorService,
 		ResyncChartsProcessorService,
 		CleanChartsProcessorService,
+		AggregateRetentionProcessorService,
 		CheckExpiredMutingsProcessorService,
 		CheckMissingScheduledNoteProcessorService,
 		BakeBufferedReactionsProcessorService,
+		CheckModeratorsActivityProcessorService,
 		CleanProcessorService,
+		SendEmailProcessorService,
+		CleanRemoteNotesProcessorService,
+		PostScheduledNoteProcessorService,
+	],
+	endedpollnotification: [EndedPollNotificationProcessorService],
+	deliver: [DeliverProcessorService],
+	inbox: [InboxProcessorService],
+	relationship: [RelationshipProcessorService],
+	objectstorage: [
+		DeleteFileProcessorService,
+		CleanRemoteFilesProcessorService,
+	],
+	userwebhook: [UserWebhookDeliverProcessorService],
+	systemwebhook: [SystemWebhookDeliverProcessorService],
+	db: [
 		DeleteDriveFilesProcessorService,
 		ExportCustomEmojisProcessorService,
 		ExportNotesProcessorService,
@@ -79,27 +95,29 @@ import { CleanBlockedRemoteCustomEmojisProcessorService } from './processors/Cle
 		ImportBlockingProcessorService,
 		ImportUserListsProcessorService,
 		ImportCustomEmojisProcessorService,
-		ImportAntennasProcessorService,
-		UserSuspendProcessorService,
 		DeleteAccountProcessorService,
-		DeleteFileProcessorService,
-		CleanRemoteFilesProcessorService,
-		CleanBlockedRemoteCustomEmojisProcessorService,
-		RelationshipProcessorService,
+		UserSuspendProcessorService,
 		ReportAbuseProcessorService,
-		ScheduledNoteProcessorService,
-		UserWebhookDeliverProcessorService,
-		SystemWebhookDeliverProcessorService,
-		EndedPollNotificationProcessorService,
-		PostScheduledNoteProcessorService,
-		DeliverProcessorService,
-		InboxProcessorService,
-		AggregateRetentionProcessorService,
-		CheckExpiredMutingsProcessorService,
-		CheckModeratorsActivityProcessorService,
-		SendEmailProcessorService,
-		CleanRemoteNotesProcessorService,
+		CleanBlockedRemoteCustomEmojisProcessorService,
+	],
+};
+
+// The antenna import processor compiles its schema when loaded.
+if (allowlist?.has('db') ?? true) {
+	const { ImportAntennasProcessorService } = await import('./processors/ImportAntennasProcessorService.js');
+	processorsByFamily.db.push({ provide: IMPORT_ANTENNAS_PROCESSOR, useClass: ImportAntennasProcessorService });
+}
+
+@Module({
+	imports: [
+		GlobalModule,
+		CoreModule,
+	],
+	providers: [
+		QueueLoggerService,
 		QueueProcessorService,
+		...Object.entries(processorsByFamily).flatMap(([family, processors]) =>
+			allowlist && !allowlist.has(family as WorkerFamily) ? [] : processors),
 	],
 	exports: [
 		QueueProcessorService,

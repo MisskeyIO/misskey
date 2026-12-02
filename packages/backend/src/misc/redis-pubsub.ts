@@ -14,8 +14,26 @@ export type RedisPubSubMessage = {
 }[keyof GlobalEvents];
 
 type RedisMessages = EventEmitter<{ message: [RedisPubSubMessage] }>;
+const streamingSubscriptions = new WeakMap<Redis, Promise<void>>();
 const redisMessages = new WeakMap<Redis, RedisMessages>();
 const logger = new Logger('redis-pubsub');
+
+export function getInternalPubSubChannel(host: string): string {
+	return `${host}:internal`;
+}
+
+// Each subscriber serves one Misskey host. ioredis restores its subscription on reconnect.
+export function ensureStreamingPubSubSubscribed(redis: Redis, host: string): Promise<void> {
+	const existing = streamingSubscriptions.get(redis);
+	if (existing) return existing;
+
+	const subscription = redis.subscribe(host).then(() => {}, error => {
+		streamingSubscriptions.delete(redis);
+		throw error;
+	});
+	streamingSubscriptions.set(redis, subscription);
+	return subscription;
+}
 
 export function getRedisPubSubMessages(redis: Redis): RedisMessages {
 	const existing = redisMessages.get(redis);

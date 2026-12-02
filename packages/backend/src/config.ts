@@ -36,6 +36,7 @@ type Source = {
 	url?: string;
 	port?: number;
 	socket?: string;
+	bind?: string;
 	trustProxy?: FastifyServerOptions['trustProxy'];
 	chmodSocket?: string;
 	enableIpRateLimit?: boolean;
@@ -185,6 +186,7 @@ export type Config = {
 	url: string;
 	port: number;
 	socket: string | undefined;
+	bind?: string;
 	trustProxy: NonNullable<FastifyServerOptions['trustProxy']>;
 	chmodSocket: string | undefined;
 	enableIpRateLimit: boolean;
@@ -343,8 +345,6 @@ while (!fs.existsSync(resolve(rootDir, 'packages'))) {
 	rootDir = parentDir;
 }
 
-/** Path of configuration directory */
-const configDir = resolve(rootDir, '.config');
 /** Path of built directory */
 const projectBuiltDir = resolve(rootDir, 'built');
 
@@ -390,6 +390,7 @@ export function loadConfig(): Config {
 		url: url.origin,
 		port: config.port ?? parseInt(process.env.PORT ?? '', 10),
 		socket: config.socket,
+		bind: config.bind,
 		trustProxy: config.trustProxy ?? [
 			'10.0.0.0/8',
 			'172.16.0.0/12',

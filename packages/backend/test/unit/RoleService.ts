@@ -7,11 +7,9 @@ process.env.NODE_ENV = 'test';
 
 import { setTimeout } from 'node:timers/promises';
 import { describe, beforeEach, afterEach, test, expect, vi } from 'vitest';
-import type { Mocked } from 'vitest';
 import { mockDeep } from 'vitest-mock-extended';
 import { Test } from '@nestjs/testing';
 import * as lolex from '@sinonjs/fake-timers';
-import type { TestingModule } from '@nestjs/testing';
 import { GlobalModule } from '@/GlobalModule.js';
 import { DEFAULT_POLICIES, RoleService } from '@/core/RoleService.js';
 import {
@@ -36,6 +34,9 @@ import { NotificationService } from '@/core/NotificationService.js';
 import { RoleCondFormulaValue } from '@/models/Role.js';
 import { UserEntityService } from '@/core/entities/UserEntityService.js';
 import type { Config } from '@/config.js';
+import type { Redis } from 'ioredis';
+import type { TestingModule } from '@nestjs/testing';
+import type { Mocked } from 'vitest';
 
 describe('RoleService', () => {
 	let app: TestingModule;
@@ -100,12 +101,12 @@ describe('RoleService', () => {
 		return await roleAssignmentsRepository.findOneByOrFail({ id });
 	}
 
-	async function createInlinePolicy(data: Partial<MiUserInlinePolicy>) {
+	async function createInlinePolicy(data: Partial<MiUserInlinePolicy> & Pick<MiUserInlinePolicy, 'userId'>) {
 		const id = genAidx(Date.now());
 
 		await userInlinePoliciesRepository.insert({
 			id,
-			userId: data.userId!,
+			userId: data.userId,
 			policy: data.policy ?? 'driveCapacityMb',
 			operation: data.operation ?? 'set',
 			value: data.value ?? null,
@@ -416,7 +417,7 @@ describe('RoleService', () => {
 
 			await userInlinePoliciesRepository.update({ id: inlinePolicy.id }, { value: false });
 
-			await (roleService as any).onMessage('internal', JSON.stringify({
+			app.get<Redis>(DI.redisForSub).emit('message', app.get<Config>(DI.config).host, JSON.stringify({
 				channel: 'internal',
 				message: {
 					type: 'userInlinePoliciesUpdated',
@@ -537,7 +538,7 @@ describe('RoleService', () => {
 
 	describe('getModeratorIds', () => {
 		test('includeAdmins = false, includeRoot = false, excludeExpire = false', async () => {
-			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, rootUser] = await Promise.all([
+			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, _rootUser] = await Promise.all([
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
@@ -563,7 +564,7 @@ describe('RoleService', () => {
 		});
 
 		test('includeAdmins = false, includeRoot = false, excludeExpire = true', async () => {
-			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, rootUser] = await Promise.all([
+			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, _rootUser] = await Promise.all([
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
@@ -589,7 +590,7 @@ describe('RoleService', () => {
 		});
 
 		test('includeAdmins = true, includeRoot = false, excludeExpire = false', async () => {
-			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, rootUser] = await Promise.all([
+			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, _rootUser] = await Promise.all([
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
@@ -615,7 +616,7 @@ describe('RoleService', () => {
 		});
 
 		test('includeAdmins = true, includeRoot = false, excludeExpire = true', async () => {
-			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, rootUser] = await Promise.all([
+			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, _rootUser] = await Promise.all([
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
@@ -826,7 +827,7 @@ describe('RoleService', () => {
 				id: aidx(),
 				type: 'isCat',
 			});
-			const role3 = await createConditionalRole({
+			await createConditionalRole({
 				id: aidx(),
 				type: 'isSuspended',
 			});
@@ -861,7 +862,7 @@ describe('RoleService', () => {
 				id: aidx(),
 				type: 'isCat',
 			});
-			const role3 = await createConditionalRole({
+			await createConditionalRole({
 				id: aidx(),
 				type: 'isSuspended',
 			});
@@ -891,7 +892,7 @@ describe('RoleService', () => {
 				id: aidx(),
 				type: 'isBot',
 			});
-			const role2 = await createConditionalRole({
+			await createConditionalRole({
 				id: aidx(),
 				type: 'isCat',
 			});
@@ -1252,12 +1253,11 @@ describe('RoleService', () => {
 			});
 			expect(assignments).toHaveLength(1);
 
-			expect(notificationService.createNotification).toHaveBeenCalled();
-			expect(notificationService.createNotification.mock.lastCall![0]).toBe(user.id);
-			expect(notificationService.createNotification.mock.lastCall![1]).toBe('roleAssigned');
-			expect(notificationService.createNotification.mock.lastCall![2]).toEqual({
-				roleId: role.id,
-			});
+			expect(notificationService.createNotification.mock.lastCall?.slice(0, 3)).toEqual([
+				user.id,
+				'roleAssigned',
+				{ roleId: role.id },
+			]);
 		});
 
 		test('非公開ロールの場合は通知されない', async () => {

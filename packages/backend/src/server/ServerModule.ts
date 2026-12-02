@@ -6,6 +6,8 @@
 import { Module } from '@nestjs/common';
 import { EndpointsModule } from '@/server/api/EndpointsModule.js';
 import { CoreModule } from '@/core/CoreModule.js';
+import { QueueStatsService } from '@/daemons/QueueStatsService.js';
+import MainStreamConnection from '@/server/api/stream/Connection.js';
 import { ApiCallService } from './api/ApiCallService.js';
 import { FileServerService } from './FileServerService.js';
 import { NodeinfoServerService } from './NodeinfoServerService.js';
@@ -31,7 +33,6 @@ import { OAuth2ProviderService } from './oauth/OAuth2ProviderService.js';
 import { JWTIdentifyProviderService } from './sso/JWTIdentifyProviderService.js';
 import { SAMLIdentifyProviderService } from './sso/SAMLIdentifyProviderService.js';
 
-import MainStreamConnection from '@/server/api/stream/Connection.js';
 import { MainChannel } from './api/stream/channels/main.js';
 import { AdminChannel } from './api/stream/channels/admin.js';
 import { AntennaChannel } from './api/stream/channels/antenna.js';
@@ -95,6 +96,7 @@ import { SigninWithPasskeyApiService } from './api/SigninWithPasskeyApiService.j
 		HomeTimelineChannel,
 		HybridTimelineChannel,
 		LocalTimelineChannel,
+		QueueStatsService,
 		QueueStatsChannel,
 		UserListChannel,
 		NoteStreamingHidingService,

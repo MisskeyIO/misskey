@@ -14,6 +14,7 @@ import type { MiWebhook, WebhookEventTypes } from '@/models/Webhook.js';
 import type { MiSystemWebhook, SystemWebhookEventType } from '@/models/SystemWebhook.js';
 import type { Config } from '@/config.js';
 import { DI } from '@/di-symbols.js';
+import { envOption } from '@/env.js';
 import { bindThis } from '@/decorators.js';
 import type { Antenna } from '@/server/api/endpoints/i/import-antennas.js';
 import { ApRequestCreator } from '@/core/activitypub/ApRequestService.js';
@@ -130,6 +131,11 @@ export class QueueService {
 		@Inject('queue:userWebhookDeliver') public userWebhookDeliverQueue: UserWebhookDeliverQueue,
 		@Inject('queue:systemWebhookDeliver') public systemWebhookDeliverQueue: SystemWebhookDeliverQueue,
 	) {
+		if (envOption.onlyStreaming || envOption.onlyServer) return;
+		const workers = process.env.MK_QUEUE_WORKERS;
+		// Match QueueProcessorService's comma-separated, case-insensitive worker names.
+		if (envOption.onlyQueue && workers?.trim() && !workers.split(',').some(name => name.trim().toLowerCase() === 'system')) return;
+
 		for (const def of REPEATABLE_SYSTEM_JOB_DEF) {
 			this.systemQueue.upsertJobScheduler(def.name, {
 				pattern: def.pattern,

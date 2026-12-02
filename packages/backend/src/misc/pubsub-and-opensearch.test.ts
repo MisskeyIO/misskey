@@ -12,9 +12,11 @@ import { Test } from '@nestjs/testing';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { GlobalModule } from '@/GlobalModule.js';
 import { GlobalEventService } from '@/core/GlobalEventService.js';
+import { QueueService } from '@/core/QueueService.js';
 import { DI } from '@/di-symbols.js';
+import { envOption } from '@/env.js';
 import { StreamingApiServerService } from '@/server/api/StreamingApiServerService.js';
-import { ensureStreamingPubSubSubscribed } from '@/misc/redis-pubsub.js';
+import { ensureStreamingPubSubSubscribed, getRedisPubSubMessages, registerStreamingPubSubInterest } from '@/misc/redis-pubsub.js';
 import type { Config } from '@/config.js';
 import type { OpenSearchProvider } from '@/GlobalModule.js';
 import type { FactoryProvider } from '@nestjs/common';
@@ -29,6 +31,7 @@ const mocks = vi.hoisted(() => ({
 	close: vi.fn(async () => {}),
 }));
 
+vi.mock('@/core/activitypub/ApRequestService.js', () => ({ ApRequestCreator: class {} }));
 vi.mock('@/core/UserService.js', () => ({ UserService: class {} }));
 vi.mock('@/server/api/AuthenticateService.js', () => ({
 	AuthenticateService: class {},
@@ -80,6 +83,47 @@ async function bootProvider(token: symbol, config: Partial<Config>) {
 afterEach(() => {
 	vi.unstubAllEnvs();
 	vi.clearAllMocks();
+});
+
+describe('System queue schedulers', () => {
+	test.each([
+		[undefined, undefined, true],
+		[undefined, 'deliver', true],
+		['onlyStreaming', 'system', false],
+		['onlyServer', 'system', false],
+		['onlyQueue', 'deliver', false],
+		['onlyQueue', 'inbox,db', false],
+		['onlyQueue', ',', false],
+		['onlyQueue', 'inbox, SYSTEM ,db', true],
+		['onlyQueue', undefined, true],
+		['onlyQueue', '  ', true],
+	] as const)('registers schedulers for mode %s and allowlist %s only when enabled', async (mode, allowlist, enabled) => {
+		const upsertJobScheduler = vi.fn();
+		const getJobSchedulers = vi.fn().mockResolvedValue([{ key: 'tickCharts' }, { key: 'obsolete' }]);
+		const removeJobScheduler = vi.fn();
+		const args = [
+			{ host },
+			{ upsertJobScheduler, getJobSchedulers, removeJobScheduler },
+			{}, {}, {}, {}, {}, {}, {}, {},
+		] as unknown as ConstructorParameters<typeof QueueService>;
+		const original = { ...envOption };
+		try {
+			Object.assign(envOption, {
+				onlyServer: mode === 'onlyServer',
+				onlyStreaming: mode === 'onlyStreaming',
+				onlyQueue: mode === 'onlyQueue',
+			});
+			vi.stubEnv('MK_QUEUE_WORKERS', allowlist);
+			new QueueService(...args);
+		} finally {
+			Object.assign(envOption, original);
+		}
+		await Promise.resolve();
+
+		expect(upsertJobScheduler).toHaveBeenCalledTimes(enabled ? 10 : 0);
+		expect(getJobSchedulers).toHaveBeenCalledTimes(enabled ? 1 : 0);
+		expect(removeJobScheduler.mock.calls).toEqual(enabled ? [['obsolete']] : []);
+	});
 });
 
 describe('Redis Pub/Sub', () => {
@@ -142,6 +186,67 @@ describe('Redis Pub/Sub', () => {
 		expect(subscribe).toHaveBeenCalledTimes(2);
 	});
 
+	test('skips JSON decoding only for uninterested channels on the streaming topic', () => {
+		const redis = new EventEmitter();
+		const client = redis as unknown as Redis;
+		const listener = vi.fn();
+		getRedisPubSubMessages(client).on('message', listener);
+		const unregisterFirst = registerStreamingPubSubInterest(client, host, channel => channel === 'broadcast');
+		const unregisterSecond = registerStreamingPubSubInterest(client, host, channel => channel === 'mainStream:local');
+		const unrelated = '{"channel":"mainStream:remote","message":{"type":"notification","body":{}}}';
+		const interested = '{"channel":"mainStream:local","message":{"type":"notification","body":{}}}';
+		const internal = '{"channel":"internal","message":{"type":"metaUpdated","body":null}}';
+		const parse = vi.spyOn(JSON, 'parse');
+		try {
+			redis.emit('message', host, unrelated);
+			expect(parse).not.toHaveBeenCalled();
+			expect(listener).not.toHaveBeenCalled();
+
+			redis.emit('message', host, interested);
+			expect(parse).toHaveBeenCalledExactlyOnceWith(interested);
+			expect(listener).toHaveBeenCalledExactlyOnceWith({ channel: 'mainStream:local', message: { type: 'notification', body: {} } });
+
+			unregisterSecond();
+			redis.emit('message', host, interested);
+			expect(parse).toHaveBeenCalledOnce();
+			expect(listener).toHaveBeenCalledOnce();
+
+			redis.emit('message', `${host}:internal`, internal);
+			expect(parse).toHaveBeenLastCalledWith(internal);
+			expect(listener).toHaveBeenLastCalledWith({ channel: 'internal', message: { type: 'metaUpdated', body: null } });
+
+			unregisterFirst();
+			redis.emit('message', host, unrelated);
+			expect(parse).toHaveBeenLastCalledWith(unrelated);
+		} finally {
+			parse.mockRestore();
+		}
+	});
+
+	test.each([
+		'{"message":{"type":"test"},"channel":"mainStream:local"}',
+		' { "channel" : "mainStream:local", "message" : { "type": "test" } }',
+		String.raw`{"channel":"mainStream:\u006cocal","message":{"type":"test"}}`,
+		'{"channel":"mainStream:other","message":{"type":"test"},"channel":"mainStream:local"}',
+		String.raw`{"channel":"mainStream:other","message":{"type":"test"},"\u0063hannel":"mainStream:local"}`,
+	])('decodes noncanonical envelopes (%s)', data => {
+		const redis = new EventEmitter();
+		const client = redis as unknown as Redis;
+		const listener = vi.fn();
+		getRedisPubSubMessages(client).on('message', listener);
+		const hasListener = vi.fn(() => false);
+		const unregister = registerStreamingPubSubInterest(client, host, hasListener);
+		const parse = vi.spyOn(JSON, 'parse');
+		try {
+			redis.emit('message', host, data);
+			expect(parse).toHaveBeenCalledExactlyOnceWith(data);
+			expect(listener).toHaveBeenCalledExactlyOnceWith({ channel: 'mainStream:local', message: { type: 'test' } });
+		} finally {
+			parse.mockRestore();
+			unregister();
+		}
+	});
+
 	test('the server-only WebSocket fallback awaits the subscription before upgrading', async () => {
 		vi.stubEnv('MK_ONLY_SERVER', 'true');
 		const server = createServer();
@@ -152,7 +257,12 @@ describe('Redis Pub/Sub', () => {
 			subscribing.resolve();
 			return subscribed.promise;
 		});
-		const stream = { init: vi.fn(), listen: vi.fn(), dispose: vi.fn() };
+		const receive = vi.fn();
+		const stream = {
+			init: vi.fn(),
+			listen: vi.fn((events: EventEmitter) => { events.on('mainStream:local', receive); }),
+			dispose: vi.fn(),
+		};
 		const service = new StreamingApiServerService(
 			Object.assign(redis, { subscribe }) as unknown as Redis,
 			{ create: async () => stream, registerRequestByContextId: vi.fn() } as never,
@@ -192,6 +302,22 @@ describe('Redis Pub/Sub', () => {
 			await upgrading;
 			expect(write).toHaveBeenCalledWith(expect.stringContaining('101 Switching Protocols'));
 			expect(stream.listen).toHaveBeenCalledOnce();
+
+			const parse = vi.spyOn(JSON, 'parse');
+			try {
+				redis.emit('message', host, '{"channel":"mainStream:remote","message":{"type":"notification"}}');
+				expect(parse).not.toHaveBeenCalled();
+				redis.emit('message', host, '{"channel":"mainStream:local","message":{"type":"notification"}}');
+				expect(parse).toHaveBeenCalledOnce();
+				expect(receive).toHaveBeenCalledExactlyOnceWith({ type: 'notification' });
+
+				stream.listen.mock.calls[0][0].off('mainStream:local', receive);
+				redis.emit('message', host, '{"channel":"mainStream:local","message":{"type":"notification"}}');
+				expect(parse).toHaveBeenCalledOnce();
+				expect(receive).toHaveBeenCalledOnce();
+			} finally {
+				parse.mockRestore();
+			}
 		} finally {
 			subscribed.resolve(2);
 			socket.destroy();

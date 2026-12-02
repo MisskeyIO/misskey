@@ -180,7 +180,7 @@ export class CacheService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	private async onMessage(obj: RedisPubSubMessage): Promise<void> {
+	private onMessage(obj: RedisPubSubMessage): void {
 		if (obj.channel === 'internal') {
 			const { type, body } = obj.message as GlobalEvents['internal']['payload'];
 			switch (type) {
@@ -188,33 +188,15 @@ export class CacheService implements OnApplicationShutdown {
 				case 'userChangeDeletedState':
 				case 'remoteUserUpdated':
 				case 'localUserUpdated': {
-					const user = await this.usersRepository.findOneBy({ id: body.id });
-					if (user == null) {
-						this.userByIdCache.delete(body.id);
-						this.localUserByIdCache.delete(body.id);
-						for (const [k, v] of this.uriPersonCache.entries) {
-							if (v.value?.id === body.id) {
-								this.uriPersonCache.delete(k);
-							}
-						}
-					} else {
-						this.userByIdCache.set(user.id, user);
-						for (const [k, v] of this.uriPersonCache.entries) {
-							if (v.value?.id === user.id) {
-								this.uriPersonCache.set(k, user);
-							}
-						}
-						if (this.userEntityService.isLocalUser(user)) {
-							if (user.token != null) this.localUserByNativeTokenCache.set(user.token, user);
-							this.localUserByIdCache.set(user.id, user);
-						}
+					this.invalidateUserCaches(body.id);
+					for (const [key, entry] of this.uriPersonCache.entries) {
+						if (entry.value?.id === body.id) this.uriPersonCache.delete(key);
 					}
 					break;
 				}
 				case 'userTokenRegenerated': {
-					const user = await this.usersRepository.findOneByOrFail({ id: body.id }) as MiLocalUser;
 					this.localUserByNativeTokenCache.delete(body.oldToken);
-					this.localUserByNativeTokenCache.set(body.newToken, user);
+					this.invalidateUserCaches(body.id);
 					break;
 				}
 				case 'follow': {
@@ -228,6 +210,14 @@ export class CacheService implements OnApplicationShutdown {
 				default:
 					break;
 			}
+		}
+	}
+
+	private invalidateUserCaches(userId: MiUser['id']): void {
+		this.userByIdCache.delete(userId);
+		this.localUserByIdCache.delete(userId);
+		for (const [key, entry] of this.localUserByNativeTokenCache.entries) {
+			if (entry.value?.id === userId) this.localUserByNativeTokenCache.delete(key);
 		}
 	}
 

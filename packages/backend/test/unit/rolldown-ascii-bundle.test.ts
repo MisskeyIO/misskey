@@ -11,8 +11,6 @@ import { rolldown } from 'rolldown';
 import { expect, test } from 'vitest';
 import { asciiChunksPlugin } from '../../rolldown.config.js';
 
-const builtDir = resolve(import.meta.dirname, '../../built');
-
 test('preserves Unicode behavior while emitting ASCII JavaScript', async () => {
 	const source = [
 		'/*! 日本語 🚀 */',
@@ -53,21 +51,56 @@ test('preserves Unicode behavior while emitting ASCII JavaScript', async () => {
 	}
 });
 
-test.skipIf(!existsSync(join(builtDir, 'entry.js')))('backend build emits only ASCII JS and excludes Express adapter sources', async () => {
-	const files = await readdir(builtDir, { recursive: true });
-	const chunks = files.filter(name => name.endsWith('.js'));
-	expect(chunks).toContain('entry.js');
+test.each([true, false])('preserves runtime names with minify=%s', async minify => {
+	const source = [
+		'let NotificationService = class NotificationService { static label = "通知"; };',
+		'function decorate(value: Function) { globalThis.decoratedName = value.name; }',
+		'@decorate class DecoratedService { static label = "役割"; }',
+		'globalThis.names = [NotificationService.name, DecoratedService.name];',
+	].join('\n');
+	const bundle = await rolldown({
+		input: 'names.ts',
+		tsconfig: resolve(import.meta.dirname, '../../tsconfig.json'),
+		plugins: [
+			{
+				name: 'names',
+				resolveId: id => id === 'names.ts' ? id : null,
+				load: id => id === 'names.ts' ? source : null,
+			},
+			asciiChunksPlugin(),
+		],
+	});
 
-	const bundledSources = [];
-	for (const file of chunks) {
-		const path = join(builtDir, file);
-		const code = await readFile(path, 'utf8');
-		expect(code, file).not.toMatch(/\P{ASCII}/u);
-		if (!files.includes(`${file}.map`)) continue;
-		const map = JSON.parse(await readFile(`${path}.map`, 'utf8')) as { sources: string[] };
-		bundledSources.push(...map.sources);
+	try {
+		const { output: [chunk] } = await bundle.generate({ minify, keepNames: true, sourcemap: true });
+		const runtime: { names?: string[]; decoratedName?: string } = {};
+		runInNewContext(chunk.code, runtime);
+		expect(runtime.names).toEqual(['NotificationService', 'DecoratedService']);
+		expect(runtime.decoratedName).toBe('DecoratedService');
+		expect(chunk.code).not.toMatch(/\P{ASCII}/u);
+	} finally {
+		await bundle.close();
 	}
-
-	expect(bundledSources.some(source => source.endsWith('/@nestjs/core/nest-factory.js'))).toBe(true);
-	expect(bundledSources.filter(source => /[\\/]node_modules[\\/](?:@nestjs[\\/]platform-express|express|multer)[\\/]/.test(source))).toEqual([]);
 });
+
+for (const directory of ['built', 'built-test']) {
+	const builtDir = resolve(import.meta.dirname, '../..', directory);
+	test.skipIf(!existsSync(join(builtDir, 'entry.js')))(`${directory} emits only ASCII JS and excludes Express adapter sources`, async () => {
+		const files = await readdir(builtDir, { recursive: true });
+		const chunks = files.filter(name => name.endsWith('.js'));
+		expect(chunks).toContain('entry.js');
+
+		const bundledSources = [];
+		for (const file of chunks) {
+			const path = join(builtDir, file);
+			const code = await readFile(path, 'utf8');
+			expect(code, file).not.toMatch(/\P{ASCII}/u);
+			if (!files.includes(`${file}.map`)) continue;
+			const map = JSON.parse(await readFile(`${path}.map`, 'utf8')) as { sources: string[] };
+			bundledSources.push(...map.sources);
+		}
+
+		expect(bundledSources.some(source => source.endsWith('/@nestjs/core/nest-factory.js'))).toBe(true);
+		expect(bundledSources.filter(source => /[\\/]node_modules[\\/](?:@nestjs[\\/]platform-express|express|multer)[\\/]/.test(source))).toEqual([]);
+	});
+}

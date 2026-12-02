@@ -45,7 +45,7 @@ export function asciiChunksPlugin(): Plugin {
 			if (edits.hasChanged()) return edits;
 		},
 		augmentChunkHash() {
-			return `ascii-chunks-v1-esbuild-${esbuildVersion}`;
+			return `ascii-chunks-v2-esbuild-${esbuildVersion}`;
 		},
 		async generateBundle(options, bundle) {
 			for (const chunk of Object.values(bundle)) {
@@ -61,6 +61,8 @@ export function asciiChunksPlugin(): Plugin {
 					sourcefile: chunk.fileName,
 					sourcemap: inputMap !== null,
 					charset: 'ascii',
+					// Nest uses class names as provider tokens. Preserve them through esbuild's renaming.
+					keepNames: true,
 					minifyWhitespace: typeof options.minify === 'object',
 					legalComments: 'inline',
 					// Lower tagged templates so the original raw and cooked strings survive.

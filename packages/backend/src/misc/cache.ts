@@ -8,7 +8,7 @@ import { bindThis } from '@/decorators.js';
 
 export class RedisKVCache<T> {
 	private readonly lifetime: number;
-	private readonly memoryCache: MemoryKVCache<T>;
+	private readonly memoryCache: MemoryKVCache<T> | null;
 	private readonly fetcher: (key: string) => Promise<T>;
 	private readonly toRedisConverter: (value: T) => string;
 	private readonly fromRedisConverter: (value: string) => T | undefined;
@@ -19,14 +19,18 @@ export class RedisKVCache<T> {
 		opts: {
 			lifetime: RedisKVCache<T>['lifetime'];
 			memoryCacheLifetime: number;
-			memoryCacheLimit?: number;
+			memoryCacheLimit?: number; // 0 disables the in-process cache
 			fetcher: RedisKVCache<T>['fetcher'];
 			toRedisConverter: RedisKVCache<T>['toRedisConverter'];
 			fromRedisConverter: RedisKVCache<T>['fromRedisConverter'];
 		},
 	) {
 		this.lifetime = opts.lifetime;
-		this.memoryCache = new MemoryKVCache(opts.memoryCacheLifetime, opts.memoryCacheLimit ?? 20_000);
+		const memoryCacheLimit = opts.memoryCacheLimit ?? 20_000;
+		if (!Number.isInteger(memoryCacheLimit) || memoryCacheLimit < 0) {
+			throw new Error('memoryCacheLimit must be a non-negative integer');
+		}
+		this.memoryCache = memoryCacheLimit === 0 ? null : new MemoryKVCache(opts.memoryCacheLifetime, memoryCacheLimit);
 		this.fetcher = opts.fetcher;
 		this.toRedisConverter = opts.toRedisConverter;
 		this.fromRedisConverter = opts.fromRedisConverter;
@@ -34,7 +38,7 @@ export class RedisKVCache<T> {
 
 	@bindThis
 	public async set(key: string, value: T): Promise<void> {
-		this.memoryCache.set(key, value);
+		this.memoryCache?.set(key, value);
 		if (this.lifetime === Infinity) {
 			await this.redisClient.set(
 				`kvcache:${this.name}:${key}`,
@@ -51,7 +55,7 @@ export class RedisKVCache<T> {
 
 	@bindThis
 	public async get(key: string): Promise<T | undefined> {
-		const memoryCached = this.memoryCache.get(key);
+		const memoryCached = this.memoryCache?.get(key);
 		if (memoryCached !== undefined) return memoryCached;
 
 		const cached = await this.redisClient.get(`kvcache:${this.name}:${key}`);
@@ -59,7 +63,7 @@ export class RedisKVCache<T> {
 
 		const value = this.fromRedisConverter(cached);
 		if (value !== undefined) {
-			this.memoryCache.set(key, value);
+			this.memoryCache?.set(key, value);
 		}
 
 		return value;
@@ -67,7 +71,7 @@ export class RedisKVCache<T> {
 
 	@bindThis
 	public async delete(key: string): Promise<void> {
-		this.memoryCache.delete(key);
+		this.memoryCache?.delete(key);
 		await this.redisClient.del(`kvcache:${this.name}:${key}`);
 	}
 
@@ -102,12 +106,12 @@ export class RedisKVCache<T> {
 
 	@bindThis
 	public gc() {
-		this.memoryCache.gc();
+		this.memoryCache?.gc();
 	}
 
 	@bindThis
 	public dispose() {
-		this.memoryCache.dispose();
+		this.memoryCache?.dispose();
 	}
 }
 
@@ -221,14 +225,14 @@ export class MemoryKVCache<T> {
 
 	constructor(
 		private readonly lifetime: number,
-		private readonly limit: number = Infinity,
+		private readonly limit = Infinity,
 	) {
 		if (Number.isNaN(limit) || limit <= 0) {
 			throw new Error('Limit must be greater than 0');
 		}
 
 		this.gcIntervalHandle = setInterval(() => this.gc(), 1000 * 60 * 3); // 3m
-		this.gcIntervalHandle.unref?.();
+		this.gcIntervalHandle.unref();
 	}
 
 	private unlink(entry: MemoryKVCacheEntry<T>): void {

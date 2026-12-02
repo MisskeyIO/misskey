@@ -11,6 +11,34 @@ import type { SentryBackendConfig, TelemetryAdapter, TelemetryCaptureMessageOpti
 // Sentryのtransportが詰まってもプロセス終了を妨げないようにする。
 const DEFAULT_SHUTDOWN_TIMEOUT = 5000;
 
+// Sentry 10.65 default performance integrations for libraries absent from the runtime backend.
+// Redis covers ioredis too, and Nest can bundle Express through its optional adapter.
+const DEFAULT_DISABLED_SENTRY_INTEGRATIONS = new Set([
+	'Graphql',
+	'Hono',
+	'Mongo',
+	'Mongoose',
+	'Mysql',
+	'Mysql2',
+	'Prisma',
+	'Hapi',
+	'Koa',
+	'Connect',
+	'Tedious',
+	'GenericPool',
+	'Kafka',
+	'Amqplib',
+	'LruMemoizer',
+	'LangChain',
+	'LangGraph',
+	'VercelAI',
+	'OpenAI',
+	'Anthropic_AI',
+	'Google_GenAI',
+	'PostgresJs', // The pg driver uses the Postgres integration.
+	'Firebase',
+]);
+
 type SentryIntegrationsOption = NonNullable<NodeOptions['integrations']>;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type SentryIntegrationFactory = Extract<SentryIntegrationsOption, (integrations: any[]) => any[]>;
@@ -35,7 +63,7 @@ export function buildSentryIntegrations(options: BuildSentryIntegrationsOptions)
 		}
 
 		return [
-			...defaults.filter((integration) => !disabledIntegrations.has(integration.name)),
+			...defaults.filter(({ name }) => !DEFAULT_DISABLED_SENTRY_INTEGRATIONS.has(name) && !disabledIntegrations.has(name)),
 			...(options.enableNodeProfiling && options.nodeProfilingIntegration != null ? [options.nodeProfilingIntegration()] : []),
 		];
 	};
@@ -76,7 +104,7 @@ export class SentryTelemetryAdapter implements TelemetryAdapter {
 
 	public static async create(config: SentryBackendConfig): Promise<SentryTelemetryAdapter> {
 		const Sentry = await import('@sentry/node');
-		const { nodeProfilingIntegration } = await import('@sentry/profiling-node');
+		const nodeProfilingIntegration = config.enableNodeProfiling ? (await import('@sentry/profiling-node')).nodeProfilingIntegration : undefined;
 
 		Sentry.init(buildSentryNodeOptions(config, nodeProfilingIntegration));
 

@@ -1,10 +1,51 @@
 import { defineConfig } from 'rolldown';
 import { version as summalyVersion } from '@misskey-dev/summaly';
-import type { Plugin, ExternalOption } from 'rolldown';
+import type { Plugin, ExternalOption, SourceMap } from 'rolldown';
 import { execa, execaNode } from 'execa';
 import type { ResultPromise } from 'execa';
 import fkill from 'fkill';
 import esmShim from '@rollup/plugin-esm-shim';
+import { transform, version as esbuildVersion } from 'esbuild';
+
+const serverChunkName = 'ServerService';
+
+// Rolldown 1.1.5 has no charset option. Apply esbuild's parser-based escaping
+// after minification so V8 can retain the large server chunk as a one-byte string.
+function serverChunkAsciiPlugin(): Plugin {
+	return {
+		name: 'server-chunk-ascii',
+		augmentChunkHash(chunk) {
+			if (chunk.name === serverChunkName) return `ascii-esbuild-${esbuildVersion}`;
+		},
+		async generateBundle(_options, bundle) {
+			for (const chunk of Object.values(bundle)) {
+				if (chunk.type !== 'chunk' || chunk.name !== serverChunkName || !chunk.sourcemapFileName) continue;
+				const mapAsset = bundle[chunk.sourcemapFileName];
+				const originalMap = chunk.map;
+				if (mapAsset?.type !== 'asset' || !originalMap) continue;
+
+				// esbuild composes the generated mappings with Rolldown's inline input map.
+				const source = chunk.code.replace(/\n\/\/# sourceMappingURL=[^\n]*\n?$/, '');
+				const result = await transform(`${source}\n//# sourceMappingURL=${originalMap.toUrl()}`, {
+					sourcefile: chunk.fileName,
+					sourcemap: true,
+					charset: 'ascii',
+					minifyWhitespace: true,
+					legalComments: 'inline',
+				});
+
+				const composedMap = JSON.parse(result.map) as SourceMap;
+				const ignoredSources = new Set(originalMap.x_google_ignoreList?.map(index => originalMap.sources[index]));
+				const ignoreList = composedMap.sources.flatMap((source, index) => ignoredSources.has(source) ? [index] : []);
+				Object.assign(originalMap, composedMap, { x_google_ignoreList: ignoreList });
+
+				chunk.code = `${result.code}//# sourceMappingURL=${chunk.sourcemapFileName}\n`;
+				chunk.map = originalMap;
+				mapAsset.source = originalMap.toString();
+			}
+		},
+	};
+}
 
 /**
  * Watchモード時にバックエンドの起動・停止制御を行うプラグイン
@@ -100,6 +141,8 @@ export default defineConfig((args) => {
 		're2',
 		'ipaddr.js',
 		'file-type',
+		// Keep the lazy SAML validator's asm.js intact.
+		'@authenio/samlify-node-xmllint',
 		// バンドルするとSentryの自動計装が正しく行われなくなるため外しておく
 		'pg',
 	];
@@ -142,7 +185,7 @@ export default defineConfig((args) => {
 			tsconfig: true,
 			plugins: [
 				esmShim(),
-				(isWatchMode ? backendDevServerPlugin() : undefined),
+				isWatchMode ? backendDevServerPlugin() : serverChunkAsciiPlugin(),
 			],
 			transform: {
 				define,

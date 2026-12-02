@@ -53,6 +53,7 @@ export class StreamingOnlyServerService implements BeforeApplicationShutdown {
 			if (this.shuttingDown || request.url?.split('?', 1)[0] !== '/streaming') {
 				const status = this.shuttingDown ? '503 Service Unavailable' : '404 Not Found';
 				socket.once('error', () => socket.destroy());
+				socket.once('finish', () => socket.destroy());
 				socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 				return;
 			}

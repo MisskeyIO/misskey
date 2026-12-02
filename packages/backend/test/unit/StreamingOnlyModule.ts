@@ -4,6 +4,7 @@
  */
 
 import { once } from 'node:events';
+import { createConnection } from 'node:net';
 import { ContextIdFactory, ModuleRef, ModulesContainer } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
@@ -91,5 +92,29 @@ describe('streaming-only role', () => {
 		expect((await fetch(address + '/api/notes')).status).toBe(404);
 		const socket = new WebSocket(address.replace('http:', 'ws:') + '/other');
 		await expect(once(socket, 'open')).rejects.toThrow('Unexpected server response: 404');
+	});
+
+	test('closes a rejected upgrade after flushing the response while the client stays half-open', async () => {
+		const { hostname, port, host } = new URL(address);
+		const socket = createConnection({ host: hostname, port: Number(port), allowHalfOpen: true });
+		let response = '';
+		socket.setEncoding('utf8');
+		socket.on('data', chunk => { response += chunk; });
+		let shutdown: Promise<void> | undefined;
+		try {
+			const ended = once(socket, 'end', { signal: AbortSignal.timeout(2_000) });
+			socket.write(`GET /other HTTP/1.1\r\nHost: ${host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`);
+			await ended;
+			expect(response).toBe('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+
+			let stopped = false;
+			closeApp = undefined;
+			shutdown = app.close().then(() => { stopped = true; });
+			await vi.waitFor(() => expect(stopped).toBe(true), { timeout: 2_000 });
+			expect(socket.writableEnded).toBe(false);
+		} finally {
+			socket.destroy();
+			await shutdown;
+		}
 	});
 });

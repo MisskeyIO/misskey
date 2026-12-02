@@ -56,8 +56,11 @@ export class ApDbResolverService implements OnApplicationShutdown {
 		private apPersonService: ApPersonService,
 		private utilityService: UtilityService,
 	) {
-		this.publicKeyCache = new MemoryKVCache<MiUserPublickey>(1000 * 60 * 60 * 12, 50_000); // 12h
-		this.publicKeyByUserIdCache = new MemoryKVCache<MiUserPublickey>(1000 * 60 * 60 * 12, 50_000); // 12h
+		const isOnlyServer = process.env.MK_ONLY_SERVER === 'true';
+		const isOnlyStreaming = process.env.MK_ONLY_STREAMING === 'true';
+		const publicKeyCacheLimit = isOnlyStreaming ? 500 : isOnlyServer ? 5_000 : 20_000;
+		this.publicKeyCache = new MemoryKVCache<MiUserPublickey>(1000 * 60 * 60 * 12, publicKeyCacheLimit); // 12h
+		this.publicKeyByUserIdCache = new MemoryKVCache<MiUserPublickey>(1000 * 60 * 60 * 12, publicKeyCacheLimit); // 12h
 	}
 
 	@bindThis
@@ -175,7 +178,7 @@ export class ApDbResolverService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
+	public onApplicationShutdown(_signal?: string | undefined): void {
 		this.dispose();
 	}
 }

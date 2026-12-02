@@ -64,16 +64,21 @@ export class CacheService implements OnApplicationShutdown {
 
 		private userEntityService: UserEntityService,
 	) {
-		//this.onMessage = this.onMessage.bind(this);
+		const isOnlyQueue = process.env.MK_ONLY_QUEUE === 'true';
+		const isOnlyStreaming = process.env.MK_ONLY_STREAMING === 'true';
+		const userCacheLimit = isOnlyStreaming ? 10_000 : 20_000;
+		const localUserCacheLimit = isOnlyQueue ? 2_000 : 10_000;
+		const relationshipCacheLimit = isOnlyQueue ? 1_000 : 5_000;
 
-		this.userByIdCache = new MemoryKVCache<MiUser>(1000 * 60 * 5, 50_000); // 5m
-		this.localUserByNativeTokenCache = new MemoryKVCache<MiLocalUser | null>(1000 * 60 * 5, 20_000); // 5m
-		this.localUserByIdCache = new MemoryKVCache<MiLocalUser>(1000 * 60 * 5, 20_000); // 5m
-		this.uriPersonCache = new MemoryKVCache<MiUser | null>(1000 * 60 * 5, 50_000); // 5m
+		this.userByIdCache = new MemoryKVCache<MiUser>(1000 * 60 * 5, userCacheLimit); // 5m
+		this.localUserByNativeTokenCache = new MemoryKVCache<MiLocalUser | null>(1000 * 60 * 5, localUserCacheLimit); // 5m
+		this.localUserByIdCache = new MemoryKVCache<MiLocalUser>(1000 * 60 * 5, localUserCacheLimit); // 5m
+		this.uriPersonCache = new MemoryKVCache<MiUser | null>(1000 * 60 * 5, userCacheLimit); // 5m
 
 		this.userProfileCache = new RedisKVCache<MiUserProfile>(this.redisClient, 'userProfile', {
 			lifetime: 1000 * 60 * 30, // 30m
 			memoryCacheLifetime: 1000 * 60, // 1m
+			memoryCacheLimit: isOnlyQueue || isOnlyStreaming ? 1_000 : 4_000,
 			fetcher: (key) => this.userProfilesRepository.findOneByOrFail({ userId: key }),
 			toRedisConverter: (value) => JSON.stringify(value),
 			fromRedisConverter: (value) => JSON.parse(value), // TODO: date型の考慮
@@ -106,6 +111,7 @@ export class CacheService implements OnApplicationShutdown {
 		this.userMutingsCache = new RedisKVCache<Set<string>>(this.redisClient, 'userMutings', {
 			lifetime: 1000 * 60 * 30, // 30m
 			memoryCacheLifetime: 1000 * 60, // 1m
+			memoryCacheLimit: relationshipCacheLimit,
 			fetcher: (key) => this.mutingsRepository.find({
 				where: { muterId: key },
 				select: { muteeId: true },
@@ -117,6 +123,7 @@ export class CacheService implements OnApplicationShutdown {
 		this.userBlockingCache = new RedisKVCache<Set<string>>(this.redisClient, 'userBlocking', {
 			lifetime: 1000 * 60 * 30, // 30m
 			memoryCacheLifetime: 1000 * 60, // 1m
+			memoryCacheLimit: relationshipCacheLimit,
 			fetcher: (key) => this.blockingsRepository.find({
 				where: { blockerId: key },
 				select: { blockeeId: true },
@@ -128,6 +135,7 @@ export class CacheService implements OnApplicationShutdown {
 		this.userBlockedCache = new RedisKVCache<Set<string>>(this.redisClient, 'userBlocked', {
 			lifetime: 1000 * 60 * 30, // 30m
 			memoryCacheLifetime: 1000 * 60, // 1m
+			memoryCacheLimit: relationshipCacheLimit,
 			fetcher: (key) => this.blockingsRepository.find({
 				where: { blockeeId: key },
 				select: { blockerId: true },
@@ -139,6 +147,7 @@ export class CacheService implements OnApplicationShutdown {
 		this.renoteMutingsCache = new RedisKVCache<Set<string>>(this.redisClient, 'renoteMutings', {
 			lifetime: 1000 * 60 * 30, // 30m
 			memoryCacheLifetime: 1000 * 60, // 1m
+			memoryCacheLimit: relationshipCacheLimit,
 			fetcher: (key) => this.renoteMutingsRepository.find({
 				where: { muterId: key },
 				select: { muteeId: true },
@@ -150,6 +159,7 @@ export class CacheService implements OnApplicationShutdown {
 		this.userFollowingsCache = new RedisKVCache<Record<string, Pick<MiFollowing, 'withReplies'> | undefined>>(this.redisClient, 'userFollowings', {
 			lifetime: 1000 * 60 * 30, // 30m
 			memoryCacheLifetime: 1000 * 60, // 1m
+			memoryCacheLimit: isOnlyQueue ? 500 : 2_000,
 			fetcher: (key) => this.followingsRepository.find({
 				where: { followerId: key },
 				select: { followeeId: true, withReplies: true },

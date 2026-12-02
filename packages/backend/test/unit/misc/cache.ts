@@ -329,7 +329,9 @@ describe('misc:RedisKVCache', () => {
 				Promise.resolve(),
 			);
 
-			expect([...cache['memoryCache'].entries]).toHaveLength(capacity);
+			const memoryCache = cache['memoryCache'];
+			assert.ok(memoryCache);
+			expect([...memoryCache.entries]).toHaveLength(capacity);
 			expect(await cache.get(String(capacity))).toBe(`value-${capacity}`);
 			expect(redis.get).not.toHaveBeenCalled();
 			expect(await cache.get('0')).toBe('value-0');

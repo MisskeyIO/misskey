@@ -328,9 +328,9 @@ describe('HTTP agent and DNS bounds', () => {
 				lookup(host, { family: 4 }, (error, address) => error ? reject(error) : resolve(address));
 			});
 
-			for (let i = 0; i < 4097; i++) {
-				await resolveHost(`host${i}.example`);
-			}
+			await resolveHost('host0.example');
+			await Promise.all(Array.from({ length: 4095 }, (_, i) => resolveHost(`host${i + 1}.example`)));
+			await resolveHost('host4096.example');
 			expect(resolve4).toHaveBeenCalledTimes(4097);
 			expect(await resolveHost('host4096.example')).toBe('192.0.2.1');
 			expect(resolve4).toHaveBeenCalledTimes(4097);

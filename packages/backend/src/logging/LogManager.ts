@@ -187,7 +187,7 @@ function resolveConfiguration(configuration: LogManagerConfiguration | undefined
 	const access = resolveAccessConfiguration(configuration.access, nodeEnv);
 	if (configuration.domains == null) return { level, domains: [], ...access };
 	if (typeof configuration.domains !== 'object' || Array.isArray(configuration.domains)) {
-		throw new Error('logging.domains must be an object');
+		throw new TypeError('logging.domains must be an object');
 	}
 
 	const domains = Object.entries(configuration.domains).map(([domain, value]) => {

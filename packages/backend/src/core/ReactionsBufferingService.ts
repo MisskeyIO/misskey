@@ -37,7 +37,7 @@ export class ReactionsBufferingService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	private async onMessage(obj: RedisPubSubMessage) {
+	private onMessage(obj: RedisPubSubMessage): void {
 		if (obj.channel === 'internal') {
 			const { type, body } = obj.message as GlobalEvents['internal']['payload'];
 			switch (type) {

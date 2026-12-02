@@ -210,7 +210,7 @@ export class SystemWebhookService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	private async onMessage(obj: RedisPubSubMessage): Promise<void> {
+	private onMessage(obj: RedisPubSubMessage): void {
 		if (obj.channel !== 'internal') {
 			return;
 		}

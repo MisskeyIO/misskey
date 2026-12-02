@@ -372,9 +372,9 @@ describe('StreamingApiServerService', () => {
 	test('terminates the WebSocket when listen rejects', async () => {
 		const { stream, upgrade, publish, updateLastActiveDate } = setupUpgrade();
 		const receive = vi.fn();
-		stream.listen.mockImplementationOnce(async subscriber => {
+		stream.listen.mockImplementationOnce(subscriber => {
 			subscriber.on('broadcast', receive);
-			throw new Error('listen failed');
+			return Promise.reject(new Error('listen failed'));
 		});
 		await upgrade('dGhlIHNhbXBsZSBub25jZQ==');
 		const [subscriber] = stream.listen.mock.calls[0];
@@ -453,9 +453,10 @@ function setupConnection() {
 	const userProfileCache = { fetch: vi.fn(async (): Promise<{ mutedInstances: string[] }> => ({ mutedInstances: [] })) };
 	const emptyCache = { fetch: vi.fn(async () => new Set<string>()) };
 	const roleService = { isModerator: vi.fn(async () => false) };
+	const readAllNotification = vi.fn();
 	const connection = new Connection(
 		moduleRef as never,
-		{} as never,
+		{ readAllNotification } as never,
 		{
 			userProfileCache,
 			userFollowingsCache: { fetch: vi.fn(async () => ({})) },
@@ -476,7 +477,7 @@ function setupConnection() {
 		send: vi.fn(),
 		terminate: vi.fn(() => { ws.readyState = WebSocket.CLOSING; }),
 	});
-	return { moduleRef, userProfileCache, roleService, connection, subscriber, ws };
+	return { moduleRef, userProfileCache, roleService, readAllNotification, connection, subscriber, ws };
 }
 
 function mockChannel(id: string, chName = 'userList') {
@@ -484,6 +485,20 @@ function mockChannel(id: string, chName = 'userList') {
 }
 
 describe('Connection', () => {
+	test('logs a rejected read-notification request', async () => {
+		const { connection, readAllNotification, subscriber, ws } = setupConnection();
+		const error = new Error('Redis unavailable');
+		readAllNotification.mockRejectedValueOnce(error);
+		const write = vi.spyOn(logManager, 'write');
+		await connection.listen(subscriber, ws as never);
+
+		ws.emit('message', JSON.stringify({ type: 'readNotification' }));
+		await Promise.resolve();
+
+		expect(readAllNotification).toHaveBeenCalledWith(user.id);
+		expect(write).toHaveBeenCalledWith(expect.objectContaining({ level: 'warn', error }));
+	});
+
 	test('terminates a slow client before a send would exceed the buffer budget', async () => {
 		const { connection, subscriber, ws } = setupConnection();
 		await connection.listen(subscriber, ws as never);
@@ -841,7 +856,7 @@ describe('UserListChannel refresh', () => {
 			.mockReturnValueOnce(last.promise);
 		const write = vi.spyOn(logManager, 'write');
 		const channel = new UserListChannel(
-			{ exists: async () => true } as never,
+			{ exists: vi.fn().mockResolvedValue(true) } as never,
 			{ find } as never,
 			{ id: 'list', connection },
 			{} as never,

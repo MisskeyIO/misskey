@@ -13,6 +13,7 @@ import { ChannelFollowingService } from '@/core/ChannelFollowingService.js';
 import type { GlobalEvents, StreamEventEmitter } from '@/core/GlobalEventService.js';
 import { MiFollowing, MiUserProfile } from '@/models/_.js';
 import { CacheService } from '@/core/CacheService.js';
+import Logger from '@/logger.js';
 import { bindThis } from '@/decorators.js';
 import { NotificationService } from '@/core/NotificationService.js';
 import type { MiAccessToken } from '@/models/AccessToken.js';
@@ -44,6 +45,8 @@ import type { ChannelRequest } from './channel.js';
 import type { ChannelConstructor } from './channel.js';
 import type Channel from './channel.js';
 import type { EventEmitter } from 'events';
+
+const logger = new Logger('stream');
 
 const MAX_CHANNELS_PER_CONNECTION = 32;
 export const MAX_SEND_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -194,7 +197,10 @@ export default class Connection {
 
 	@bindThis
 	private onReadNotification() {
-		if (this.user) this.notificationService.readAllNotification(this.user.id);
+		if (!this.user) return;
+		this.notificationService.readAllNotification(this.user.id).catch(error => {
+			logger.warn({ message: 'Failed to mark notifications as read', error });
+		});
 	}
 
 	/**

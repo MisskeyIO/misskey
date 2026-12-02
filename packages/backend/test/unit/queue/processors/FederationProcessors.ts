@@ -47,14 +47,14 @@ describe('InboxProcessorService debug logging', () => {
 			{} as never,
 			{
 				use: () => ({
-					compact: async () => compacted,
+					compact: vi.fn().mockResolvedValue(compacted),
 					checkForForbiddenDirectives: vi.fn(),
 					freeze: vi.fn(),
-					verifyRsaSignature2017: async () => true,
+					verifyRsaSignature2017: vi.fn().mockResolvedValue(true),
 				}),
 			} as never,
-			{ resolvePerson: async () => null } as never,
-			{ getAuthUserFromKeyId: async () => auth } as never,
+			{ resolvePerson: vi.fn().mockResolvedValue(null) } as never,
+			{ getAuthUserFromKeyId: vi.fn().mockResolvedValue(auth) } as never,
 			{} as never,
 			{} as never,
 			{} as never,
@@ -75,27 +75,27 @@ describe('InboxProcessorService debug logging', () => {
 	});
 });
 
-describe('DeliverProcessorService suspended hosts', () => {
-	function setup() {
-		const find = vi.fn<() => Promise<{ host: string }[]>>();
-		const processor = new DeliverProcessorService(
-			{} as never,
-			{ find } as never,
-			{ isItemListedIn: () => false, normalizeHost: () => 'remote.example' } as never,
-			{} as never,
-			{} as never,
-			{} as never,
-			{} as never,
-			{} as never,
-			{} as never,
-			queueLogger,
-		);
-		const run = () => processor.process({ data: { to: 'https://remote.example:8443/inbox' } } as never);
-		return { find, processor, run };
-	}
+function setupDeliverProcessor() {
+	const find = vi.fn<() => Promise<{ host: string }[]>>();
+	const processor = new DeliverProcessorService(
+		{} as never,
+		{ find } as never,
+		{ isItemListedIn: () => false, normalizeHost: () => 'remote.example' } as never,
+		{} as never,
+		{} as never,
+		{} as never,
+		{} as never,
+		{} as never,
+		{} as never,
+		queueLogger,
+	);
+	const run = () => processor.process({ data: { to: 'https://remote.example:8443/inbox' } } as never);
+	return { find, processor, run };
+}
 
+describe('DeliverProcessorService suspended hosts', () => {
 	test('shares one refresh and checks the cached Set for each job', async () => {
-		const { find, processor, run } = setup();
+		const { find, processor, run } = setupDeliverProcessor();
 		const fetch = Promise.withResolvers<{ host: string }[]>();
 		find.mockReturnValueOnce(fetch.promise);
 
@@ -104,7 +104,7 @@ describe('DeliverProcessorService suspended hosts', () => {
 		expect(find).toHaveBeenCalledWith(expect.objectContaining({ select: { host: true } }));
 		const host = vi.fn(() => 'remote.example');
 		fetch.resolve([{ get host() { return host(); } }, { host: 'remote.example' }]);
-		expect(await pending).toEqual(Array(3).fill('skip (suspended)'));
+		expect(await pending).toEqual(new Array(3).fill('skip (suspended)'));
 		expect(await run()).toBe('skip (suspended)');
 		expect(find).toHaveBeenCalledOnce();
 		expect(host).toHaveBeenCalledOnce();
@@ -113,12 +113,12 @@ describe('DeliverProcessorService suspended hosts', () => {
 	});
 
 	test('allows a new refresh after a shared lookup fails', async () => {
-		const { find, run } = setup();
+		const { find, run } = setupDeliverProcessor();
 		const error = new Error('database unavailable');
 		find.mockRejectedValueOnce(error).mockResolvedValueOnce([{ host: 'remote.example' }]);
 
 		const failures = await Promise.allSettled([run(), run()]);
-		expect(failures).toEqual(Array(2).fill({ status: 'rejected', reason: error }));
+		expect(failures).toEqual(new Array(2).fill({ status: 'rejected', reason: error }));
 		expect(find).toHaveBeenCalledOnce();
 		await expect(run()).resolves.toBe('skip (suspended)');
 		expect(find).toHaveBeenCalledTimes(2);

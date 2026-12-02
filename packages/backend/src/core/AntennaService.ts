@@ -54,7 +54,7 @@ export class AntennaService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	private async onRedisMessage(obj: RedisPubSubMessage): Promise<void> {
+	private onRedisMessage(obj: RedisPubSubMessage): void {
 		if (obj.channel === 'internal') {
 			const { type, body } = obj.message as GlobalEvents['internal']['payload'];
 			switch (type) {

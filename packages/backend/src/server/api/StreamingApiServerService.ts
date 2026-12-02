@@ -172,7 +172,9 @@ export class StreamingApiServerService {
 		const onMessage = ({ channel, message }: RedisPubSubMessage) => {
 			const subscribers = subscribersByChannel.get(channel);
 			if (!subscribers) return;
-			for (const subscriber of [...subscribers]) subscriber.emit(channel, message);
+			// Emitting can synchronously change subscriptions through the listener hooks below.
+			const snapshot = [...subscribers];
+			for (const subscriber of snapshot) subscriber.emit(channel, message);
 		};
 		messages.on('message', onMessage);
 
@@ -188,7 +190,10 @@ export class StreamingApiServerService {
 			ev.on('newListener', channel => {
 				if (typeof channel !== 'string' || channel === 'newListener' || channel === 'removeListener') return;
 				let subscribers = subscribersByChannel.get(channel);
-				if (!subscribers) subscribersByChannel.set(channel, subscribers = new Set());
+				if (!subscribers) {
+					subscribers = new Set();
+					subscribersByChannel.set(channel, subscribers);
+				}
 				subscribers.add(ev);
 			});
 			ev.on('removeListener', channel => {

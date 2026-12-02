@@ -195,7 +195,7 @@ export class ChannelMutingService {
 	}
 
 	@bindThis
-	private async onMessage(obj: RedisPubSubMessage): Promise<void> {
+	private onMessage(obj: RedisPubSubMessage): void {
 		if (obj.channel === 'internal') {
 			const { type, body } = obj.message as GlobalEvents['internal']['payload'];
 			switch (type) {

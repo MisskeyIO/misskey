@@ -77,7 +77,7 @@ export class FetchInstanceMetadataService {
 			if (!force) {
 				const _instance = await this.federatedInstanceService.fetchOrRegister(host);
 				const now = Date.now();
-				if (_instance && _instance.infoUpdatedAt && (now - _instance.infoUpdatedAt.getTime() < metadataLifetime)) {
+				if (_instance?.infoUpdatedAt && (now - _instance.infoUpdatedAt.getTime() < metadataLifetime)) {
 					// unlock at the finally caluse
 					return;
 				}

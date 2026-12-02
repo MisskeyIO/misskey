@@ -51,7 +51,7 @@ export class DeliverProcessorService {
 
 	private async recordFailure(host: string, chartHost: string, gone: boolean): Promise<void> {
 		if (this.meta.enableChartsForFederatedInstances) {
-			this.instanceChart.requestSent(chartHost, false);
+			void this.instanceChart.requestSent(chartHost, false);
 		}
 
 		const pending = this.failureUpdates.get(host);

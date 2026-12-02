@@ -6,11 +6,8 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { Inject, Injectable } from '@nestjs/common';
-import sharp from 'sharp';
-import type { Sharp } from 'sharp';
-import { sharpBmp } from '@misskey-dev/sharp-read-bmp';
 import { In, IsNull } from 'typeorm';
-import { DeleteObjectCommandInput, PutObjectCommandInput, NoSuchKey } from '@aws-sdk/client-s3';
+import { loadSharp, loadSharpBmp } from '@/misc/lazy-runtime-libraries.js';
 import { DI } from '@/di-symbols.js';
 import type { DriveFilesRepository, UsersRepository, DriveFoldersRepository, UserProfilesRepository, MiMeta } from '@/models/_.js';
 import type { Config } from '@/config.js';
@@ -46,6 +43,8 @@ import { ModerationLogService } from '@/core/ModerationLogService.js';
 import { LoggerService } from '@/core/LoggerService.js';
 import { NotificationService } from '@/core/NotificationService.js';
 import { UtilityService } from '@/core/UtilityService.js';
+import type { Sharp } from 'sharp';
+import type { DeleteObjectCommandInput } from '@aws-sdk/client-s3';
 
 type AddFileArgs = {
 	/** User who wish to add file */
@@ -194,7 +193,7 @@ export class DriveService {
 			//#region Uploads
 			this.registerLogger.info(`uploading original: ${key}`);
 			const uploads = [
-				this.upload(key, fs.createReadStream(path), type, null, name),
+				this.upload(key, () => fs.createReadStream(path), type, null, name),
 			];
 
 			if (alts.webpublic) {
@@ -213,7 +212,11 @@ export class DriveService {
 				uploads.push(this.upload(thumbnailKey, alts.thumbnail.data, alts.thumbnail.type, alts.thumbnail.ext, `${name}.thumbnail`));
 			}
 
-			await Promise.all(uploads);
+			// Let every upload finish before the caller can remove the temporary file.
+			const results = await Promise.allSettled(uploads);
+			for (const result of results) {
+				if (result.status === 'rejected') throw result.reason;
+			}
 			//#endregion
 
 			file.url = url;
@@ -312,6 +315,7 @@ export class DriveService {
 		let isAnimated: boolean;
 
 		try {
+			const { sharpBmp } = await loadSharpBmp();
 			img = await sharpBmp(path, type);
 			const metadata = await img.metadata();
 			isAnimated = !!(metadata.pages && metadata.pages > 1);
@@ -360,6 +364,7 @@ export class DriveService {
 
 		try {
 			if (isAnimated) {
+				const sharp = await loadSharp();
 				thumbnail = await this.imageProcessingService.convertSharpToWebp(sharp(path, { animated: true }), 374, 317, { alphaQuality: 70 });
 			} else {
 				thumbnail = await this.imageProcessingService.convertSharpToWebp(img, 498, 422);
@@ -379,19 +384,19 @@ export class DriveService {
 	 * Upload to ObjectStorage
 	 */
 	@bindThis
-	private async upload(key: string, stream: fs.ReadStream | Buffer, type: string, ext?: string | null, filename?: string) {
+	private async upload(key: string, body: (() => fs.ReadStream) | Buffer, type: string, ext?: string | null, filename?: string) {
 		const fileType = type.split(';')[0];
 
-		if (fileType === 'image/apng') type = 'image/png';
-		if (!FILE_TYPE_BROWSERSAFE.includes(fileType)) type = 'application/octet-stream';
+		const contentType = !FILE_TYPE_BROWSERSAFE.includes(fileType) ? 'application/octet-stream' :
+			fileType === 'image/apng' ? 'image/png' : type;
 
-		const params = {
-			Bucket: this.meta.objectStorageBucket,
+		const params: Parameters<S3Service['upload']>[1] = {
+			Bucket: this.meta.objectStorageBucket ?? undefined,
 			Key: key,
-			Body: stream,
-			ContentType: type,
+			Body: body,
+			ContentType: contentType,
 			CacheControl: 'max-age=31536000, immutable',
-		} as PutObjectCommandInput;
+		};
 
 		if (filename) params.ContentDisposition = contentDisposition(
 			'inline',
@@ -401,20 +406,13 @@ export class DriveService {
 		);
 		if (this.meta.objectStorageSetPublicRead) params.ACL = 'public-read';
 
-		await this.s3Service.upload(this.meta, params)
-			.then(
-				result => {
-					if ('Bucket' in result) { // CompleteMultipartUploadCommandOutput
-						this.registerLogger.debug(`Uploaded: ${result.Bucket}/${result.Key} => ${result.Location}`);
-					} else { // AbortMultipartUploadCommandOutput
-						this.registerLogger.error(`Upload Result Aborted: key = ${key}, filename = ${filename}`);
-					}
-				})
-			.catch(
-				err => {
-					this.registerLogger.error(`Upload Failed: key = ${key}, filename = ${filename}`, { error: err });
-				},
-			);
+		try {
+			const result = await this.s3Service.upload(this.meta, params);
+			this.registerLogger.debug(`Uploaded: ${result.Bucket ?? params.Bucket}/${result.Key ?? key} => ${result.Location}`);
+		} catch (err) {
+			this.registerLogger.error(`Upload Failed: key = ${key}, filename = ${filename}`, { error: err });
+			throw err;
+		}
 	}
 
 	// Expire oldest file (without avatar or banner) of remote user

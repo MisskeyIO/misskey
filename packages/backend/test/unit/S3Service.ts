@@ -5,7 +5,9 @@
 
 process.env.NODE_ENV = 'test';
 
-import { afterAll, beforeAll, beforeEach, describe, test, expect } from 'vitest';
+import { once } from 'node:events';
+import { createReadStream } from 'node:fs';
+import { afterAll, beforeAll, beforeEach, describe, test, expect, vi } from 'vitest';
 import { Test } from '@nestjs/testing';
 import {
 	CompleteMultipartUploadCommand,
@@ -14,12 +16,13 @@ import {
 	S3Client,
 	UploadPartCommand,
 } from '@aws-sdk/client-s3';
+import { Upload } from '@aws-sdk/lib-storage';
 import { mockClient } from 'aws-sdk-client-mock';
-import type { TestingModule } from '@nestjs/testing';
 import { GlobalModule } from '@/GlobalModule.js';
 import { CoreModule } from '@/core/CoreModule.js';
 import { S3Service } from '@/core/S3Service.js';
 import { MiMeta } from '@/models/_.js';
+import type { TestingModule } from '@nestjs/testing';
 
 describe('S3Service', () => {
 	let app: TestingModule;
@@ -53,6 +56,47 @@ describe('S3Service', () => {
 				Key: 'fake',
 				Body: 'x',
 			});
+		});
+
+		test('does not open the file while S3 initializes or if initialization fails', async () => {
+			const error = new Error('S3 SDK failed to load');
+			const client = Promise.withResolvers<S3Client>();
+			vi.spyOn(s3Service, 'getS3Client').mockReturnValueOnce(client.promise);
+			const openStream = vi.fn(() => createReadStream(new URL('../resources/192.png', import.meta.url)));
+
+			const upload = s3Service.upload({} as MiMeta, { Bucket: 'fake', Key: 'fake', Body: openStream });
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(openStream).not.toHaveBeenCalled();
+			client.reject(error);
+			await expect(upload).rejects.toBe(error);
+			expect(openStream).not.toHaveBeenCalled();
+		});
+
+		test('rejects cleanly when the file cannot be opened', async () => {
+			await expect(s3Service.upload({} as MiMeta, {
+				Bucket: 'fake',
+				Key: 'fake',
+				Body: () => createReadStream(new URL('../resources/missing-upload-file', import.meta.url)),
+			})).rejects.toMatchObject({ code: 'ENOENT' });
+			expect(s3Mock.calls()).toHaveLength(0);
+		});
+
+		test('closes the file when the SDK fails before consuming it', async () => {
+			const error = new Error('S3 upload failed');
+			vi.spyOn(Upload.prototype, 'done').mockRejectedValueOnce(error);
+			let closed: Promise<unknown> | undefined;
+
+			await expect(s3Service.upload({} as MiMeta, {
+				Bucket: 'fake',
+				Key: 'fake',
+				Body: () => {
+					const stream = createReadStream(new URL('../resources/192.png', import.meta.url));
+					closed = once(stream, 'close');
+					return stream;
+				},
+			})).rejects.toBe(error);
+
+			await expect(closed).resolves.toEqual([]);
 		});
 
 		test('upload a large file', async () => {

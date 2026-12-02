@@ -35,10 +35,10 @@ describe('SentryTelemetryAdapter', () => {
 		const names = selectIntegrations(defaults).map(({ name }) => name);
 
 		expect(names).toEqual(expect.arrayContaining([
-			'Express', 'Fastify', 'Http', 'Postgres', 'Redis', 'NodeFetch', 'OnUncaughtException', 'OnUnhandledRejection',
+			'Fastify', 'Http', 'Postgres', 'Redis', 'NodeFetch', 'OnUncaughtException', 'OnUnhandledRejection',
 		]));
 		expect(defaults.map(({ name }) => name).filter(name => !names.includes(name))).toEqual([
-			'Graphql', 'Hono', 'Mongo', 'Mongoose', 'Mysql', 'Mysql2', 'Prisma', 'Hapi', 'Koa',
+			'Express', 'Graphql', 'Hono', 'Mongo', 'Mongoose', 'Mysql', 'Mysql2', 'Prisma', 'Hapi', 'Koa',
 			'Connect', 'Tedious', 'GenericPool', 'Kafka', 'Amqplib', 'LruMemoizer', 'LangChain', 'LangGraph',
 			'VercelAI', 'OpenAI', 'Anthropic_AI', 'Google_GenAI', 'PostgresJs', 'Firebase',
 		]);

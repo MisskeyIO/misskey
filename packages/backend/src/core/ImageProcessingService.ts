@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { Readable } from 'node:stream';
 import { Injectable } from '@nestjs/common';
-import sharp from 'sharp';
+import { loadSharp } from '@/misc/lazy-runtime-libraries.js';
+import { bindThis } from '@/decorators.js';
 import type { Sharp, WebpOptions, AvifOptions } from 'sharp';
 
 export type IImage = {
@@ -44,9 +46,6 @@ export const avifDefault: AvifOptions = {
 	effort: 2,
 };
 
-import { bindThis } from '@/decorators.js';
-import { Readable } from 'node:stream';
-
 @Injectable()
 export class ImageProcessingService {
 	constructor(
@@ -59,6 +58,7 @@ export class ImageProcessingService {
 	 */
 	@bindThis
 	public async convertToWebp(path: string, width: number, height: number, options: WebpOptions = webpDefault): Promise<IImage> {
+		const sharp = await loadSharp();
 		return this.convertSharpToWebp(sharp(path), width, height, options);
 	}
 
@@ -74,7 +74,8 @@ export class ImageProcessingService {
 	}
 
 	@bindThis
-	public convertToWebpStream(path: string, width: number, height: number, options: WebpOptions = webpDefault): IImageSharp {
+	public async convertToWebpStream(path: string, width: number, height: number, options: WebpOptions = webpDefault): Promise<IImageSharp> {
+		const sharp = await loadSharp();
 		return this.convertSharpToWebpStream(sharp(path), width, height, options);
 	}
 
@@ -101,6 +102,7 @@ export class ImageProcessingService {
 	 */
 	@bindThis
 	public async convertToAvif(path: string, width: number, height: number, options: AvifOptions = avifDefault): Promise<IImage> {
+		const sharp = await loadSharp();
 		return this.convertSharpToAvif(sharp(path), width, height, options);
 	}
 
@@ -116,7 +118,8 @@ export class ImageProcessingService {
 	}
 
 	@bindThis
-	public convertToAvifStream(path: string, width: number, height: number, options: AvifOptions = avifDefault): IImageSharp {
+	public async convertToAvifStream(path: string, width: number, height: number, options: AvifOptions = avifDefault): Promise<IImageSharp> {
+		const sharp = await loadSharp();
 		return this.convertSharpToAvifStream(sharp(path), width, height, options);
 	}
 
@@ -143,6 +146,7 @@ export class ImageProcessingService {
 	 */
 	@bindThis
 	public async convertToPng(path: string, width: number, height: number): Promise<IImage> {
+		const sharp = await loadSharp();
 		return this.convertSharpToPng(sharp(path), width, height);
 	}
 

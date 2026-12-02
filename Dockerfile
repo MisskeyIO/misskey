@@ -120,4 +120,4 @@ ENV TF_CPP_MIN_LOG_LEVEL=2
 ENV NODE_ENV=production
 HEALTHCHECK --interval=5s --retries=20 CMD ["/bin/bash", "/misskey/healthcheck.sh"]
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["pnpm", "run", "migrateandstart:docker"]
+CMD ["/bin/sh", "/misskey/scripts/docker-start.sh", "--migrate"]

@@ -29,7 +29,11 @@ const fromPem = vi.mocked(RsaKeyPair.fromPem);
 let signRsaSha256: typeof import('./rsa-signature.js').signRsaSha256;
 
 beforeAll(() => {
-	init(4);
+	try {
+		init(4);
+	} catch (err) {
+		if (!(err instanceof Error) || !err.message.includes('already initialized')) throw err;
+	}
 });
 
 beforeEach(async () => {

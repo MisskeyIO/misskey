@@ -14,7 +14,7 @@ import { createPostgresDataSource } from './postgres.js';
 import { RepositoryModule } from './models/RepositoryModule.js';
 import { allSettled } from './misc/promise-tracker.js';
 import { createRedisClient } from './misc/redis-client.js';
-import { GlobalEvents } from './core/GlobalEventService.js';
+import { getRedisPubSubMessages, type RedisPubSubMessage } from './misc/redis-pubsub.js';
 import type { Provider, OnApplicationShutdown } from '@nestjs/common';
 
 const $config: Provider = {
@@ -234,7 +234,7 @@ const $redisForReactions: Provider = {
 
 const $meta: Provider = {
 	provide: DI.meta,
-	useFactory: async (db: DataSource, redisForSub: Redis.Redis) => {
+	useFactory: async (db: DataSource) => {
 		const meta = await db.transaction(async transactionalEntityManager => {
 			// 過去のバグでレコードが複数出来てしまっている可能性があるので新しいIDを優先する
 			const metas = await transactionalEntityManager.find(MiMeta, {
@@ -243,7 +243,7 @@ const $meta: Provider = {
 				},
 			});
 
-			const meta = metas[0];
+			const meta = metas.at(0);
 
 			if (meta) {
 				return meta;
@@ -263,30 +263,9 @@ const $meta: Provider = {
 			}
 		});
 
-		async function onMessage(_: string, data: string): Promise<void> {
-			const obj = JSON.parse(data);
-
-			if (obj.channel === 'internal') {
-				const { type, body } = obj.message as GlobalEvents['internal']['payload'];
-				switch (type) {
-					case 'metaUpdated': {
-						for (const key in body.after) {
-							(meta as any)[key] = (body.after as any)[key];
-						}
-						meta.rootUser = null; // joinなカラムは通常取ってこないので
-						break;
-					}
-					default:
-						break;
-				}
-			}
-		}
-
-		redisForSub.on('message', onMessage);
-
 		return meta;
 	},
-	inject: [DI.db, DI.redisForSub],
+	inject: [DI.db],
 };
 
 @Global()
@@ -298,14 +277,24 @@ const $meta: Provider = {
 export class GlobalModule implements OnApplicationShutdown {
 	constructor(
 		@Inject(DI.db) private db: DataSource,
+		@Inject(DI.meta) private meta: MiMeta,
 		@Inject(DI.redis) private redisClient: Redis.Redis,
 		@Inject(DI.redisForPub) private redisForPub: Redis.Redis,
 		@Inject(DI.redisForSub) private redisForSub: Redis.Redis,
 		@Inject(DI.redisForTimelines) private redisForTimelines: Redis.Redis,
 		@Inject(DI.redisForReactions) private redisForReactions: Redis.Redis,
-	) { }
+	) {
+		getRedisPubSubMessages(this.redisForSub).on('message', this.onMetaMessage);
+	}
+
+	private readonly onMetaMessage = (obj: RedisPubSubMessage): void => {
+		if (obj.channel !== 'internal' || obj.message.type !== 'metaUpdated') return;
+		Object.assign(this.meta, obj.message.body.after);
+		this.meta.rootUser = null; // joinなカラムは通常取ってこないので
+	};
 
 	public async dispose(): Promise<void> {
+		getRedisPubSubMessages(this.redisForSub).off('message', this.onMetaMessage);
 		// Wait for all potential DB queries
 		await allSettled();
 		// And then disconnect from DB

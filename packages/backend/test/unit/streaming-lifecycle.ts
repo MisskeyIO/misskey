@@ -11,6 +11,7 @@ import { WebSocket } from 'ws';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { StreamingApiServerService } from '@/server/api/StreamingApiServerService.js';
 import Connection from '@/server/api/stream/Connection.js';
+import { logManager } from '@/logging/logging-runtime.js';
 import { AdminChannel } from '@/server/api/stream/channels/admin.js';
 import { DriveChannel } from '@/server/api/stream/channels/drive.js';
 import { MainChannel } from '@/server/api/stream/channels/main.js';
@@ -57,13 +58,14 @@ describe('StreamingApiServerService', () => {
 		service.attach(server);
 
 		const responses: string[] = [];
-		socket = new Duplex({
+		const openSocket = () => new Duplex({
 			read() {},
 			write(chunk: Buffer, _encoding, callback) {
 				responses.push(chunk.toString());
 				callback();
 			},
 		});
+		socket = openSocket();
 		const upgrade = (key?: string): Promise<void> => {
 			const request = {
 				url: '/streaming',
@@ -78,9 +80,10 @@ describe('StreamingApiServerService', () => {
 			const handler = server.listeners('upgrade')[0] as (request: IncomingMessage, socket: Duplex, head: Buffer) => Promise<void>;
 			return handler(request, socket, Buffer.alloc(0));
 		};
-		const publish = () => redis.emit('message', 'misskey', JSON.stringify({ channel: 'broadcast', message: 'test' }));
+		const publish = (channel = 'broadcast', message: unknown = 'test') =>
+			redis.emit('message', 'misskey', JSON.stringify({ channel, message }));
 
-		return { authenticate, create, stream, started, responses, upgrade, publish, updateLastActiveDate };
+		return { server, redis, authenticate, create, stream, started, responses, upgrade, publish, updateLastActiveDate, openSocket };
 	}
 
 	async function closeSocket() {
@@ -104,6 +107,191 @@ describe('StreamingApiServerService', () => {
 		await pending;
 		expect(create).not.toHaveBeenCalled();
 		expect(responses).toEqual([]);
+	});
+
+	test('destroys a half-closed socket during authentication', async () => {
+		const { authenticate, create, responses, upgrade } = setupUpgrade();
+		const auth = Promise.withResolvers<(typeof user | null)[]>();
+		authenticate.mockReturnValueOnce(auth.promise);
+		const pending = upgrade();
+
+		expect(socket.writable).toBe(true);
+		socket.emit('end');
+		expect(socket.destroyed).toBe(true);
+		auth.resolve([user, null]);
+		await pending;
+
+		expect(socket.destroyed).toBe(true);
+		expect(create).not.toHaveBeenCalled();
+		expect(responses).toEqual([]);
+	});
+
+	test('destroys a still-writable socket already at read EOF in upgrade cleanup', async () => {
+		const { authenticate, create, upgrade } = setupUpgrade();
+		const auth = Promise.withResolvers<(typeof user | null)[]>();
+		authenticate.mockReturnValueOnce(auth.promise);
+		const pending = upgrade();
+		vi.spyOn(socket, 'readableEnded', 'get').mockReturnValue(true);
+		auth.resolve([user, null]);
+		await pending;
+		expect(socket.destroyed).toBe(true);
+		expect(create).not.toHaveBeenCalled();
+	});
+
+	test('sends a 1001 close on detach and terminates stragglers after the grace period', async () => {
+		const { server, redis, authenticate, stream, responses, upgrade, publish } = setupUpgrade();
+		const listen = Promise.withResolvers<void>();
+		stream.listen.mockReturnValueOnce(listen.promise);
+		await upgrade('dGhlIHNhbXBsZSBub25jZQ==');
+		const [subscriber, ws] = stream.listen.mock.calls[0];
+		const received = vi.fn();
+		subscriber.on('broadcast', received);
+
+		const auth = Promise.withResolvers<(typeof user | null)[]>();
+		authenticate.mockReturnValueOnce(auth.promise);
+		const clientSocket = socket;
+		socket = new Duplex({ read() {}, write(_chunk, _encoding, callback) { callback(); } });
+		const pending = upgrade();
+
+		const close = vi.spyOn(ws, 'close');
+		const detached = service.detach(25);
+		expect(close).toHaveBeenCalledExactlyOnceWith(1001, 'Server shutting down');
+		expect(server.listenerCount('upgrade')).toBe(0);
+		expect(redis.listenerCount('message')).toBe(0);
+		expect(ws.readyState).toBe(WebSocket.CLOSING);
+		expect(responses.slice(1).join('')).toContain('Server shutting down');
+		expect(clientSocket.destroyed).toBe(false);
+		expect(socket.destroyed).toBe(true);
+		await vi.advanceTimersByTimeAsync(24);
+		expect(clientSocket.destroyed).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		await detached;
+		expect(ws.readyState).toBe(WebSocket.CLOSED);
+		expect(clientSocket.destroyed).toBe(true);
+		expect(stream.dispose).toHaveBeenCalledOnce();
+		publish();
+		expect(received).not.toHaveBeenCalled();
+
+		auth.resolve([user, null]);
+		listen.resolve();
+		await pending;
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	test('replies to pings until a slow client reaches the send budget', async () => {
+		const { stream, upgrade } = setupUpgrade();
+		await upgrade('dGhlIHNhbXBsZSBub25jZQ==');
+		const [, ws] = stream.listen.mock.calls[0];
+		const pong = vi.spyOn(ws, 'pong');
+		const data = Buffer.from('ping');
+		ws.emit('ping', data);
+		expect(pong).toHaveBeenCalledExactlyOnceWith(data, false, expect.any(Function));
+
+		vi.spyOn(ws, 'bufferedAmount', 'get').mockReturnValue(16 * 1024 * 1024 - 1);
+		const closed = once(ws, 'close');
+		ws.emit('ping', data);
+		await closed;
+		expect(pong).toHaveBeenCalledOnce();
+		expect(stream.dispose).toHaveBeenCalledOnce();
+	});
+
+	test('terminates at 60 pending pongs and releases capacity on write completion', async () => {
+		const { stream, upgrade } = setupUpgrade();
+		await upgrade('dGhlIHNhbXBsZSBub25jZQ==');
+		const [, ws] = stream.listen.mock.calls[0];
+		const pong = vi.spyOn(ws, 'pong').mockImplementation(() => {});
+		const data = Buffer.alloc(0);
+		for (let i = 0; i < 60; i++) ws.emit('ping', data);
+		expect(pong).toHaveBeenCalledTimes(60);
+		pong.mock.calls[0][2]?.(new Error('socket write finished with an error'));
+		ws.emit('ping', data);
+		expect(pong).toHaveBeenCalledTimes(61);
+		const closed = once(ws, 'close');
+		ws.emit('ping', data);
+		await closed;
+		expect(pong).toHaveBeenCalledTimes(61);
+	});
+
+	test('routes broadcast, global and per-user events only to subscribed connections', async () => {
+		const { stream, upgrade, publish, openSocket } = setupUpgrade();
+		const key = 'dGhlIHNhbXBsZSBub25jZQ==';
+		const firstSocket = socket;
+		try {
+			await upgrade(key);
+			const [first] = stream.listen.mock.calls[0];
+			const firstEmit = vi.spyOn(first, 'emit');
+			const main = vi.fn();
+			const timeline = vi.fn();
+			first.on('mainStream:user', main);
+			first.on('notesStream', timeline);
+			first.on('broadcast', vi.fn());
+
+			socket = openSocket();
+			await upgrade(key);
+			const [second] = stream.listen.mock.calls[1];
+			second.on('broadcast', vi.fn());
+			const secondEmit = vi.spyOn(second, 'emit');
+
+			publish('mainStream:user', { type: 'meUpdated' });
+			expect(main).toHaveBeenCalledExactlyOnceWith({ type: 'meUpdated' });
+			expect(secondEmit).not.toHaveBeenCalled();
+
+			publish('notesStream', { id: 'note' });
+			expect(timeline).toHaveBeenCalledExactlyOnceWith({ id: 'note' });
+			expect(secondEmit).not.toHaveBeenCalled();
+
+			publish();
+			expect(firstEmit).toHaveBeenLastCalledWith('broadcast', 'test');
+			expect(secondEmit).toHaveBeenCalledExactlyOnceWith('broadcast', 'test');
+
+			const firstClosed = once(firstSocket, 'close');
+			firstSocket.destroy();
+			await firstClosed;
+			firstEmit.mockClear();
+			secondEmit.mockClear();
+			publish('mainStream:user');
+			expect(firstEmit).not.toHaveBeenCalled();
+			expect(secondEmit).not.toHaveBeenCalled();
+			publish();
+			expect(firstEmit).not.toHaveBeenCalled();
+			expect(secondEmit).toHaveBeenCalledExactlyOnceWith('broadcast', 'test');
+		} finally {
+			firstSocket.destroy();
+		}
+	});
+
+	test('indexes dynamic note subscriptions until their last unsubscribe', async () => {
+		const { stream, upgrade, publish } = setupUpgrade();
+		const { connection } = setupConnection();
+		stream.listen.mockImplementationOnce((subscriber, ws) => connection.listen(subscriber, ws));
+		stream.dispose.mockImplementationOnce(() => connection.dispose());
+		await upgrade('dGhlIHNhbXBsZSBub25jZQ==');
+		const [subscriber, ws] = stream.listen.mock.calls[0];
+		const emit = vi.spyOn(subscriber, 'emit');
+		const send = vi.spyOn(ws, 'send');
+		const command = (type: string) => ws.emit('message', Buffer.from(JSON.stringify({ type, body: { id: 'note' } })));
+		const update = { type: 'deleted', body: { id: 'note', userId: user.id, body: { deletedAt: '2026-12-02T00:00:00Z' } } };
+		const publishNote = () => publish('noteStream:note', update);
+
+		publishNote();
+		expect(emit).not.toHaveBeenCalled();
+		command('subNote');
+		command('s');
+		publishNote();
+		expect(send).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ type: 'noteUpdated', body: { id: 'note', type: 'deleted', body: update.body.body } }));
+		command('unsubNote');
+		publishNote();
+		expect(send).toHaveBeenCalledTimes(2);
+		command('un');
+		emit.mockClear();
+		publishNote();
+		expect(emit).not.toHaveBeenCalled();
+
+		command('subNote');
+		await closeSocket();
+		emit.mockClear();
+		publishNote();
+		expect(emit).not.toHaveBeenCalled();
 	});
 
 	test('disposes a stream created after the socket closes', async () => {
@@ -184,9 +372,18 @@ describe('StreamingApiServerService', () => {
 	});
 
 	test('terminates the WebSocket when listen rejects', async () => {
-		const { stream, upgrade, updateLastActiveDate } = setupUpgrade();
-		stream.listen.mockRejectedValueOnce(new Error('listen failed'));
+		const { stream, upgrade, publish, updateLastActiveDate } = setupUpgrade();
+		const receive = vi.fn();
+		stream.listen.mockImplementationOnce(subscriber => {
+			subscriber.on('broadcast', receive);
+			return Promise.reject(new Error('listen failed'));
+		});
 		await upgrade('dGhlIHNhbXBsZSBub25jZQ==');
+		const [subscriber] = stream.listen.mock.calls[0];
+		const emit = vi.spyOn(subscriber, 'emit');
+		publish();
+		expect(emit).not.toHaveBeenCalled();
+		expect(receive).not.toHaveBeenCalled();
 		expect(socket.destroyed).toBe(true);
 		expect(stream.dispose).toHaveBeenCalledOnce();
 		expect(updateLastActiveDate).not.toHaveBeenCalled();
@@ -258,9 +455,10 @@ function setupConnection() {
 	const userProfileCache = { fetch: vi.fn(async (): Promise<{ mutedInstances: string[] }> => ({ mutedInstances: [] })) };
 	const emptyCache = { fetch: vi.fn(async () => new Set<string>()) };
 	const roleService = { isModerator: vi.fn(async () => false) };
+	const readAllNotification = vi.fn();
 	const connection = new Connection(
 		moduleRef as never,
-		{} as never,
+		{ readAllNotification } as never,
 		{
 			userProfileCache,
 			userFollowingsCache: { fetch: vi.fn(async () => ({})) },
@@ -275,8 +473,13 @@ function setupConnection() {
 		{ user, token: null },
 	);
 	const subscriber = new EventEmitter();
-	const ws = Object.assign(new EventEmitter(), { send: vi.fn() });
-	return { moduleRef, userProfileCache, roleService, connection, subscriber, ws };
+	const ws = Object.assign(new EventEmitter(), {
+		readyState: WebSocket.OPEN as number,
+		bufferedAmount: 0,
+		send: vi.fn(),
+		terminate: vi.fn(() => { ws.readyState = WebSocket.CLOSING; }),
+	});
+	return { moduleRef, userProfileCache, roleService, readAllNotification, connection, subscriber, ws };
 }
 
 function mockChannel(id: string, chName = 'userList') {
@@ -284,6 +487,34 @@ function mockChannel(id: string, chName = 'userList') {
 }
 
 describe('Connection', () => {
+	test('logs a rejected read-notification request', async () => {
+		const { connection, readAllNotification, subscriber, ws } = setupConnection();
+		const error = new Error('Redis unavailable');
+		readAllNotification.mockRejectedValueOnce(error);
+		const write = vi.spyOn(logManager, 'write');
+		await connection.listen(subscriber, ws as never);
+
+		ws.emit('message', JSON.stringify({ type: 'readNotification' }));
+		await Promise.resolve();
+
+		expect(readAllNotification).toHaveBeenCalledWith(user.id);
+		expect(write).toHaveBeenCalledWith(expect.objectContaining({ level: 'warn', error }));
+	});
+
+	test('terminates a slow client before a send would exceed the buffer budget', async () => {
+		const { connection, subscriber, ws } = setupConnection();
+		await connection.listen(subscriber, ws as never);
+
+		connection.sendMessageToWs('event', {});
+		expect(ws.send).toHaveBeenCalledOnce();
+		ws.bufferedAmount = 16 * 1024 * 1024 - 1;
+		connection.sendMessageToWs('event', {});
+		connection.sendMessageToWs('event', {});
+		expect(ws.terminate).toHaveBeenCalledOnce();
+		expect(ws.send).toHaveBeenCalledOnce();
+		connection.dispose();
+	});
+
 	test('disposal during fetch prevents cache writes and skips the fetch timer', async () => {
 		const { connection, userProfileCache, roleService } = setupConnection();
 		const fetch = Promise.withResolvers<{ mutedInstances: string[] }>();
@@ -614,5 +845,51 @@ describe('Connection', () => {
 		expect(termSpy).toHaveBeenCalledOnce();
 		sock.destroy();
 		await svc.detach();
+	});
+});
+
+describe('UserListChannel refresh', () => {
+	test('skips overlapping ticks, recovers from errors and stops on disposal', async () => {
+		const { connection, subscriber, ws } = setupConnection();
+		await connection.listen(subscriber, ws as never);
+		const first = Promise.withResolvers<unknown[]>();
+		const last = Promise.withResolvers<[{ userId: string; withReplies: boolean }]>();
+		const find = vi.fn()
+			.mockReturnValueOnce(first.promise)
+			.mockResolvedValueOnce([{ userId: 'member', withReplies: true }])
+			.mockReturnValueOnce(last.promise);
+		const write = vi.spyOn(logManager, 'write');
+		const channel = new UserListChannel(
+			{ exists: vi.fn().mockResolvedValue(true) } as never,
+			{ find } as never,
+			{ id: 'list', connection },
+			{} as never,
+			{} as never,
+			{} as never,
+		);
+		const state = channel as unknown as { membershipsMap: Record<string, { withReplies: boolean }> };
+
+		expect(await channel.init({ listId: 'list' })).toBe(true);
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(find).toHaveBeenCalledOnce();
+
+		const error = new Error('query failed');
+		first.reject(error);
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(write).toHaveBeenCalledWith(expect.objectContaining({ level: 'warn', error }));
+		expect(find).toHaveBeenCalledTimes(2);
+		expect(find).toHaveBeenLastCalledWith({ where: { userListId: 'list' }, select: { userId: true, withReplies: true } });
+		expect(state.membershipsMap).toEqual({ member: { withReplies: true } });
+
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(find).toHaveBeenCalledTimes(3);
+		channel.dispose();
+		last.resolve([{ userId: 'late', withReplies: false }]);
+		await vi.advanceTimersByTimeAsync(15_000);
+		expect(find).toHaveBeenCalledTimes(3);
+		expect(state.membershipsMap).toEqual({ member: { withReplies: true } });
+		expect(subscriber.listenerCount('notesStream')).toBe(0);
+		expect(vi.getTimerCount()).toBe(0);
+		connection.dispose();
 	});
 });

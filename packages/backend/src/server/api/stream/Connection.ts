@@ -13,6 +13,7 @@ import { ChannelFollowingService } from '@/core/ChannelFollowingService.js';
 import type { GlobalEvents, StreamEventEmitter } from '@/core/GlobalEventService.js';
 import { MiFollowing, MiUserProfile } from '@/models/_.js';
 import { CacheService } from '@/core/CacheService.js';
+import Logger from '@/logger.js';
 import { bindThis } from '@/decorators.js';
 import { NotificationService } from '@/core/NotificationService.js';
 import type { MiAccessToken } from '@/models/AccessToken.js';
@@ -45,22 +46,25 @@ import type { ChannelConstructor } from './channel.js';
 import type Channel from './channel.js';
 import type { EventEmitter } from 'events';
 
+const logger = new Logger('stream');
+
 const MAX_CHANNELS_PER_CONNECTION = 32;
+export const MAX_SEND_BUFFER_BYTES = 16 * 1024 * 1024;
 
 /**
  * Main stream connection
  */
-
 @Injectable({ scope: Scope.TRANSIENT })
+// eslint-disable-next-line import/no-default-export
 export default class Connection {
 	public user?: MiUser;
 	public token?: MiAccessToken;
-	private wsConnection: WebSocket.WebSocket;
+	private wsConnection?: WebSocket.WebSocket;
 	public subscriber: StreamEventEmitter;
 	private channels: Map<string, Channel> = new Map();
 	private channelTokens: Map<string, symbol> = new Map();
 	private disposed = false;
-	private subscribingNotes: Partial<Record<string, number>> = {};
+	private subscribingNotes = new Map<string, number>();
 	public userProfile: MiUserProfile | null = null;
 	public isModerator = false;
 	public following: Record<string, Pick<MiFollowing, 'withReplies'> | undefined> = {};
@@ -89,7 +93,7 @@ export default class Connection {
 	}
 
 	public normalizeDimension(value: number | null | undefined): number | null {
-		return normalizeDimension(value, this.meta.dimensions ?? 1);
+		return normalizeDimension(value, this.meta.dimensions || 1);
 	}
 
 	public canUseNoteJsonCache(note: Packed<'Note'>): boolean {
@@ -98,7 +102,7 @@ export default class Connection {
 
 	@bindThis
 	public async fetch() {
-		if (this.disposed || this.user == null) return;
+		if (this.isDisposed() || this.user == null) return;
 		const [
 			userProfile,
 			following,
@@ -116,7 +120,7 @@ export default class Connection {
 			this.cacheService.userBlockedCache.fetch(this.user.id),
 			this.cacheService.renoteMutingsCache.fetch(this.user.id),
 		]);
-		if (this.disposed) return;
+		if (this.isDisposed()) return;
 
 		this.userProfile = userProfile;
 		this.following = following;
@@ -130,35 +134,31 @@ export default class Connection {
 
 	@bindThis
 	public async init() {
-		if (!this.disposed && this.user != null) {
+		if (!this.isDisposed() && this.user != null) {
 			await this.fetch();
-			if (this.disposed) return;
+			if (this.isDisposed()) return;
 
 			const isModerator = await this.roleService.isModerator(this.user);
-			if (this.disposed) return;
+			if (this.isDisposed()) return;
 
 			this.isModerator = isModerator;
 
-			if (!this.fetchIntervalId) {
-				this.fetchIntervalId = setInterval(() => {
-					this.fetch().catch(() => {});
-				}, 1000 * 10);
-			}
+			this.fetchIntervalId ??= setInterval(() => {
+				this.fetch().catch(() => {});
+			}, 1000 * 10);
 		}
 	}
 
 	@bindThis
 	public async listen(subscriber: EventEmitter, wsConnection: WebSocket.WebSocket) {
-		if (this.disposed) return;
+		if (this.isDisposed()) return;
 
 		this.subscriber = subscriber;
 
 		this.wsConnection = wsConnection;
 		this.wsConnection.on('message', this.onWsConnectionMessage);
 
-		this.subscriber.on('broadcast', data => {
-			this.onBroadcastMessage(data);
-		});
+		this.subscriber.on('broadcast', this.onBroadcastMessage);
 	}
 
 	/**
@@ -177,7 +177,7 @@ export default class Connection {
 		const { type, body } = obj;
 
 		switch (type) {
-			case 'readNotification': this.onReadNotification(body); break;
+			case 'readNotification': this.onReadNotification(); break;
 			case 'subNote': this.onSubscribeNote(body); break;
 			case 's': this.onSubscribeNote(body); break; // alias
 			case 'sr': this.onSubscribeNote(body); break;
@@ -196,8 +196,11 @@ export default class Connection {
 	}
 
 	@bindThis
-	private onReadNotification(payload: JsonValue | undefined) {
-		this.notificationService.readAllNotification(this.user!.id);
+	private onReadNotification() {
+		if (!this.user) return;
+		this.notificationService.readAllNotification(this.user.id).catch(error => {
+			logger.warn({ message: 'Failed to mark notifications as read', error });
+		});
 	}
 
 	/**
@@ -208,9 +211,9 @@ export default class Connection {
 		if (!isJsonObject(payload)) return;
 		if (!payload.id || typeof payload.id !== 'string') return;
 
-		const current = this.subscribingNotes[payload.id] ?? 0;
+		const current = this.subscribingNotes.get(payload.id) ?? 0;
 		const updated = current + 1;
-		this.subscribingNotes[payload.id] = updated;
+		this.subscribingNotes.set(payload.id, updated);
 
 		if (updated === 1) {
 			this.subscriber.on(`noteStream:${payload.id}`, this.onNoteStreamMessage);
@@ -225,13 +228,13 @@ export default class Connection {
 		if (!isJsonObject(payload)) return;
 		if (!payload.id || typeof payload.id !== 'string') return;
 
-		const current = this.subscribingNotes[payload.id];
+		const current = this.subscribingNotes.get(payload.id);
 		if (current == null) return;
-		const updated = current - 1;
-		this.subscribingNotes[payload.id] = updated;
-		if (updated <= 0) {
-			delete this.subscribingNotes[payload.id];
+		if (current === 1) {
+			this.subscribingNotes.delete(payload.id);
 			this.subscriber.off(`noteStream:${payload.id}`, this.onNoteStreamMessage);
+		} else {
+			this.subscribingNotes.set(payload.id, current - 1);
 		}
 	}
 
@@ -245,7 +248,7 @@ export default class Connection {
 			}
 
 			// 公開範囲がフォロワーで自分がフォロワーでない
-			if (data.body.visibility === 'followers' && (this.user == null || (!Object.hasOwn(this.following, data.body.userId) && data.body.replyUserId !== this.user.id && !(data.body.mentions?.includes(this.user.id) ?? false)))) {
+			if (data.body.visibility === 'followers' && (this.user == null || (!Object.hasOwn(this.following, data.body.userId) && data.body.replyUserId !== this.user.id && !(Array.isArray(data.body.mentions) && data.body.mentions.includes(this.user.id))))) {
 				return;
 			}
 		}
@@ -288,10 +291,21 @@ export default class Connection {
 	 */
 	@bindThis
 	public sendMessageToWs(type: string, payload: JsonObject) {
-		this.wsConnection.send(JSON.stringify({
-			type: type,
-			body: payload,
-		}));
+		const connection = this.wsConnection;
+		if (!connection || connection.readyState !== WebSocket.WebSocket.OPEN) return;
+
+		const buffered = connection.bufferedAmount;
+		if (buffered >= MAX_SEND_BUFFER_BYTES) {
+			connection.terminate();
+			return;
+		}
+
+		const message = JSON.stringify({ type, body: payload });
+		if (buffered + Buffer.byteLength(message) > MAX_SEND_BUFFER_BYTES) {
+			connection.terminate();
+			return;
+		}
+		connection.send(message);
 	}
 
 	/**
@@ -299,7 +313,7 @@ export default class Connection {
 	 */
 	@bindThis
 	public async connectChannel(id: string, params: JsonObject | undefined, channel: string, pong = false) {
-		if (this.disposed) return;
+		if (this.isDisposed()) return;
 
 		if (this.channels.has(id) || this.channelTokens.has(id)) {
 			this.disconnectChannel(id);
@@ -337,7 +351,7 @@ export default class Connection {
 				dimension: this.normalizeDimension(dimension) ?? 0,
 			}, contextId);
 			ch = await this.moduleRef.create<Channel>(channelConstructor, contextId);
-			if (this.disposed || this.channelTokens.get(id) !== token) return;
+			if (this.isDisposed() || this.channelTokens.get(id) !== token) return;
 			if (alreadyShared()) {
 				this.channelTokens.delete(id);
 				return;
@@ -356,7 +370,7 @@ export default class Connection {
 			throw err;
 		}
 
-		if (this.disposed || this.channelTokens.get(id) !== token) {
+		if (this.isDisposed() || this.channelTokens.get(id) !== token) {
 			// Initialization can add subscriptions or timers after disconnectChannel has run.
 			if (this.channels.get(ch.id) === ch) this.channels.delete(ch.id);
 			ch.dispose?.();
@@ -430,17 +444,28 @@ export default class Connection {
 		}
 	}
 
+	private isDisposed(): boolean {
+		return this.disposed;
+	}
+
 	/**
 	 * ストリームが切れたとき
 	 */
 	@bindThis
 	public dispose() {
-		if (this.disposed) return;
+		if (this.isDisposed()) return;
 		this.disposed = true;
 
 		if (this.fetchIntervalId) clearInterval(this.fetchIntervalId);
 		this.fetchIntervalId = null;
-		this.wsConnection?.off('message', this.onWsConnectionMessage);
+		if (this.wsConnection) {
+			this.wsConnection.off('message', this.onWsConnectionMessage);
+			this.subscriber.off('broadcast', this.onBroadcastMessage);
+		}
+		for (const id of this.subscribingNotes.keys()) {
+			this.subscriber.off(`noteStream:${id}`, this.onNoteStreamMessage);
+		}
+		this.subscribingNotes.clear();
 		this.channelTokens.clear();
 		for (const c of this.channels.values()) {
 			try {

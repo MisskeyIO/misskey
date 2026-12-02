@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import juice from 'juice';
 import { Inject, Injectable } from '@nestjs/common';
 import Redis from 'ioredis';
 import { loadNodemailer } from '@/misc/lazy-runtime-libraries.js';
@@ -16,6 +15,8 @@ import { bindThis } from '@/decorators.js';
 import { HttpRequestService } from '@/core/HttpRequestService.js';
 import { RedisKVCache } from '@/misc/cache.js';
 import type { Config } from '@/config.js';
+
+let juiceImport: Promise<typeof import('juice')> | undefined;
 
 @Injectable()
 export class EmailService {
@@ -160,6 +161,10 @@ export class EmailService {
 	</body>
 </html>`;
 
+		const { default: juice } = await (juiceImport ??= import('juice').catch(error => {
+			juiceImport = undefined;
+			throw error;
+		}));
 		const inlinedHtml = juice(htmlContent);
 
 		try {

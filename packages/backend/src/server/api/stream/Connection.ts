@@ -51,6 +51,31 @@ const logger = new Logger('stream');
 const MAX_CHANNELS_PER_CONNECTION = 32;
 export const MAX_SEND_BUFFER_BYTES = 16 * 1024 * 1024;
 
+type EncodedMessage = { json: string, bytes: number };
+
+// Only reuse encodings of read-only stream events. Viewer-specific payloads use sendMessageToWs.
+const broadcastMessages = new WeakMap<GlobalEvents['broadcast']['payload'], EncodedMessage>();
+const sharedChannelBodies = new WeakMap<object, EncodedMessage>();
+
+function encodeMessage(payload: JsonObject): EncodedMessage {
+	const json = JSON.stringify(payload);
+	return { json, bytes: Buffer.byteLength(json) };
+}
+
+function encodeSharedChannelBody(body: JsonValue | undefined): EncodedMessage {
+	if (body != null && typeof body === 'object') {
+		const cached = sharedChannelBodies.get(body);
+		if (cached !== undefined) return cached;
+	}
+
+	// Serialize in a property named "body" so omission and toJSON's key match the wire format.
+	const serialized = JSON.stringify({ body });
+	const json = serialized === '{}' ? '' : ',' + serialized.slice(1, -1);
+	const encoded = { json, bytes: Buffer.byteLength(json) };
+	if (body != null && typeof body === 'object') sharedChannelBodies.set(body, encoded);
+	return encoded;
+}
+
 /**
  * Main stream connection
  */
@@ -192,7 +217,14 @@ export default class Connection {
 
 	@bindThis
 	private onBroadcastMessage(data: GlobalEvents['broadcast']['payload']) {
-		this.sendMessageToWs(data.type, data.body);
+		this.sendToOpenSocket(() => {
+			let message = broadcastMessages.get(data);
+			if (message === undefined) {
+				message = encodeMessage({ type: data.type, body: data.body });
+				broadcastMessages.set(data, message);
+			}
+			return message;
+		});
 	}
 
 	@bindThis
@@ -291,6 +323,23 @@ export default class Connection {
 	 */
 	@bindThis
 	public sendMessageToWs(type: string, payload: JsonObject) {
+		this.sendToOpenSocket(() => encodeMessage({ type, body: payload }));
+	}
+
+	// The body must be unchanged for the lifetime of the stream event.
+	public sendSharedChannelMessage(id: string, type: string, body: JsonValue | undefined) {
+		this.sendToOpenSocket(() => {
+			const header = JSON.stringify({ id, type }).slice(0, -1);
+			const prefix = '{"type":"channel","body":' + header;
+			const encodedBody = encodeSharedChannelBody(body);
+			return {
+				json: prefix + encodedBody.json + '}}',
+				bytes: Buffer.byteLength(prefix) + encodedBody.bytes + 2,
+			};
+		});
+	}
+
+	private sendToOpenSocket(encode: () => EncodedMessage) {
 		const connection = this.wsConnection;
 		if (!connection || connection.readyState !== WebSocket.WebSocket.OPEN) return;
 
@@ -300,12 +349,12 @@ export default class Connection {
 			return;
 		}
 
-		const message = JSON.stringify({ type, body: payload });
-		if (buffered + Buffer.byteLength(message) > MAX_SEND_BUFFER_BYTES) {
+		const { json, bytes } = encode();
+		if (buffered + bytes > MAX_SEND_BUFFER_BYTES) {
 			connection.terminate();
 			return;
 		}
-		connection.send(message);
+		connection.send(json);
 	}
 
 	/**

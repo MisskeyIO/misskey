@@ -80,10 +80,45 @@ class ProducerRedisConnection extends Bull.RedisConnection {
 	}
 }
 
+// Nest probes factory results for promises and lifecycle hooks before a queue is used.
+const nestProbeProperties = new Set([
+	'then',
+	'onModuleInit',
+	'onApplicationBootstrap',
+	'onModuleDestroy',
+	'beforeApplicationShutdown',
+	'onApplicationShutdown',
+]);
+
+function lazyQueue(name: string, create: () => Bull.Queue): Bull.Queue {
+	let queue: Bull.Queue | undefined;
+	let closing: Promise<void> | undefined;
+	const close = () => closing ??= queue?.close() ?? Promise.resolve();
+
+	return new Proxy(Object.create(Bull.Queue.prototype) as Bull.Queue, {
+		get(target, property) {
+			if (property === 'close') return close;
+			if (property === 'name') return name;
+			if (typeof property === 'symbol' || property === 'constructor'
+				|| nestProbeProperties.has(property)) return Reflect.get(target, property);
+			if (!queue && closing) throw new Error(`Queue ${name} is closed`);
+			queue ??= create();
+			const value = Reflect.get(queue, property);
+			return typeof value === 'function' ? value.bind(queue) : value;
+		},
+	});
+}
+
 class QueueConnections {
 	private readonly clients: { key: ProducerConnectionKey; client: Redis }[] = [];
+	private readonly deferProducers = process.env.MK_ONLY_STREAMING === 'true' || process.env.MK_ONLY_QUEUE === 'true';
 
 	public createQueue(name: string, config: RedisOptionsSource, queueOptions: Partial<Bull.QueueOptions>, queueName = name): Bull.Queue {
+		const create = () => this.connectQueue(name, config, queueOptions, queueName);
+		return this.deferProducers ? lazyQueue(queueName, create) : create();
+	}
+
+	private connectQueue(name: string, config: RedisOptionsSource, queueOptions: Partial<Bull.QueueOptions>, queueName: string): Bull.Queue {
 		const { connection, ...options } = baseQueueOptions(config, queueOptions, name);
 		const redisOptionsWithDefaults = { host: '127.0.0.1', port: 6379, retryStrategy: queueRetryStrategy, ...connection };
 		const { url, ...redisOptions } = redisOptionsWithDefaults;

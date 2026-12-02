@@ -13,6 +13,7 @@ import type { MiUser } from '@/models/User.js';
 import type { MiNote, MiNoteWithDimension } from '@/models/Note.js';
 import type { UsersRepository, NotesRepository, FollowingsRepository, PollsRepository, PollVotesRepository, NoteReactionsRepository, ChannelsRepository, MiMeta } from '@/models/_.js';
 import { bindThis } from '@/decorators.js';
+import { isNotNull } from '@/misc/is-not-null.js';
 import { DebounceLoader } from '@/misc/loader.js';
 import { IdService } from '@/core/IdService.js';
 import { normalizeDimension, shouldDeliverByDimension } from '@/misc/dimension.js';
@@ -433,7 +434,8 @@ export class NoteEntityService implements OnModuleInit {
 				bufferedReactions: Map<MiNote['id'], { deltas: Record<string, number>; pairs: ([MiUser['id'], string])[] }> | null;
 				myReactions: Map<MiNote['id'], string | null>;
 				packedFiles: Map<MiNote['fileIds'][number], Packed<'DriveFile'> | null>;
-				packedUsers: Map<MiUser['id'], Packed<'UserLite'>>
+				packedUsers: Map<MiUser['id'], Packed<'UserLite'>>;
+				prefetchedEmojiNotes?: ReadonlySet<MiNote>;
 			};
 		},
 	): Promise<Packed<'Note'>> {
@@ -485,7 +487,9 @@ export class NoteEntityService implements OnModuleInit {
 		const reactionEmojiNames = Object.keys(reactions)
 			.filter(x => x.startsWith(':') && x.includes('@') && !x.includes('@.')) // リモートカスタム絵文字のみ
 			.map(x => this.reactionService.decodeReaction(x).reaction.replaceAll(':', ''));
-		await this.customEmojiService.prefetchEmojis(this.aggregateNoteEmojis([note]));
+		if (!opts._hint_?.prefetchedEmojiNotes?.has(note)) {
+			await this.customEmojiService.prefetchEmojis(this.aggregateNoteEmojis([note]));
+		}
 		const packedFiles = options?._hint_?.packedFiles;
 		const packedUsers = options?._hint_?.packedUsers;
 
@@ -643,21 +647,32 @@ export class NoteEntityService implements OnModuleInit {
 				noteId: In(Array.from(idsNeedFetchMyReaction)),
 			}) : [];
 
+			const fetchedReactions = new Map(myReactions.map(({ noteId, reaction }) => [noteId, reaction]));
 			for (const id of idsNeedFetchMyReaction) {
-				myReactionsMap.set(id, myReactions.find(reaction => reaction.noteId === id)?.reaction ?? null);
+				myReactionsMap.set(id, fetchedReactions.get(id) ?? null);
 			}
 		}
 
-		await this.customEmojiService.prefetchEmojis(this.aggregateNoteEmojis(notes));
+		const prefetchedEmojiNotes = new Set(notes);
+		const notesWithRelations = new Set(notes.flatMap(note => [note, note.renote, note.reply]).filter(isNotNull));
+		await this.customEmojiService.prefetchEmojis(this.aggregateNoteEmojis([...notesWithRelations]));
 		// TODO: 本当は renote とか reply がないのに renoteId とか replyId があったらここで解決しておく
-		const fileIds = notes.map(n => [n.fileIds, n.renote?.fileIds, n.reply?.fileIds]).flat(2).filter(x => x != null);
+		const fileIds = [...new Set([...notesWithRelations].flatMap(note => note.fileIds))];
 		const packedFiles = fileIds.length > 0 ? await this.driveFileEntityService.packManyByIdsMap(fileIds, me) : new Map();
-		const users = [
-			...notes.map(({ user, userId }) => user ?? userId),
-			...notes.map(({ replyUserId }) => replyUserId).filter(x => x != null),
-			...notes.map(({ renoteUserId }) => renoteUserId).filter(x => x != null),
-		];
-		const packedUsers = await this.userEntityService.packMany(users, me)
+		const users = new Map<MiUser['id'], MiUser | string>();
+		for (const note of notes) {
+			for (const user of [
+				note.user ?? note.userId,
+				note.reply?.user ?? note.reply?.userId ?? note.replyUserId,
+				note.renote?.user ?? note.renote?.userId ?? note.renoteUserId,
+			]) {
+				if (user == null) continue;
+				const id = typeof user === 'string' ? user : user.id;
+				const existingUser = users.get(id);
+				if (existingUser == null || typeof existingUser === 'string') users.set(id, user);
+			}
+		}
+		const packedUsers = await this.userEntityService.packMany([...users.values()], me)
 			.then(users => new Map(users.map(u => [u.id, u])));
 
 		const packed = (await Promise.allSettled(notes.map(n => this.pack(n, me, {
@@ -668,6 +683,7 @@ export class NoteEntityService implements OnModuleInit {
 				myReactions: myReactionsMap,
 				packedFiles,
 				packedUsers,
+				prefetchedEmojiNotes,
 			},
 		}))))
 			.filter(result => result.status === 'fulfilled')

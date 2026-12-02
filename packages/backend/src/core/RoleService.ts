@@ -200,8 +200,8 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 		private fanoutTimelineService: FanoutTimelineService,
 	) {
 		this.rolesCache = new MemorySingleCache<MiRole[]>(1000 * 60 * 60); // 1h
-		this.roleAssignmentByUserIdCache = new MemoryKVCache<MiRoleAssignment[]>(1000 * 60 * 5); // 5m
-		this.inlinePoliciesByUserIdCache = new MemoryKVCache<MiUserInlinePolicy[]>(1000 * 60 * 5);
+		this.roleAssignmentByUserIdCache = new MemoryKVCache<MiRoleAssignment[]>(1000 * 60 * 5, 20_000); // 5m
+		this.inlinePoliciesByUserIdCache = new MemoryKVCache<MiUserInlinePolicy[]>(1000 * 60 * 5, 20_000); // 5m
 
 		getRedisPubSubMessages(this.redisForSub).on('message', this.onMessage);
 	}
@@ -865,6 +865,7 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 	public dispose(): void {
 		getRedisPubSubMessages(this.redisForSub).off('message', this.onMessage);
 		this.roleAssignmentByUserIdCache.dispose();
+		this.inlinePoliciesByUserIdCache.dispose();
 	}
 
 	@bindThis

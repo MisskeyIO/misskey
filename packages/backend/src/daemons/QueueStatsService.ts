@@ -3,75 +3,84 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Inject, Injectable } from '@nestjs/common';
-import Xev from 'xev';
-import * as Bull from 'bullmq';
+import { Injectable } from '@nestjs/common';
+import { LoggerService } from '@/core/LoggerService.js';
 import { QueueService } from '@/core/QueueService.js';
 import { bindThis } from '@/decorators.js';
-import { DI } from '@/di-symbols.js';
-import type { Config } from '@/config.js';
-import { QUEUE, baseQueueOptions } from '@/queue/const.js';
 import type { OnApplicationShutdown } from '@nestjs/common';
 
-const ev = new Xev();
+const interval = 30_000;
 
-const interval = 30000;
+type QueueCounts = {
+	activeSincePrevTick: number;
+	active: number;
+	waiting: number;
+	delayed: number;
+};
+type QueueStats = { deliver: QueueCounts; inbox: QueueCounts };
+type StatsHandler = (stats: QueueStats) => void;
 
 @Injectable()
 export class QueueStatsService implements OnApplicationShutdown {
-	private intervalId: NodeJS.Timeout;
+	private readonly logger;
+	private readonly subscribers = new Set<StatsHandler>();
+	private intervalId?: NodeJS.Timeout;
+	private polling = false;
+	private latest?: QueueStats;
 
 	constructor(
-		@Inject(DI.config)
-		private config: Config,
-
 		private queueService: QueueService,
+		loggerService: LoggerService,
 	) {
+		this.logger = loggerService.getLogger('queue-stats');
 	}
 
-	/**
-	 * Report queue stats regularly
-	 */
-	@bindThis
-	public start(): void {
-		ev.on('requestQueueStatsLog', x => {
-			ev.emit(`queueStatsLog:${x.id}`, []);
-		});
+	public subscribe(handler: StatsHandler): void {
+		if (this.subscribers.has(handler)) return;
+		this.subscribers.add(handler);
 
-		const tick = async () => {
-			const deliverJobCounts = await this.queueService.deliverQueue.getJobCounts();
-			const inboxJobCounts = await this.queueService.inboxQueue.getJobCounts();
+		if (this.subscribers.size === 1) {
+			this.intervalId = setInterval(this.poll, interval);
+			this.intervalId.unref();
+			void this.poll();
+		} else if (this.latest) {
+			handler(this.latest);
+		}
+	}
+
+	public unsubscribe(handler: StatsHandler): void {
+		if (this.subscribers.delete(handler) && this.subscribers.size === 0) {
+			this.onApplicationShutdown();
+		}
+	}
+
+	@bindThis
+	private async poll(): Promise<void> {
+		if (this.polling || this.subscribers.size === 0) return;
+		this.polling = true;
+		try {
+			const deliver = await this.queueService.deliverQueue.getJobCounts();
+			if (this.subscribers.size === 0) return;
+			const inbox = await this.queueService.inboxQueue.getJobCounts();
+			if (this.subscribers.size === 0) return;
 
 			const stats = {
-				deliver: {
-					activeSincePrevTick: 0, // it's removed for performance reason
-					active: deliverJobCounts.active,
-					waiting: deliverJobCounts.waiting,
-					delayed: deliverJobCounts.delayed,
-				},
-				inbox: {
-					activeSincePrevTick: 0, // it's removed for performance reason
-					active: inboxJobCounts.active,
-					waiting: inboxJobCounts.waiting,
-					delayed: inboxJobCounts.delayed,
-				},
+				deliver: { activeSincePrevTick: 0, active: deliver.active, waiting: deliver.waiting, delayed: deliver.delayed },
+				inbox: { activeSincePrevTick: 0, active: inbox.active, waiting: inbox.waiting, delayed: inbox.delayed },
 			};
-
-			ev.emit('queueStats', stats);
-		};
-
-		tick();
-
-		this.intervalId = setInterval(tick, interval);
+			this.latest = stats;
+			for (const handler of this.subscribers) handler(stats);
+		} catch (error) {
+			this.logger.error(error instanceof Error ? error : String(error));
+		} finally {
+			this.polling = false;
+		}
 	}
 
-	@bindThis
-	public dispose(): void {
+	public onApplicationShutdown(): void {
 		clearInterval(this.intervalId);
-	}
-
-	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
-		this.dispose();
+		this.intervalId = undefined;
+		this.subscribers.clear();
+		this.latest = undefined;
 	}
 }

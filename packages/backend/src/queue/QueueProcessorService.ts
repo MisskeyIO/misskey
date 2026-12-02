@@ -588,21 +588,36 @@ export class QueueProcessorService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	public async start(): Promise<void> {
+	public async start(waitUntilReady = false, onWorkerFailure?: () => void): Promise<void> {
 		await this.checkMissingScheduledNoteProcessorService.process();
 
-		await Promise.all([
-			this.systemQueueWorker.run(),
-			this.dbQueueWorker.run(),
-			...this.deliverQueueWorkers.map(worker => worker.run()),
-			...this.inboxQueueWorkers.map(worker => worker.run()),
-			this.userWebhookDeliverQueueWorker.run(),
-			this.systemWebhookDeliverQueueWorker.run(),
-			...this.relationshipQueueWorkers.map(worker => worker.run()),
-			this.objectStorageQueueWorker.run(),
-			this.endedPollNotificationQueueWorker.run(),
-			this.postScheduledNoteQueueWorker.run(),
-		]);
+		const workers = [
+			this.systemQueueWorker,
+			this.dbQueueWorker,
+			...this.deliverQueueWorkers,
+			...this.inboxQueueWorkers,
+			this.userWebhookDeliverQueueWorker,
+			this.systemWebhookDeliverQueueWorker,
+			...this.relationshipQueueWorkers,
+			this.objectStorageQueueWorker,
+			this.endedPollNotificationQueueWorker,
+			this.postScheduledNoteQueueWorker,
+		];
+		const running = Promise.all(workers.map(worker => worker.run()));
+		if (waitUntilReady) {
+			// run() stays pending until the workers stop. Reject startup if it fails
+			// before readiness, and keep reporting run errors after startup.
+			const ready = Promise.all(workers.map(worker => worker.waitUntilReady()));
+			const observedRun = running.catch(error => {
+				onWorkerFailure?.();
+				this.logger.error(error as Error);
+				throw error;
+			});
+			// The race handles both rejections even after the first promise settles.
+			await Promise.race([ready, observedRun]);
+		} else {
+			await running;
+		}
 	}
 
 	@bindThis
@@ -622,7 +637,7 @@ export class QueueProcessorService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	public async onApplicationShutdown(signal?: string | undefined): Promise<void> {
+	public async onApplicationShutdown(): Promise<void> {
 		await this.stop();
 	}
 }

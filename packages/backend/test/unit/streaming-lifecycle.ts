@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { ok } from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 import { Duplex } from 'node:stream';
 import { WebSocket } from 'ws';
-import { afterEach, assert, beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { StreamingApiServerService } from '@/server/api/StreamingApiServerService.js';
 import Connection from '@/server/api/stream/Connection.js';
 import { logManager } from '@/logging/logging-runtime.js';
@@ -16,6 +17,7 @@ import { DriveChannel } from '@/server/api/stream/channels/drive.js';
 import { MainChannel } from '@/server/api/stream/channels/main.js';
 import { QueueStatsChannel } from '@/server/api/stream/channels/queue-stats.js';
 import { UserListChannel } from '@/server/api/stream/channels/user-list.js';
+import type { QueueStatsService } from '@/daemons/QueueStatsService.js';
 import type { IncomingMessage } from 'node:http';
 
 const user = { id: 'user' } as NonNullable<Connection['user']>;
@@ -312,7 +314,7 @@ describe('StreamingApiServerService', () => {
 		const { stream, started, responses, upgrade } = setupUpgrade();
 		const finish = Promise.withResolvers<void>();
 		const init = stream.init.getMockImplementation();
-		assert(init);
+		ok(init);
 		stream.init.mockImplementationOnce(async () => {
 			await init();
 			started.resolve();
@@ -346,7 +348,7 @@ describe('StreamingApiServerService', () => {
 	test('returns 500 and destroys the socket when stream initialization rejects', async () => {
 		const { stream, responses, upgrade } = setupUpgrade();
 		const init = stream.init.getMockImplementation();
-		assert(init);
+		ok(init);
 		stream.init.mockImplementationOnce(async () => {
 			await init();
 			throw new Error('init failed');
@@ -655,9 +657,8 @@ describe('Connection', () => {
 		moduleRef.create.mockImplementation(async (_constructor, contextId) => {
 			await create.promise;
 			const registration = moduleRef.registerRequestByContextId.mock.calls.find(([, id]) => id === contextId);
-			assert(registration);
-			const [request] = registration;
-			return mockChannel(request.id);
+			ok(registration);
+			return mockChannel(registration[0].id);
 		});
 		const pending = Array.from({ length: 33 }, (_, i) => connection.connectChannel(String(i), {}, 'userList'));
 		expect(moduleRef.create).toHaveBeenCalledTimes(32);
@@ -751,9 +752,8 @@ describe('Connection', () => {
 		const { connection, moduleRef } = setupConnection();
 		moduleRef.create.mockImplementation(async (_constructor, contextId) => {
 			const registration = moduleRef.registerRequestByContextId.mock.calls.findLast(([, id]) => id === contextId);
-			assert(registration);
-			const [request] = registration;
-			return mockChannel(request.id);
+			ok(registration);
+			return mockChannel(registration[0].id);
 		});
 		for (let i = 0; i < 32; i++) {
 			await connection.connectChannel(String(i), {}, 'userList');
@@ -765,19 +765,23 @@ describe('Connection', () => {
 		connection.dispose();
 	});
 
-	test('QueueStatsChannel dispose removes pending requestLog listeners', async () => {
+	test('QueueStatsChannel returns empty history immediately and unsubscribes on disconnect', async () => {
 		const { connection, moduleRef, subscriber, ws } = setupConnection();
 		await connection.listen(subscriber, ws as never);
-		const channel = new QueueStatsChannel({ id: 'q1', connection });
+		const stats = { subscribe: vi.fn(), unsubscribe: vi.fn() };
+		const channel = new QueueStatsChannel({ id: 'q1', connection }, stats as unknown as QueueStatsService);
 		moduleRef.create.mockResolvedValueOnce(channel);
 		await connection.connectChannel('q1', {}, 'queueStats');
 
 		channel.onMessage('requestLog', { id: 'req-1', length: 10 });
-		channel.onMessage('requestLog', { id: 'req-2', length: 10 });
-		expect((channel as unknown as { pendingLogListeners: Set<unknown> }).pendingLogListeners.size).toBe(2);
+		expect(ws.send).toHaveBeenCalledWith(JSON.stringify({
+			type: 'channel',
+			body: { id: 'q1', type: 'statsLog', body: [] },
+		}));
 
 		connection.disconnectChannel('q1');
-		expect((channel as unknown as { pendingLogListeners: Set<unknown> }).pendingLogListeners.size).toBe(0);
+		expect(stats.subscribe).toHaveBeenCalledOnce();
+		expect(stats.unsubscribe).toHaveBeenCalledExactlyOnceWith(stats.subscribe.mock.calls[0][0]);
 	});
 
 	test('upgrade still destroys socket and disposes stream when error write throws', async () => {
@@ -833,10 +837,10 @@ describe('Connection', () => {
 				'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
 			},
 		} as IncomingMessage, sock, Buffer.alloc(0));
-		const connection = capturedWs;
-		assert(connection);
-		const termSpy = vi.spyOn(connection, 'terminate');
-		expect(() => connection.emit('error', new Error('ws err'))).not.toThrow();
+		const ws = capturedWs;
+		ok(ws);
+		const termSpy = vi.spyOn(ws, 'terminate');
+		expect(() => ws.emit('error', new Error('ws err'))).not.toThrow();
 		expect(stream.dispose).toHaveBeenCalledOnce();
 		expect(termSpy).toHaveBeenCalledOnce();
 		sock.destroy();

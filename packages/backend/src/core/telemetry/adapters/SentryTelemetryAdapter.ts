@@ -77,7 +77,7 @@ export function buildSentryNodeOptions(
 	nodeProfilingIntegration?: () => SentryIntegration,
 	httpIntegration?: () => SentryIntegration,
 ): SentryNodeOptions {
-	return {
+	const { tracesSampleRate, profilesSampleRate, ...options } = {
 		// Do not send Sentry trace headers to remote ActivityPub/Webhook/etc. hosts by default.
 		// Admins can opt in for trusted internal services via sentryForBackend.options.
 		tracePropagationTargets: [],
@@ -89,9 +89,15 @@ export function buildSentryNodeOptions(
 		profilesSampleRate: 1.0,
 
 		maxBreadcrumbs: 0,
+		registerEsmLoaderHooks: false,
 
 		...config.options,
+	};
 
+	return {
+		...options,
+		tracesSampleRate: tracesSampleRate ?? undefined,
+		...(tracesSampleRate == null && config.options?.profilesSampleRate == null ? {} : { profilesSampleRate }),
 		integrations: buildSentryIntegrations({
 			disabledIntegrations: config.disabledIntegrations,
 			enableNodeProfiling: config.enableNodeProfiling,

@@ -8,7 +8,6 @@ import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import { ModuleRef } from '@nestjs/core';
 import fastifyCookie from '@fastify/cookie';
-import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
 import type { Config } from '@/config.js';
 import type { InstancesRepository, AccessTokensRepository } from '@/models/_.js';
 import { DI } from '@/di-symbols.js';
@@ -20,7 +19,17 @@ import { SignupApiService } from './SignupApiService.js';
 import { SigninApiService } from './SigninApiService.js';
 import { SigninWithPasskeyApiService } from './SigninWithPasskeyApiService.js';
 import { decideCorsOptions } from './cors-decision.js';
-import type { FastifyInstance, FastifyPluginOptions, FastifyRequest } from 'fastify';
+import type { AuthenticationResponseJSON } from '@simplewebauthn/server';
+import type { FastifyInstance, FastifyPluginOptions, FastifyReply, FastifyRequest } from 'fastify';
+
+const API_BODY_LIMIT = 1024 * 1024;
+
+type ApiEndpoint = Parameters<ApiCallService['handleRequest']>[0];
+type ApiRequest = {
+	Params: { '*': string };
+	Body: Record<string, unknown>;
+	Querystring: Record<string, unknown>;
+};
 
 @Injectable()
 export class ApiServerService {
@@ -46,7 +55,7 @@ export class ApiServerService {
 	}
 
 	@bindThis
-	public createServer(fastify: FastifyInstance, options: FastifyPluginOptions, done: (err?: Error) => void) {
+	public createServer(fastify: FastifyInstance, _options: FastifyPluginOptions, done: (err?: Error) => void) {
 		fastify.register(cors, {
 			hook: 'preHandler',
 			delegator: (req: FastifyRequest, cb) => {
@@ -65,53 +74,84 @@ export class ApiServerService {
 		fastify.register(fastifyCookie, {});
 
 		// Prevent cache
-		fastify.addHook('onRequest', (request, reply, done) => {
+		fastify.addHook('onRequest', (_request, reply, done) => {
 			reply.header('Cache-Control', 'private, max-age=0, must-revalidate');
 			done();
 		});
 
+		const dispatch = async (ep: ApiEndpoint, request: FastifyRequest<ApiRequest>, reply: FastifyReply) => {
+			if (request.method === 'GET' && !ep.meta.allowGet) {
+				reply.code(405);
+				reply.send();
+				return;
+			}
+
+			if (ep.meta.requireFile) {
+				await this.apiCallService.handleMultipartRequest(ep, request, reply);
+			} else {
+				await this.apiCallService.handleRequest(ep, request, reply);
+			}
+			return reply;
+		};
+
+		const { routerOptions, bodyLimit } = fastify.initialConfig;
+		const useSemicolonDelimiter = routerOptions && 'useSemicolonDelimiter' in routerOptions
+			? routerOptions.useSemicolonDelimiter : fastify.initialConfig.useSemicolonDelimiter;
+		const queryDelimiter = useSemicolonDelimiter ? /[?#;]/ : /[?#]/;
+		const normalizeCase = (path: string) => routerOptions?.caseSensitive === false ? path.toLowerCase() : path;
+		const prefix = normalizeCase(fastify.prefix.replace(/\/$/, '') + '/');
+		const endpointMap = new Map<string, ApiEndpoint>();
 		for (const endpoint of endpoints) {
-			const ep = {
+			const ep: ApiEndpoint = {
 				name: endpoint.name,
 				meta: endpoint.meta,
 				params: endpoint.params,
 				exec: this.moduleRef.get('ep:' + endpoint.name, { strict: false }).exec,
 			};
 
-			if (endpoint.meta.requireFile) {
-				fastify.all<{
-					Params: { endpoint: string; },
-					Body: Record<string, unknown>,
-					Querystring: Record<string, unknown>,
-				}>('/' + endpoint.name, async (request, reply) => {
-					if (request.method === 'GET' && !endpoint.meta.allowGet) {
-						reply.code(405);
-						reply.send();
-						return;
-					}
-
-					// Await so that any error can automatically be translated to HTTP 500
-					await this.apiCallService.handleMultipartRequest(ep, request, reply);
-					return reply;
-				});
+			// Upload routes inherited Fastify's parser limit. The production default is 1 MiB.
+			if (ep.meta.requireFile && bodyLimit !== API_BODY_LIMIT) {
+				fastify.all<ApiRequest>('/' + ep.name, (request, reply) => dispatch(ep, request, reply));
 			} else {
-				fastify.all<{
-					Params: { endpoint: string; },
-					Body: Record<string, unknown>,
-					Querystring: Record<string, unknown>,
-				}>('/' + endpoint.name, { bodyLimit: 1024 * 1024 }, async (request, reply) => {
-					if (request.method === 'GET' && !endpoint.meta.allowGet) {
-						reply.code(405);
-						reply.send();
-						return;
-					}
-
-					// Await so that any error can automatically be translated to HTTP 500
-					await this.apiCallService.handleRequest(ep, request, reply);
-					return reply;
-				});
+				endpointMap.set(normalizeCase(ep.name), ep);
 			}
 		}
+
+		// Match known endpoints before parsing the body. Misses still reach the original
+		// GET/HEAD fallback, CORS OPTIONS route, or Fastify's default 404 as appropriate.
+		fastify.addConstraintStrategy({
+			name: 'misskeyApiEndpoint',
+			storage: () => {
+				const handlers = new Map();
+				return {
+					get: value => handlers.get(value) ?? null,
+					set: (value, handler) => handlers.set(value, handler),
+				};
+			},
+			deriveConstraint: request => {
+				let path = request.url ?? '';
+				if (!path.startsWith('/')) path = path.replace(/^https?:\/\/[^/]*\//, '/');
+				const queryStart = path.search(queryDelimiter);
+				if (queryStart !== -1) path = path.slice(0, queryStart);
+				try {
+					// Static routes decode URI characters but keep an encoded slash escaped.
+					// Fastify's wildcard parameter decodes slashes too, so check the URI here.
+					if (path.includes('%')) path = decodeURI(path);
+				} catch {
+					return undefined;
+				}
+				if (routerOptions?.ignoreDuplicateSlashes) path = path.replace(/\/\/+/g, '/');
+				if (routerOptions?.ignoreTrailingSlash && path.endsWith('/')) path = path.slice(0, -1);
+				path = normalizeCase(path);
+				return path.startsWith(prefix) && endpointMap.has(path.slice(prefix.length)) ? true : undefined;
+			},
+		});
+
+		fastify.all<ApiRequest>('/*', { bodyLimit: API_BODY_LIMIT, constraints: { misskeyApiEndpoint: true } }, async (request, reply) => {
+			const ep = endpointMap.get(normalizeCase(request.params['*']));
+			if (ep == null) throw new Error('Missing endpoint for matched API route');
+			return dispatch(ep, request, reply);
+		});
 
 		fastify.post<{
 			Body: {
@@ -163,7 +203,7 @@ export class ApiServerService {
 			(request, reply) => this.signupApiService.signupPending(request, reply),
 		);
 
-		fastify.get('/v1/instance/peers', async (request, reply) => {
+		fastify.get('/v1/instance/peers', async () => {
 			const instances = await this.instancesRepository.find({
 				select: { host: true },
 				where: {
@@ -174,7 +214,7 @@ export class ApiServerService {
 			return instances.map(instance => instance.host);
 		});
 
-		fastify.post<{ Params: { session: string; } }>('/miauth/:session/check', async (request, reply) => {
+		fastify.post<{ Params: { session: string; } }>('/miauth/:session/check', async (request) => {
 			const token = await this.accessTokensRepository.findOneBy({
 				session: request.params.session,
 			});
@@ -210,7 +250,7 @@ export class ApiServerService {
 		// Make sure any unknown path under /api returns HTTP 404 Not Found,
 		// because otherwise ClientServerService will return the base client HTML
 		// page with HTTP 200.
-		fastify.get('/*', (request, reply) => {
+		fastify.get('/*', (_request, reply) => {
 			reply.code(404);
 			// Mock ApiCallService.send's error handling
 			reply.send({

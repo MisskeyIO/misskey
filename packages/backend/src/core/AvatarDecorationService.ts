@@ -5,6 +5,7 @@
 
 import { Inject, Injectable, OnApplicationShutdown } from '@nestjs/common';
 import * as Redis from 'ioredis';
+import { getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
 import type { AvatarDecorationsRepository, MiAvatarDecoration, MiUser } from '@/models/_.js';
 import { IdService } from '@/core/IdService.js';
 import { GlobalEventService } from '@/core/GlobalEventService.js';
@@ -31,13 +32,11 @@ export class AvatarDecorationService implements OnApplicationShutdown {
 	) {
 		this.cache = new MemorySingleCache<MiAvatarDecoration[]>(1000 * 60 * 30); // 30s
 
-		this.redisForSub.on('message', this.onMessage);
+		getRedisPubSubMessages(this.redisForSub).on('message', this.onMessage);
 	}
 
 	@bindThis
-	private async onMessage(_: string, data: string): Promise<void> {
-		const obj = JSON.parse(data);
-
+	private async onMessage(obj: RedisPubSubMessage): Promise<void> {
 		if (obj.channel === 'internal') {
 			const { type, body: _ } = obj.message as GlobalEvents['internal']['payload'];
 			switch (type) {
@@ -119,11 +118,11 @@ export class AvatarDecorationService implements OnApplicationShutdown {
 
 	@bindThis
 	public dispose(): void {
-		this.redisForSub.off('message', this.onMessage);
+		getRedisPubSubMessages(this.redisForSub).off('message', this.onMessage);
 	}
 
 	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
+	public onApplicationShutdown(_signal?: string | undefined): void {
 		this.dispose();
 	}
 }

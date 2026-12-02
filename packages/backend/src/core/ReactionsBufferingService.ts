@@ -5,6 +5,7 @@
 
 import { Inject, Injectable } from '@nestjs/common';
 import * as Redis from 'ioredis';
+import { getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
 import { DI } from '@/di-symbols.js';
 import type { MiNote } from '@/models/Note.js';
 import { bindThis } from '@/decorators.js';
@@ -32,13 +33,11 @@ export class ReactionsBufferingService implements OnApplicationShutdown {
 		@Inject(DI.notesRepository)
 		private notesRepository: NotesRepository,
 	) {
-		this.redisForSub.on('message', this.onMessage);
+		getRedisPubSubMessages(this.redisForSub).on('message', this.onMessage);
 	}
 
 	@bindThis
-	private async onMessage(_: string, data: string) {
-		const obj = JSON.parse(data);
-
+	private async onMessage(obj: RedisPubSubMessage) {
 		if (obj.channel === 'internal') {
 			const { type, body } = obj.message as GlobalEvents['internal']['payload'];
 			switch (type) {
@@ -85,9 +84,10 @@ export class ReactionsBufferingService implements OnApplicationShutdown {
 		pipeline.hgetall(`${REDIS_DELTA_PREFIX}:${noteId}`);
 		pipeline.zrange(`${REDIS_PAIR_PREFIX}:${noteId}`, 0, -1);
 		const results = await pipeline.exec();
+		if (results == null) throw new Error('Redis reaction pipeline returned no results');
 
-		const resultDeltas = results![0][1] as Record<string, string>;
-		const resultPairs = results![1][1] as string[];
+		const resultDeltas = results[0][1] as Record<string, string>;
+		const resultPairs = results[1][1] as string[];
 
 		const deltas = {} as Record<string, number>;
 		for (const [name, count] of Object.entries(resultDeltas)) {
@@ -118,12 +118,13 @@ export class ReactionsBufferingService implements OnApplicationShutdown {
 			pipeline.zrange(`${REDIS_PAIR_PREFIX}:${noteId}`, 0, -1);
 		}
 		const results = await pipeline.exec();
+		if (results == null) throw new Error('Redis reaction pipeline returned no results');
 
 		const opsForEachNotes = 2;
 		for (let i = 0; i < noteIds.length; i++) {
 			const noteId = noteIds[i];
-			const resultDeltas = results![i * opsForEachNotes][1] as Record<string, string>;
-			const resultPairs = results![i * opsForEachNotes + 1][1] as string[];
+			const resultDeltas = results[i * opsForEachNotes][1] as Record<string, string>;
+			const resultPairs = results[i * opsForEachNotes + 1][1] as string[];
 
 			const deltas = {} as Record<string, number>;
 			for (const [name, count] of Object.entries(resultDeltas)) {
@@ -190,22 +191,19 @@ export class ReactionsBufferingService implements OnApplicationShutdown {
 	public mergeReactions(src: MiNote['reactions'], delta: Record<string, number>): MiNote['reactions'] {
 		const reactions = { ...src };
 		for (const [name, count] of Object.entries(delta)) {
-			if (reactions[name] != null) {
-				reactions[name] += count;
-			} else {
-				reactions[name] = count;
-			}
+			const previous = reactions[name] as number | undefined;
+			reactions[name] = previous == null ? count : previous + count;
 		}
 		return reactions;
 	}
 
 	@bindThis
 	public dispose(): void {
-		this.redisForSub.off('message', this.onMessage);
+		getRedisPubSubMessages(this.redisForSub).off('message', this.onMessage);
 	}
 
 	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
+	public onApplicationShutdown(_signal?: string | undefined): void {
 		this.dispose();
 	}
 }

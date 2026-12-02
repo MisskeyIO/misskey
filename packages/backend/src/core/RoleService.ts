@@ -17,10 +17,10 @@ import type {
 	UserInlinePoliciesRepository,
 	MiUserInlinePolicy,
 } from '@/models/_.js';
+import { getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
 import { MemoryKVCache, MemorySingleCache } from '@/misc/cache.js';
 import { IdentifiableError } from '@/misc/identifiable-error.js';
 import type { MiUser } from '@/models/User.js';
-import type { MiNoteWithDimension } from '@/models/Note.js';
 import type { Config } from '@/config.js';
 import { DI } from '@/di-symbols.js';
 import { bindThis } from '@/decorators.js';
@@ -34,8 +34,8 @@ import { ModerationLogService } from '@/core/ModerationLogService.js';
 import type { Packed } from '@/misc/json-schema.js';
 import { FanoutTimelineService } from '@/core/FanoutTimelineService.js';
 import { NotificationService } from '@/core/NotificationService.js';
-import type { OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import { getDeliverTargetDimensions } from '@/misc/dimension.js';
+import type { OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 
 // misskey-js の rolePolicies と同期すべし
 export type RolePolicies = {
@@ -203,7 +203,7 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 		this.roleAssignmentByUserIdCache = new MemoryKVCache<MiRoleAssignment[]>(1000 * 60 * 5); // 5m
 		this.inlinePoliciesByUserIdCache = new MemoryKVCache<MiUserInlinePolicy[]>(1000 * 60 * 5);
 
-		this.redisForSub.on('message', this.onMessage);
+		getRedisPubSubMessages(this.redisForSub).on('message', this.onMessage);
 	}
 
 	async onModuleInit() {
@@ -211,9 +211,7 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 	}
 
 	@bindThis
-	private async onMessage(_: string, data: string): Promise<void> {
-		const obj = JSON.parse(data);
-
+	private async onMessage(obj: RedisPubSubMessage): Promise<void> {
 		if (obj.channel === 'internal') {
 			const { type, body } = obj.message as GlobalEvents['internal']['payload'];
 			switch (type) {
@@ -396,7 +394,7 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 		const assigns = await this.getUserAssigns(userId);
 		const assignedRoles = roles.filter(r => assigns.map(x => x.roleId).includes(r.id));
 		const user = roles.some(r => r.target === 'conditional') ? await this.cacheService.findUserById(userId) : null;
-		const matchedCondRoles = roles.filter(r => r.target === 'conditional' && this.evalCond(user!, assignedRoles, r.condFormula));
+		const matchedCondRoles = roles.filter(r => user !== null && r.target === 'conditional' && this.evalCond(user, assignedRoles, r.condFormula));
 		return [...assignedRoles, ...matchedCondRoles];
 	}
 
@@ -414,8 +412,8 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 		const assignedBadgeRoles = assignedRoles.filter(r => r.asBadge);
 		const badgeCondRoles = roles.filter(r => r.asBadge && (r.target === 'conditional'));
 		if (badgeCondRoles.length > 0) {
-			const user = roles.some(r => r.target === 'conditional') ? await this.cacheService.findUserById(userId) : null;
-			const matchedBadgeCondRoles = badgeCondRoles.filter(r => this.evalCond(user!, assignedRoles, r.condFormula));
+			const user = await this.cacheService.findUserById(userId);
+			const matchedBadgeCondRoles = badgeCondRoles.filter(r => this.evalCond(user, assignedRoles, r.condFormula));
 			return this.sortAndMapBadgeRoles([...assignedBadgeRoles, ...matchedBadgeCondRoles], publicOnly);
 		} else {
 			return this.sortAndMapBadgeRoles(assignedBadgeRoles, publicOnly);
@@ -554,11 +552,11 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 			}
 
 			const currentType = typeof updated[policyName];
-			const valueType = typeof inline.value;
-			if (inline.value !== null && currentType !== valueType) continue;
+			const value = inline.value as typeof inline.value | undefined;
+			if (value === undefined || (value !== null && currentType !== typeof value)) continue;
 
 			// @ts-expect-error overwrite to configured value
-			if (inline.value !== undefined) updated[policyName] = inline.value;
+			updated[policyName] = value;
 		}
 
 		return updated;
@@ -865,12 +863,12 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 
 	@bindThis
 	public dispose(): void {
-		this.redisForSub.off('message', this.onMessage);
+		getRedisPubSubMessages(this.redisForSub).off('message', this.onMessage);
 		this.roleAssignmentByUserIdCache.dispose();
 	}
 
 	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
+	public onApplicationShutdown(_signal?: string | undefined): void {
 		this.dispose();
 	}
 }

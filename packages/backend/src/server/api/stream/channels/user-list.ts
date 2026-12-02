@@ -4,17 +4,20 @@
  */
 
 import { Inject, Injectable, Scope } from '@nestjs/common';
+import { REQUEST } from '@nestjs/core';
 import type { MiUserListMembership, UserListMembershipsRepository, UserListsRepository } from '@/models/_.js';
 import type { Packed } from '@/misc/json-schema.js';
 import { RoleService } from '@/core/RoleService.js';
 import { NoteEntityService } from '@/core/entities/NoteEntityService.js';
-import { NoteStreamingHidingService } from '../NoteStreamingHidingService.js';
 import { DI } from '@/di-symbols.js';
 import { bindThis } from '@/decorators.js';
+import Logger from '@/logger.js';
 import { isRenotePacked, isQuotePacked } from '@/misc/is-renote.js';
 import type { JsonObject } from '@/misc/json-value.js';
+import { NoteStreamingHidingService } from '../NoteStreamingHidingService.js';
 import Channel, { type ChannelRequest } from '../channel.js';
-import { REQUEST } from '@nestjs/core';
+
+const logger = new Logger('stream').createSubLogger('userList');
 
 @Injectable({ scope: Scope.TRANSIENT })
 export class UserListChannel extends Channel {
@@ -23,7 +26,8 @@ export class UserListChannel extends Channel {
 	public static requireCredential = false as const;
 	private listId: string;
 	private membershipsMap: Record<string, Pick<MiUserListMembership, 'withReplies'> | undefined> = {};
-	private listUsersClock: NodeJS.Timeout;
+	private listUsersClock?: NodeJS.Timeout;
+	private refreshing = false;
 	private withFiles: boolean;
 	private withRenotes: boolean;
 	private minimize: boolean;
@@ -43,13 +47,11 @@ export class UserListChannel extends Channel {
 		private noteStreamingHidingService: NoteStreamingHidingService,
 	) {
 		super(request);
-		//this.updateListUsers = this.updateListUsers.bind(this);
-		//this.onNote = this.onNote.bind(this);
 	}
 
 	@bindThis
 	public async init(params: JsonObject): Promise<boolean> {
-		if (typeof params.listId !== 'string') return false;
+		if (!this.user || typeof params.listId !== 'string') return false;
 		this.listId = params.listId;
 		this.withFiles = !!(params.withFiles ?? false);
 		this.withRenotes = !!(params.withRenotes ?? true);
@@ -59,7 +61,7 @@ export class UserListChannel extends Channel {
 		const listExist = await this.userListsRepository.exists({
 			where: {
 				id: this.listId,
-				userId: this.user!.id,
+				userId: this.user.id,
 			},
 		});
 		if (!listExist) return false;
@@ -69,34 +71,46 @@ export class UserListChannel extends Channel {
 
 		this.subscriber.on('notesStream', this.onNote);
 
-		this.updateListUsers();
 		this.listUsersClock = setInterval(this.updateListUsers, 5000);
+		void this.updateListUsers();
 
 		return true;
 	}
 
 	@bindThis
 	private async updateListUsers() {
-		const memberships = await this.userListMembershipsRepository.find({
-			where: {
-				userListId: this.listId,
-			},
-			select: { userId: true },
-		});
+		const clock = this.listUsersClock;
+		if (this.refreshing || clock === undefined) return;
+		this.refreshing = true;
+		try {
+			const memberships = await this.userListMembershipsRepository.find({
+				where: {
+					userListId: this.listId,
+				},
+				select: { userId: true, withReplies: true },
+			});
+			if (this.listUsersClock !== clock) return;
 
-		const membershipsMap: Record<string, Pick<MiUserListMembership, 'withReplies'> | undefined> = {};
-		for (const membership of memberships) {
-			membershipsMap[membership.userId] = {
-				withReplies: membership.withReplies,
-			};
+			const membershipsMap: typeof this.membershipsMap = {};
+			for (const membership of memberships) {
+				membershipsMap[membership.userId] = {
+					withReplies: membership.withReplies,
+				};
+			}
+			this.membershipsMap = membershipsMap;
+		} catch (error) {
+			logger.warn({ message: 'Failed to refresh user list memberships', error });
+		} finally {
+			this.refreshing = false;
 		}
-		this.membershipsMap = membershipsMap;
 	}
 
 	@bindThis
 	private async onNote(sourceNote: Packed<'Note'>) {
 		let note = sourceNote;
-		const isMe = this.user!.id === note.userId;
+		if (!this.user) return;
+		const userId = this.user.id;
+		const isMe = userId === note.userId;
 
 		// ファイルを含まない投稿は除外
 		if (this.withFiles && (note.fileIds == null || note.fileIds.length === 0)) return;
@@ -112,10 +126,10 @@ export class UserListChannel extends Channel {
 				// 自分のフォローしていないユーザーの visibility: followers な投稿への返信は弾く
 				if (reply.visibility === 'followers' && !Object.hasOwn(this.following, reply.userId)) return;
 				// 自分の見ることができないユーザーの visibility: specified な投稿への返信は弾く
-				if (reply.visibility === 'specified' && !reply.visibleUserIds!.includes(this.user!.id)) return;
+				if (reply.visibility === 'specified' && !reply.visibleUserIds?.includes(userId)) return;
 			} else {
 				// 「チャンネル接続主への返信」でもなければ、「チャンネル接続主が行った返信」でもなければ、「投稿者の投稿者自身への返信」でもない場合
-				if (reply.userId !== this.user!.id && !isMe && reply.userId !== note.userId) return;
+				if (reply.userId !== userId && !isMe && reply.userId !== note.userId) return;
 			}
 		}
 
@@ -129,17 +143,17 @@ export class UserListChannel extends Channel {
 			}
 		}
 
-		if (!(await this.noteEntityService.isLanguageVisibleToMe(note, this.user?.id))) return;
+		if (!(await this.noteEntityService.isLanguageVisibleToMe(note, userId))) return;
 
 		if (this.isNoteMutedOrBlocked(note)) return;
 
-		const filtered = await this.noteStreamingHidingService.filter(note, this.user?.id ?? null, this.following);
+		const filtered = await this.noteStreamingHidingService.filter(note, userId, this.following);
 		if (!filtered) return;
 		note = filtered;
 
-		if (this.user && isRenotePacked(note) && !isQuotePacked(note)) {
+		if (isRenotePacked(note) && !isQuotePacked(note)) {
 			if (note.renote && Object.keys(note.renote.reactions).length > 0) {
-				const myRenoteReaction = await this.noteEntityService.populateMyReaction(note.renote, this.user.id);
+				const myRenoteReaction = await this.noteEntityService.populateMyReaction(note.renote, userId);
 				note = { ...note, renote: { ...note.renote, myReaction: myRenoteReaction } };
 			}
 		}
@@ -166,5 +180,6 @@ export class UserListChannel extends Channel {
 		this.subscriber.off('notesStream', this.onNote);
 
 		clearInterval(this.listUsersClock);
+		this.listUsersClock = undefined;
 	}
 }

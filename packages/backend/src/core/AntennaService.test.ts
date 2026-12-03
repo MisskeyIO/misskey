@@ -252,6 +252,101 @@ describe('addNoteToAntennas', () => {
 		expect(getFullApAccount.mock.calls).toEqual([[author.username, author.host], [author.username, author.host]]);
 	});
 
+	test.each(['all', 'home', 'list', 'users', 'users_blacklist'] as const)('indexed %s antennas match the full scan for all filter flag combinations', async src => {
+		const antennas = Array.from({ length: 64 }, (_, flags) => antenna({
+			id: String(flags),
+			src,
+			localOnly: Boolean(flags & 1),
+			withFile: Boolean(flags & 2),
+			withReplies: Boolean(flags & 4),
+			excludeBots: Boolean(flags & 8),
+			excludeNotesInSensitiveChannel: Boolean(flags & 16),
+			caseSensitive: Boolean(flags & 32),
+			users: ['@aLiCe', 'ALICE@local.example', 'Alice@REMOTE.example'],
+			userListId: 'member',
+			keywords: [['Hello', 'World'], ['Fallback']],
+			excludeKeywords: [['Do', 'Skip']],
+		}));
+		antennas.push(antenna({ id: 'empty', src }));
+		if (src === 'list') antennas.push(antenna({ id: 'non-member', src, userListId: 'other' }));
+		const { service, publishAntennaStream, fetch, exists } = setup(antennas);
+		fetch.mockResolvedValue({ [author.id]: { withReplies: false } });
+		exists.mockImplementation(async ({ where }) => where.userListId === 'member');
+
+		const posts = Array.from({ length: 32 }, (_, flags) => ({
+			user: { ...author, host: flags & 1 ? 'Remote.Example' : null, isBot: Boolean(flags & 2) },
+			post: note({
+				text: 'Hello',
+				cw: 'World',
+				replyId: flags & 4 ? 'parent' : null,
+				fileIds: flags & 8 ? ['file'] : [],
+				channel: flags & 16 ? { isSensitive: true } as MiNote['channel'] : null,
+			}),
+		}));
+		posts.push(
+			{ post: note({ text: 'hello world' }), user: author },
+			{ post: note({ text: 'Fallback Do', cw: 'Skip' }), user: author },
+			{ post: note({ text: 'Fallback Do', cw: 'skip' }), user: author },
+			{ post: note({ text: null, cw: null }), user: author },
+			{ post: note({ text: null, cw: 'Fallback', fileIds: undefined }), user: author },
+			{ post: note({ text: 'Fallback', visibility: 'followers' }), user: author },
+			{ post: note({ text: 'Fallback', visibility: 'followers', userId: 'stranger' }), user: { ...author, id: 'stranger' } },
+			{ post: note({ text: 'Fallback', visibility: 'specified', visibleUserIds: ['owner'] }), user: author },
+			{ post: note({ text: 'Fallback', visibility: 'specified', visibleUserIds: [] }), user: author },
+			{ post: note({ text: 'Fallback' }), user: { ...author, username: 'Bob' } },
+			{ post: note({ text: 'Fallback' }), user: { ...author, host: 'elsewhere.example' } },
+		);
+
+		for (const { post, user } of posts) {
+			const hits = await Promise.all(antennas.map(target => service.checkHitAntenna(target, post, user)));
+			const expected = antennas.filter((_, index) => hits[index]).map(target => target.id);
+			publishAntennaStream.mockClear();
+			await service.addNoteToAntennas(post, user);
+			expect(publishAntennaStream.mock.calls.map(([id]) => id)).toEqual(expected);
+		}
+	});
+
+	test('visits only matching account and compatible flag buckets', async () => {
+		const direct = antenna({ id: 'matching-account', src: 'users', users: ['Alice@remote.example'] });
+		const general = antenna({ id: 'general' });
+		const { service } = setup([
+			antenna({ id: 'other-account', src: 'users', users: ['Bob@remote.example'] }),
+			antenna({ id: 'local', src: 'home', localOnly: true }),
+			antenna({ id: 'attachment', src: 'users_blacklist', withFile: true }),
+			antenna({ id: 'no-replies', src: 'list', userListId: 'list', withReplies: false }),
+			direct,
+			general,
+		]);
+		const match = vi.spyOn(service as unknown as { checkHitAntennaSync(antenna: MiAntenna): boolean }, 'checkHitAntennaSync');
+		await service.addNoteToAntennas(note({ replyId: 'parent' }), { ...author, host: 'remote.example' });
+		expect(match.mock.calls.map(([target]) => target)).toEqual([direct, general]);
+	});
+
+	test('cold services ignore event data and load and replay changes once when first used', async () => {
+		const { service, publish, findBy, getFullApAccount } = setup();
+		const initial = antenna({ id: 'initial', src: 'users', users: ['@Alice'] });
+		publish('antennaCreated', initial);
+		publish('antennaUpdated', initial);
+		publish('antennaDeleted', initial);
+		expect(findBy).not.toHaveBeenCalled();
+		expect(getFullApAccount).not.toHaveBeenCalled();
+
+		const pendingSnapshot = Promise.withResolvers<MiAntenna[]>();
+		findBy.mockReturnValueOnce(pendingSnapshot.promise);
+		const first = service.getAntennas();
+		const second = service.getAntennas();
+		const created = antenna({ id: 'created' });
+		const updated = { ...initial, name: 'updated' };
+		const deleted = antenna({ id: 'deleted' });
+		publish('antennaCreated', created);
+		publish('antennaUpdated', updated);
+		publish('antennaDeleted', deleted);
+		pendingSnapshot.resolve([initial, created, deleted]);
+		await expect(first).resolves.toEqual([updated, created]);
+		await expect(second).resolves.toEqual([updated, created]);
+		expect(findBy).toHaveBeenCalledOnce();
+	});
+
 	test('replaces compiled keywords and account lists through PubSub creation, updates and deletion', async () => {
 		const { service, publish, push } = setup();
 		const add = async (text: string, host: string | null = null) => {
@@ -281,8 +376,15 @@ describe('addNoteToAntennas', () => {
 		expect(await add('hello', 'remote.example')).toEqual([]);
 		expect(await add('World')).toEqual([]);
 
+		publish('antennaUpdated', { ...created, src: 'all', withFile: true });
+		expect(await add('hello')).toEqual([]);
+		await service.addNoteToAntennas(note({ text: 'hello', fileIds: ['attachment'] }), author);
+		expect(push.mock.calls.map(([timeline]) => timeline)).toEqual(['antennaTimeline:antenna']);
+
 		publish('antennaDeleted', created);
-		expect(await add('World', 'remote.example')).toEqual([]);
+		push.mockClear();
+		await service.addNoteToAntennas(note({ text: 'hello', fileIds: ['attachment'] }), author);
+		expect(push).not.toHaveBeenCalled();
 
 		publish('antennaUpdated', created);
 		expect(await add('hello')).toEqual(['antennaTimeline:antenna']);

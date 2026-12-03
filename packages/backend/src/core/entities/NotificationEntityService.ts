@@ -274,7 +274,8 @@ export class NotificationEntityService implements OnModuleInit {
 		const followRequestNotifications = validNotifications.filter((x): x is FilterUnionByProperty<T, 'type', 'receiveFollowRequest'> => x.type === 'receiveFollowRequest');
 		if (followRequestNotifications.length > 0) {
 			const reqs = await this.followRequestsRepository.find({
-				where: { followerId: In(followRequestNotifications.map(x => x.notifierId)) },
+				select: { followerId: true },
+				where: { followeeId: meId, followerId: In([...new Set(followRequestNotifications.map(x => x.notifierId))]) },
 			});
 			const requestFollowerIds = new Set(reqs.map(r => r.followerId));
 			validNotifications = validNotifications.filter(x => x.type !== 'receiveFollowRequest' || requestFollowerIds.has(x.notifierId));

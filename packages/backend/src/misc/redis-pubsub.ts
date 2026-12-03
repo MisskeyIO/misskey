@@ -16,6 +16,9 @@ export type RedisPubSubMessage = {
 type RedisMessages = EventEmitter<{ message: [RedisPubSubMessage] }>;
 const streamingSubscriptions = new WeakMap<Redis, Promise<void>>();
 const redisMessages = new WeakMap<Redis, RedisMessages>();
+type ChannelInterest = (channel: string) => boolean;
+const streamingInterests = new WeakMap<Redis, { host: string; predicates: Set<ChannelInterest> }>();
+const streamingPrefix = /^\{"channel":"([A-Za-z0-9:_-]{1,128})","message":/;
 const logger = new Logger('redis-pubsub');
 
 export function getInternalPubSubChannel(host: string): string {
@@ -35,13 +38,43 @@ export function ensureStreamingPubSubSubscribed(redis: Redis, host: string): Pro
 	return subscription;
 }
 
+// Consumers of streaming events register their interests; other bus consumers handle internal events.
+export function registerStreamingPubSubInterest(redis: Redis, host: string, hasListener: ChannelInterest): () => void {
+	let interests = streamingInterests.get(redis);
+	if (!interests) {
+		interests = { host, predicates: new Set() };
+		streamingInterests.set(redis, interests);
+	}
+	const { predicates } = interests;
+	predicates.add(hasListener);
+	return () => {
+		if (predicates.delete(hasListener) && predicates.size === 0) streamingInterests.delete(redis);
+	};
+}
+
 export function getRedisPubSubMessages(redis: Redis): RedisMessages {
 	const existing = redisMessages.get(redis);
 	if (existing) return existing;
 
 	const messages = new EventEmitter<{ message: [RedisPubSubMessage] }>().setMaxListeners(32);
 	redisMessages.set(redis, messages);
-	const rawHandler = (_channel: string, data: string) => {
+	const rawHandler = (topic: string, data: string) => {
+		const interests = streamingInterests.get(redis);
+		if (interests?.host === topic) {
+			const prefix = streamingPrefix.exec(data);
+			if (prefix && prefix[1] !== 'internal' && prefix[1] !== 'broadcast') {
+				const [, channel] = prefix;
+				let interested = false;
+				for (const hasListener of interests.predicates) {
+					if (!hasListener(channel)) continue;
+					interested = true;
+					break;
+				}
+				// JSON.parse uses the last occurrence of a key. A later literal or escaped
+				// channel key can change routing, so leave those envelopes to JSON.parse.
+				if (!interested && !data.includes('"channel"', prefix[0].length) && !data.includes('\\u', prefix[0].length)) return;
+			}
+		}
 		runWithoutActiveSpan(() => {
 			let parsed: RedisPubSubMessage | null;
 			try {

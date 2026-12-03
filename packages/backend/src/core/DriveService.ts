@@ -65,6 +65,8 @@ type AddFileArgs = {
 	url?: string | null;
 	/** URL of source (リモートインスタンスのURLからアップロードされた場合の元URL) */
 	uri?: string | null;
+	/** BlurHash supplied by a federated attachment */
+	remoteBlurhash?: string;
 	/** Mark file as sensitive */
 	sensitive?: boolean | null;
 	/** Extension to force */
@@ -79,6 +81,7 @@ type UploadFromUrlArgs = {
 	user: { id: MiUser['id']; host: MiUser['host'] } | null;
 	folderId?: MiDriveFolder['id'] | null;
 	uri?: string | null;
+	remoteBlurhash?: string;
 	sensitive?: boolean;
 	force?: boolean;
 	isLink?: boolean;
@@ -95,6 +98,7 @@ export class DriveService {
 	private registerLogger: Logger;
 	private downloaderLogger: Logger;
 	private deleteLogger: Logger;
+	private readonly pendingRemoteLinks = new Map<string, Promise<MiDriveFile>>();
 
 	constructor(
 		@Inject(DI.config)
@@ -459,6 +463,7 @@ export class DriveService {
 		isLink = false,
 		url = null,
 		uri = null,
+		remoteBlurhash,
 		sensitive = null,
 		requestIp = null,
 		requestHeaders = null,
@@ -499,6 +504,7 @@ export class DriveService {
 		const info = await this.fileInfoService.getFileInfo(path, {
 			fileName: name,
 			precomputedMd5: md5,
+			precomputedBlurhash: isLink && user?.host != null ? remoteBlurhash : undefined,
 			skipSensitiveDetection: skipNsfwCheck,
 			sensitiveThreshold: // 感度が高いほどしきい値は低くすることになる
 				instance.sensitiveMediaDetectionSensitivity === 'veryHigh' ? 0.1 :
@@ -893,11 +899,32 @@ export class DriveService {
 	}
 
 	@bindThis
-	public async uploadFromUrl({
+	public async uploadFromUrl(args: UploadFromUrlArgs): Promise<MiDriveFile> {
+		const { user, url, uri, isLink, force, folderId, requestIp, requestHeaders, sensitive, comment, remoteBlurhash } = args;
+		if (user?.host == null || !isLink || force || uri !== url || folderId != null || requestIp != null || requestHeaders != null) {
+			return this.downloadAndAddFile(args);
+		}
+
+		// Remote URLs can change in place, so only share work while the upload is pending.
+		const key = JSON.stringify([user.id, url, sensitive ?? false, comment ?? null, remoteBlurhash ?? null]);
+		const pending = this.pendingRemoteLinks.get(key);
+		if (pending) return pending;
+
+		const upload = this.downloadAndAddFile(args);
+		this.pendingRemoteLinks.set(key, upload);
+		try {
+			return await upload;
+		} finally {
+			this.pendingRemoteLinks.delete(key);
+		}
+	}
+
+	private async downloadAndAddFile({
 		url,
 		user,
 		folderId = null,
 		uri = null,
+		remoteBlurhash,
 		sensitive = false,
 		force = false,
 		isLink = false,
@@ -918,7 +945,7 @@ export class DriveService {
 				comment = null;
 			}
 
-			const driveFile = await this.addFile({ user, path, name, comment, folderId, force, isLink, url, uri, sensitive, requestIp, requestHeaders });
+			const driveFile = await this.addFile({ user, path, name, comment, folderId, force, isLink, url, uri, remoteBlurhash, sensitive, requestIp, requestHeaders });
 			this.downloaderLogger.succ(`Got: ${driveFile.id}`);
 			return driveFile!;
 		} catch (err) {

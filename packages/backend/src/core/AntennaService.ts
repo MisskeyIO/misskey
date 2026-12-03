@@ -40,11 +40,27 @@ type AntennaNoteMatchContext = {
 	noteTextLower?: string;
 };
 
+const AntennaFilter = {
+	LocalOnly: 1,
+	WithFile: 2,
+	WithoutReplies: 4,
+} as const;
+
+function getAntennaFilter(antenna: MiAntenna): number {
+	return (antenna.localOnly ? AntennaFilter.LocalOnly : 0)
+		| (antenna.withFile ? AntennaFilter.WithFile : 0)
+		| (antenna.withReplies ? 0 : AntennaFilter.WithoutReplies);
+}
+
 @Injectable()
 export class AntennaService implements OnApplicationShutdown {
 	private antennasFetched: boolean;
 	private antennas: MiAntenna[];
-	private readonly antennaMatchSettings = new WeakMap<MiAntenna, AntennaMatchSettings>();
+	private loadingAntennas?: Promise<void>;
+	private readonly antennaMatchSettings = new WeakMap<MiAntenna, AntennaMatchSettings & { order: number }>();
+	private readonly antennasByAccount = new Map<string, Set<MiAntenna>>();
+	private readonly antennasByFilter = new Map<number, Set<MiAntenna>>();
+	private nextAntennaOrder = 0;
 
 	constructor(
 		@Inject(DI.redisForTimelines)
@@ -73,48 +89,96 @@ export class AntennaService implements OnApplicationShutdown {
 
 	@bindThis
 	private onRedisMessage(obj: RedisPubSubMessage): void {
-		if (obj.channel === 'internal') {
-			const { type, body } = obj.message as GlobalEvents['internal']['payload'];
-			switch (type) {
-				case 'antennaCreated':
-				case 'antennaUpdated': {
-					const antenna = { // TODO: このあたりのデシリアライズ処理は各modelファイル内に関数としてexportしたい
-						...body,
-						createdAt: new Date(body.createdAt),
-						lastUsedAt: new Date(body.lastUsedAt),
-						user: null, // joinなカラムは通常取ってこないので
-						userList: null, // joinなカラムは通常取ってこないので
-					};
-					this.antennaMatchSettings.set(antenna, this.compileMatchSettings(antenna));
-					const idx = type === 'antennaUpdated' ? this.antennas.findIndex(a => a.id === body.id) : -1;
-					if (idx >= 0) {
-						this.antennas[idx] = antenna;
-					} else {
-						// サーバ起動時にactiveじゃなかった場合、リストに持っていないので追加する必要あり
-						this.antennas.push(antenna);
-					}
-					break;
+		if (!this.antennasFetched) return;
+		if (obj.channel !== 'internal') return;
+
+		const { type, body } = obj.message as GlobalEvents['internal']['payload'];
+		switch (type) {
+			case 'antennaCreated':
+			case 'antennaUpdated': {
+				const antenna = { // TODO: このあたりのデシリアライズ処理は各modelファイル内に関数としてexportしたい
+					...body,
+					createdAt: new Date(body.createdAt),
+					lastUsedAt: new Date(body.lastUsedAt),
+					user: null, // joinなカラムは通常取ってこないので
+					userList: null, // joinなカラムは通常取ってこないので
+				};
+				const idx = this.antennas.findIndex(a => a.id === body.id);
+				const previous = this.antennas[idx];
+				this.indexAntenna(antenna, previous && this.antennaMatchSettings.get(previous)?.order);
+				if (previous) {
+					this.unindexAntenna(previous);
+					this.antennas[idx] = antenna;
+				} else {
+					// An update can activate an antenna that was absent from the database snapshot.
+					this.antennas.push(antenna);
 				}
-				case 'antennaDeleted':
-					this.antennas = this.antennas.filter(a => a.id !== body.id);
-					break;
-				default:
-					break;
+				break;
 			}
+			case 'antennaDeleted': {
+				const idx = this.antennas.findIndex(a => a.id === body.id);
+				if (idx < 0) break;
+				this.unindexAntenna(this.antennas[idx]);
+				this.antennas = this.antennas.filter(a => a.id !== body.id);
+				break;
+			}
+		}
+	}
+
+	private indexAntenna(antenna: MiAntenna, order = this.nextAntennaOrder++): void {
+		const settings = this.compileMatchSettings(antenna);
+		this.antennaMatchSettings.set(antenna, { ...settings, order });
+		if (antenna.src === 'users') {
+			for (const acct of settings.userAcctsSet!) this.addToBucket(this.antennasByAccount, acct, antenna);
+		} else {
+			this.addToBucket(this.antennasByFilter, getAntennaFilter(antenna), antenna);
+		}
+	}
+
+	private addToBucket<K>(index: Map<K, Set<MiAntenna>>, key: K, antenna: MiAntenna): void {
+		let bucket = index.get(key);
+		if (!bucket) {
+			bucket = new Set();
+			index.set(key, bucket);
+		}
+		bucket.add(antenna);
+	}
+
+	private unindexAntenna(antenna: MiAntenna): void {
+		if (antenna.src === 'users') {
+			for (const acct of this.antennaMatchSettings.get(antenna)!.userAcctsSet!) {
+				const bucket = this.antennasByAccount.get(acct)!;
+				bucket.delete(antenna);
+				if (bucket.size === 0) this.antennasByAccount.delete(acct);
+			}
+		} else {
+			this.antennasByFilter.get(getAntennaFilter(antenna))?.delete(antenna);
+		}
+	}
+
+	private *getCandidates(note: MiNote, noteUser: AntennaNoteUser, account: string): Iterable<MiAntenna> {
+		const indexedUsers = this.antennasByAccount.get(account);
+		if (indexedUsers) yield* indexedUsers;
+
+		const excludedFilters = (noteUser.host != null ? AntennaFilter.LocalOnly : 0)
+			| (note.fileIds?.length === 0 ? AntennaFilter.WithFile : 0)
+			| (note.replyId != null ? AntennaFilter.WithoutReplies : 0);
+		for (const [filter, antennas] of this.antennasByFilter) {
+			if ((filter & excludedFilters) === 0) yield* antennas;
 		}
 	}
 
 	@bindThis
 	public async addNoteToAntennas(note: MiNote, noteUser: AntennaNoteUser): Promise<void> {
-		const antennas = await this.getAntennas();
+		await this.getAntennas();
 		const context = this.getNoteMatchContext(note, noteUser);
-		const candidates: (MiAntenna | null)[] = [];
+		const candidates: ({ antenna: MiAntenna; order: number } | null)[] = [];
 		const pendingChecks: Promise<void>[] = [];
-		for (const antenna of antennas) {
-			const settings = this.antennaMatchSettings.get(antenna) ?? this.compileMatchSettings(antenna);
+		for (const antenna of this.getCandidates(note, noteUser, context.noteFullApAccountLower)) {
+			const settings = this.antennaMatchSettings.get(antenna)!;
 			if (!this.checkHitAntennaSync(antenna, note, noteUser, settings, context)) continue;
 
-			const index = candidates.push(antenna) - 1;
+			const index = candidates.push({ antenna, order: settings.order }) - 1;
 			if (note.visibility === 'followers' || antenna.src === 'list') {
 				pendingChecks.push(this.checkHitAntennaAsync(antenna, note).then(hit => {
 					if (!hit) candidates[index] = null;
@@ -123,7 +187,10 @@ export class AntennaService implements OnApplicationShutdown {
 		}
 		if (pendingChecks.length > 0) await Promise.all(pendingChecks);
 
-		const matchedAntennas = candidates.filter(antenna => antenna !== null);
+		// Restore antenna order across buckets before publishing.
+		const matchedAntennas = candidates.filter(candidate => candidate !== null)
+			.sort((a, b) => a.order - b.order)
+			.map(({ antenna }) => antenna);
 		if (matchedAntennas.length === 0) return;
 
 		const redisPipeline = this.redisForTimelines.pipeline();
@@ -239,17 +306,37 @@ export class AntennaService implements OnApplicationShutdown {
 	@bindThis
 	public async getAntennas() {
 		if (!this.antennasFetched) {
-			const antennas = await this.antennasRepository.findBy({
-				isActive: true,
-			});
-			for (const antenna of antennas) {
-				this.antennaMatchSettings.set(antenna, this.compileMatchSettings(antenna));
-			}
+			this.loadingAntennas ??= this.loadAntennas().finally(() => { this.loadingAntennas = undefined; });
+			await this.loadingAntennas;
+		}
+		return this.antennas;
+	}
+
+	private async loadAntennas(): Promise<void> {
+		const messages = getRedisPubSubMessages(this.redisForSub);
+		const pending: RedisPubSubMessage[] = [];
+		const buffer = (obj: RedisPubSubMessage) => {
+			if (obj.channel !== 'internal') return;
+			const { type } = obj.message;
+			if (type === 'antennaCreated' || type === 'antennaUpdated' || type === 'antennaDeleted') pending.push(obj);
+		};
+		// Replay changes received while fetching the initial snapshot.
+		messages.on('message', buffer);
+		try {
+			const antennas = await this.antennasRepository.findBy({ isActive: true });
+			for (const antenna of antennas) this.indexAntenna(antenna);
 			this.antennas = antennas;
 			this.antennasFetched = true;
+			for (const obj of pending) this.onRedisMessage(obj);
+		} catch (error) {
+			this.antennas = [];
+			this.antennasFetched = false;
+			this.antennasByAccount.clear();
+			this.antennasByFilter.clear();
+			throw error;
+		} finally {
+			messages.off('message', buffer);
 		}
-
-		return this.antennas;
 	}
 
 	@bindThis

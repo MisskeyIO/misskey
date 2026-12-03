@@ -10,7 +10,6 @@ import { Inject, Injectable } from '@nestjs/common';
 import ms from 'ms';
 import { In, IsNull } from 'typeorm';
 import fastifyStatic from '@fastify/static';
-import fastifyProxy from '@fastify/http-proxy';
 import vary from 'vary';
 import fastifyCookie from '@fastify/cookie';
 import { loadSharp } from '@/misc/lazy-runtime-libraries.js';
@@ -226,7 +225,7 @@ export class ClientServerService {
 	}
 
 	@bindThis
-	public createServer(fastify: FastifyInstance, options: FastifyPluginOptions, done: (err?: Error) => void) {
+	public async createServer(fastify: FastifyInstance, _options: FastifyPluginOptions) {
 		const configUrl = new URL(this.config.url);
 
 		fastify.register(fastifyCookie, {});
@@ -348,6 +347,7 @@ export class ClientServerService {
 			console.log('[ClientServerService] Proxying to Vite dev server.');
 			const urlOriginWithoutPort = configUrl.origin.replace(/:\d+$/, '');
 
+			const { default: fastifyProxy } = await import('@fastify/http-proxy');
 			const port = (process.env.VITE_PORT ?? '5173');
 			fastify.register(fastifyProxy, {
 				upstream: urlOriginWithoutPort + ':' + port,
@@ -1073,7 +1073,5 @@ export class ClientServerService {
 				id: errId,
 			}));
 		});
-
-		done();
 	}
 }

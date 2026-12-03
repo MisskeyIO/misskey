@@ -375,12 +375,17 @@ export class NoteEntityService implements OnModuleInit {
 	}
 
 	@bindThis
-	private async extractNoteDimension(note: MiNote | MiNoteWithDimension): Promise<number | undefined> {
+	private async extractNoteDimension(
+		note: MiNote | MiNoteWithDimension,
+		noteDimensions?: ReadonlyMap<MiNote['id'], number | null | undefined>,
+	): Promise<number | undefined> {
 		if (typeof (note as MiNoteWithDimension).dimension === 'number') {
 			return (note as MiNoteWithDimension).dimension;
 		}
 
-		const cachedDimension = await this.cacheService.noteDimensionCache.get(note.id);
+		const cachedDimension = noteDimensions?.has(note.id)
+			? noteDimensions.get(note.id)
+			: await this.cacheService.noteDimensionCache.get(note.id);
 		if (typeof cachedDimension === 'number') return cachedDimension;
 
 		return undefined;
@@ -391,6 +396,7 @@ export class NoteEntityService implements OnModuleInit {
 		note: MiNote | MiNoteWithDimension,
 		viewerDimension: number | null,
 		viewerId: MiUser['id'] | null,
+		noteDimensions?: ReadonlyMap<MiNote['id'], number | null | undefined>,
 	): Promise<boolean> {
 		if (viewerDimension == null) return true;
 
@@ -407,13 +413,13 @@ export class NoteEntityService implements OnModuleInit {
 			return viewerDimension === targetDimension;
 		};
 
-		const dimension = await this.extractNoteDimension(note);
+		const dimension = await this.extractNoteDimension(note, noteDimensions);
 		if (isVisible(typeof dimension === 'number' ? dimension : 0)) return true;
 
 		if (note.renoteId != null && note.renote == null) return true;
 
 		if (note.renote) {
-			const renoteDimension = await this.extractNoteDimension(note.renote);
+			const renoteDimension = await this.extractNoteDimension(note.renote, noteDimensions);
 			if (isVisible(typeof renoteDimension === 'number' ? renoteDimension : 0)) return true;
 		}
 
@@ -436,6 +442,7 @@ export class NoteEntityService implements OnModuleInit {
 				packedFiles: Map<MiNote['fileIds'][number], Packed<'DriveFile'> | null>;
 				packedUsers: Map<MiUser['id'], Packed<'UserLite'>>;
 				prefetchedEmojiNotes?: ReadonlySet<MiNote>;
+				noteDimensions?: ReadonlyMap<MiNote['id'], number | null | undefined>;
 			};
 		},
 	): Promise<Packed<'Note'>> {
@@ -454,7 +461,7 @@ export class NoteEntityService implements OnModuleInit {
 
 		if (opts?.viewerDimension != null) {
 			const viewerDimension = normalizeDimension(opts.viewerDimension, this.meta.dimensions ?? 1);
-			if (!(await this.shouldDeliverByDimensionPreview(note, viewerDimension, meId))) {
+			if (!(await this.shouldDeliverByDimensionPreview(note, viewerDimension, meId, opts._hint_?.noteDimensions))) {
 				throw new IdentifiableError('b74b13d0-49ee-4eac-a75a-48247c16d17a', 'Note is not visible in this dimension.');
 			}
 		}
@@ -482,7 +489,7 @@ export class NoteEntityService implements OnModuleInit {
 				: await this.channelsRepository.findOneBy({ id: note.channelId })
 			: null;
 
-		const dimension = await this.extractNoteDimension(note);
+		const dimension = await this.extractNoteDimension(note, opts._hint_?.noteDimensions);
 
 		const reactionEmojiNames = Object.keys(reactions)
 			.filter(x => x.startsWith(':') && x.includes('@') && !x.includes('@.')) // リモートカスタム絵文字のみ
@@ -675,6 +682,18 @@ export class NoteEntityService implements OnModuleInit {
 		const packedUsers = await this.userEntityService.packMany([...users.values()], me)
 			.then(users => new Map(users.map(u => [u.id, u])));
 
+		const dimensionIds = new Set<MiNote['id']>();
+		for (const note of notesWithRelations) {
+			if (typeof (note as MiNoteWithDimension).dimension !== 'number') dimensionIds.add(note.id);
+			if (note.renote === undefined && note.renoteId != null) dimensionIds.add(note.renoteId);
+		}
+		let noteDimensions: ReadonlyMap<MiNote['id'], number | null | undefined> | undefined;
+		try {
+			noteDimensions = await this.cacheService.noteDimensionCache.getMany([...dimensionIds]);
+		} catch {
+			// Keep per-note failure handling when the batch read or decoding fails.
+		}
+
 		const packed = (await Promise.allSettled(notes.map(n => this.pack(n, me, {
 			...options,
 			skipHide: true,
@@ -684,6 +703,7 @@ export class NoteEntityService implements OnModuleInit {
 				packedFiles,
 				packedUsers,
 				prefetchedEmojiNotes,
+				noteDimensions,
 			},
 		}))))
 			.filter(result => result.status === 'fulfilled')

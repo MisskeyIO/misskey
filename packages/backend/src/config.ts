@@ -24,7 +24,9 @@ export type RedisOptionsSource = Partial<RedisOptions> & {
 };
 
 type SentryBackendConfig = {
-	options: Partial<Sentry.NodeOptions>;
+	options: Omit<Partial<Sentry.NodeOptions>, 'tracesSampleRate'> & {
+		tracesSampleRate?: number | null;
+	};
 	enableNodeProfiling: boolean;
 	disabledIntegrations?: string[];
 };

@@ -15,7 +15,7 @@ import type { MiAccessToken } from '@/models/_.js';
 import { bindThis } from '@/decorators.js';
 import { MiLocalUser } from '@/models/User.js';
 import { UserService } from '@/core/UserService.js';
-import { ensureStreamingPubSubSubscribed, getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
+import { ensureStreamingPubSubSubscribed, getRedisPubSubMessages, registerStreamingPubSubInterest, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
 import { AuthenticateService, AuthenticationError } from './AuthenticateService.js';
 import MainStreamConnection, { ConnectionRequest, MAX_SEND_BUFFER_BYTES } from './stream/Connection.js';
 import type * as http from 'node:http';
@@ -186,6 +186,7 @@ export class StreamingApiServerService {
 			const snapshot = [...subscribers];
 			for (const subscriber of snapshot) subscriber.emit(channel, message);
 		};
+		const unregisterInterest = this.config && registerStreamingPubSubInterest(this.redisForSub, this.config.host, channel => subscribersByChannel.has(channel));
 		messages.on('message', onMessage);
 
 		wss.on('connection', async (connection: WebSocket.WebSocket, _request: http.IncomingMessage, ctx: {
@@ -309,6 +310,7 @@ export class StreamingApiServerService {
 			clearInterval(cleanConnectionsIntervalId);
 			server.off('upgrade', onUpgrade);
 			messages.off('message', onMessage);
+			unregisterInterest?.();
 			for (const socket of pendingSockets) socket.destroy();
 			pendingSockets.clear();
 			const shutdownTimer = setTimeout(() => {

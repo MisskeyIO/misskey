@@ -5,6 +5,7 @@
 
 import { Inject, Injectable } from '@nestjs/common';
 import * as Redis from 'ioredis';
+import { getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
 import { MiAbuseReportResolver, MiAbuseUserReport, MiUser, type WebhooksRepository } from '@/models/_.js';
 import { MiWebhook, WebhookEventTypes } from '@/models/Webhook.js';
 import { DI } from '@/di-symbols.js';
@@ -47,7 +48,7 @@ export class UserWebhookService implements OnApplicationShutdown {
 		private webhooksRepository: WebhooksRepository,
 		private queueService: QueueService,
 	) {
-		this.redisForSub.on('message', this.onMessage);
+		getRedisPubSubMessages(this.redisForSub).on('message', this.onMessage);
 	}
 
 	@bindThis
@@ -107,8 +108,7 @@ export class UserWebhookService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	private async onMessage(_: string, data: string): Promise<void> {
-		const obj = JSON.parse(data);
+	private onMessage(obj: RedisPubSubMessage): void {
 		if (obj.channel !== 'internal') {
 			return;
 		}
@@ -163,11 +163,11 @@ export class UserWebhookService implements OnApplicationShutdown {
 
 	@bindThis
 	public dispose(): void {
-		this.redisForSub.off('message', this.onMessage);
+		getRedisPubSubMessages(this.redisForSub).off('message', this.onMessage);
 	}
 
 	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
+	public onApplicationShutdown(_signal?: string | undefined): void {
 		this.dispose();
 	}
 }

@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
 
 import { bindThis } from '@/decorators.js';
+import { ChartLoggerService } from './ChartLoggerService.js';
 import FederationChart from './charts/federation.js';
 import NotesChart from './charts/notes.js';
 import UsersChart from './charts/users.js';
@@ -25,58 +26,65 @@ export class ChartManagementService implements OnApplicationShutdown {
 	private charts;
 	private saveIntervalId: NodeJS.Timeout;
 
+	// The dedicated deliver module provides only the charts it writes.
 	constructor(
-		private federationChart: FederationChart,
-		private notesChart: NotesChart,
-		private usersChart: UsersChart,
-		private activeUsersChart: ActiveUsersChart,
-		private instanceChart: InstanceChart,
-		private perUserNotesChart: PerUserNotesChart,
-		private perUserPvChart: PerUserPvChart,
-		private driveChart: DriveChart,
-		private perUserReactionsChart: PerUserReactionsChart,
-		private perUserFollowingChart: PerUserFollowingChart,
-		private perUserDriveChart: PerUserDriveChart,
-		private apRequestChart: ApRequestChart,
+		federationChart: FederationChart,
+		@Optional() @Inject(NotesChart) notesChart: NotesChart | undefined,
+		@Optional() @Inject(UsersChart) usersChart: UsersChart | undefined,
+		@Optional() @Inject(ActiveUsersChart) activeUsersChart: ActiveUsersChart | undefined,
+		instanceChart: InstanceChart,
+		@Optional() @Inject(PerUserNotesChart) perUserNotesChart: PerUserNotesChart | undefined,
+		@Optional() @Inject(PerUserPvChart) perUserPvChart: PerUserPvChart | undefined,
+		@Optional() @Inject(DriveChart) driveChart: DriveChart | undefined,
+		@Optional() @Inject(PerUserReactionsChart) perUserReactionsChart: PerUserReactionsChart | undefined,
+		@Optional() @Inject(PerUserFollowingChart) perUserFollowingChart: PerUserFollowingChart | undefined,
+		@Optional() @Inject(PerUserDriveChart) perUserDriveChart: PerUserDriveChart | undefined,
+		apRequestChart: ApRequestChart,
+		private chartLoggerService: ChartLoggerService,
 	) {
 		this.charts = [
-			this.federationChart,
-			this.notesChart,
-			this.usersChart,
-			this.activeUsersChart,
-			this.instanceChart,
-			this.perUserNotesChart,
-			this.perUserPvChart,
-			this.driveChart,
-			this.perUserReactionsChart,
-			this.perUserFollowingChart,
-			this.perUserDriveChart,
-			this.apRequestChart,
-		];
+			federationChart,
+			notesChart,
+			usersChart,
+			activeUsersChart,
+			instanceChart,
+			perUserNotesChart,
+			perUserPvChart,
+			driveChart,
+			perUserReactionsChart,
+			perUserFollowingChart,
+			perUserDriveChart,
+			apRequestChart,
+		].filter(chart => chart !== undefined);
+	}
+
+	@bindThis
+	private async saveCharts(): Promise<void> {
+		for (const chart of this.charts) {
+			try {
+				await chart.save();
+			} catch (error) {
+				this.chartLoggerService.logger.error(error instanceof Error ? error : String(error));
+			}
+		}
 	}
 
 	@bindThis
 	public async start() {
 		// 20分おきにメモリ情報をDBに書き込み
-		this.saveIntervalId = setInterval(async () => {
-			for (const chart of this.charts) {
-				await chart.save();
-			}
-		}, 1000 * 60 * 20);
+		this.saveIntervalId = setInterval(this.saveCharts, 1000 * 60 * 20);
 	}
 
 	@bindThis
 	public async dispose(): Promise<void> {
 		clearInterval(this.saveIntervalId);
 		if (process.env.NODE_ENV !== 'test') {
-			for (const chart of this.charts) {
-				await chart.save();
-			}
+			await this.saveCharts();
 		}
 	}
 
 	@bindThis
-	async onApplicationShutdown(signal: string): Promise<void> {
+	async onApplicationShutdown(_signal: string): Promise<void> {
 		await this.dispose();
 	}
 }

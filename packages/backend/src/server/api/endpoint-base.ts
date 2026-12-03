@@ -4,7 +4,7 @@
  */
 
 import * as fs from 'node:fs';
-import _Ajv from 'ajv';
+import _Ajv, { type ValidateFunction } from 'ajv';
 import type { Schema, SchemaType } from '@/misc/json-schema.js';
 import type { MiLocalUser } from '@/models/User.js';
 import type { MiAccessToken } from '@/models/AccessToken.js';
@@ -46,7 +46,7 @@ export abstract class Endpoint<T extends IEndpointMeta, Ps extends Schema> {
 	public exec: (params: any, user: T['requireCredential'] extends true ? MiLocalUser : MiLocalUser | null, token: MiAccessToken | null, file?: AttachmentFile, ip?: string | null, headers?: Record<string, string> | null) => Promise<any>;
 
 	constructor(meta: T, paramDef: Ps, cb: Executor<T, Ps>) {
-		const validate = ajv.compile(paramDef);
+		let validate: ValidateFunction | undefined;
 
 		this.exec = (params: any, user: T['requireCredential'] extends true ? MiLocalUser : MiLocalUser | null, token: MiAccessToken | null, file?: AttachmentFile, ip?: string | null, headers?: Record<string, string> | null) => {
 			let cleanup: undefined | (() => void) = undefined;
@@ -63,6 +63,7 @@ export abstract class Endpoint<T extends IEndpointMeta, Ps extends Schema> {
 				}));
 			}
 
+			validate ??= ajv.compile(paramDef);
 			const valid = validate(params);
 			if (!valid) {
 				if (file) cleanup!();

@@ -6,11 +6,8 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import { Inject, Injectable } from '@nestjs/common';
-import sharp from 'sharp';
-import type { Sharp } from 'sharp';
-import { sharpBmp } from '@misskey-dev/sharp-read-bmp';
 import { In, IsNull } from 'typeorm';
-import { DeleteObjectCommandInput, PutObjectCommandInput, NoSuchKey } from '@aws-sdk/client-s3';
+import { loadSharp, loadSharpBmp } from '@/misc/lazy-runtime-libraries.js';
 import { DI } from '@/di-symbols.js';
 import type { DriveFilesRepository, UsersRepository, DriveFoldersRepository, UserProfilesRepository, MiMeta } from '@/models/_.js';
 import type { Config } from '@/config.js';
@@ -46,6 +43,8 @@ import { ModerationLogService } from '@/core/ModerationLogService.js';
 import { LoggerService } from '@/core/LoggerService.js';
 import { NotificationService } from '@/core/NotificationService.js';
 import { UtilityService } from '@/core/UtilityService.js';
+import type { Sharp } from 'sharp';
+import type { DeleteObjectCommandInput } from '@aws-sdk/client-s3';
 
 type AddFileArgs = {
 	/** User who wish to add file */
@@ -66,6 +65,8 @@ type AddFileArgs = {
 	url?: string | null;
 	/** URL of source (リモートインスタンスのURLからアップロードされた場合の元URL) */
 	uri?: string | null;
+	/** BlurHash supplied by a federated attachment */
+	remoteBlurhash?: string;
 	/** Mark file as sensitive */
 	sensitive?: boolean | null;
 	/** Extension to force */
@@ -80,6 +81,7 @@ type UploadFromUrlArgs = {
 	user: { id: MiUser['id']; host: MiUser['host'] } | null;
 	folderId?: MiDriveFolder['id'] | null;
 	uri?: string | null;
+	remoteBlurhash?: string;
 	sensitive?: boolean;
 	force?: boolean;
 	isLink?: boolean;
@@ -96,6 +98,7 @@ export class DriveService {
 	private registerLogger: Logger;
 	private downloaderLogger: Logger;
 	private deleteLogger: Logger;
+	private readonly pendingRemoteLinks = new Map<string, Promise<MiDriveFile>>();
 
 	constructor(
 		@Inject(DI.config)
@@ -194,7 +197,7 @@ export class DriveService {
 			//#region Uploads
 			this.registerLogger.info(`uploading original: ${key}`);
 			const uploads = [
-				this.upload(key, fs.createReadStream(path), type, null, name),
+				this.upload(key, () => fs.createReadStream(path), type, null, name),
 			];
 
 			if (alts.webpublic) {
@@ -213,7 +216,11 @@ export class DriveService {
 				uploads.push(this.upload(thumbnailKey, alts.thumbnail.data, alts.thumbnail.type, alts.thumbnail.ext, `${name}.thumbnail`));
 			}
 
-			await Promise.all(uploads);
+			// Let every upload finish before the caller can remove the temporary file.
+			const results = await Promise.allSettled(uploads);
+			for (const result of results) {
+				if (result.status === 'rejected') throw result.reason;
+			}
 			//#endregion
 
 			file.url = url;
@@ -312,6 +319,7 @@ export class DriveService {
 		let isAnimated: boolean;
 
 		try {
+			const { sharpBmp } = await loadSharpBmp();
 			img = await sharpBmp(path, type);
 			const metadata = await img.metadata();
 			isAnimated = !!(metadata.pages && metadata.pages > 1);
@@ -360,6 +368,7 @@ export class DriveService {
 
 		try {
 			if (isAnimated) {
+				const sharp = await loadSharp();
 				thumbnail = await this.imageProcessingService.convertSharpToWebp(sharp(path, { animated: true }), 374, 317, { alphaQuality: 70 });
 			} else {
 				thumbnail = await this.imageProcessingService.convertSharpToWebp(img, 498, 422);
@@ -379,19 +388,24 @@ export class DriveService {
 	 * Upload to ObjectStorage
 	 */
 	@bindThis
-	private async upload(key: string, stream: fs.ReadStream | Buffer, type: string, ext?: string | null, filename?: string) {
+	private async upload(key: string, body: (() => fs.ReadStream) | Buffer, type: string, ext?: string | null, filename?: string) {
 		const fileType = type.split(';')[0];
 
-		if (fileType === 'image/apng') type = 'image/png';
-		if (!FILE_TYPE_BROWSERSAFE.includes(fileType)) type = 'application/octet-stream';
+		const contentType = !FILE_TYPE_BROWSERSAFE.includes(fileType) ? 'application/octet-stream' :
+			fileType === 'image/apng' ? 'image/png' : type;
 
+<<<<<<< HEAD
+		const params: Parameters<S3Service['upload']>[1] = {
+			Bucket: this.meta.objectStorageBucket ?? undefined,
+=======
 		const params = {
 			Bucket: this.config.s3?.bucket,
+>>>>>>> host
 			Key: key,
-			Body: stream,
-			ContentType: type,
+			Body: body,
+			ContentType: contentType,
 			CacheControl: 'max-age=31536000, immutable',
-		} as PutObjectCommandInput;
+		};
 
 		if (filename) params.ContentDisposition = contentDisposition(
 			'inline',
@@ -401,6 +415,15 @@ export class DriveService {
 		);
 		if (this.config.s3?.options?.setPublicRead) params.ACL = 'public-read';
 
+<<<<<<< HEAD
+		try {
+			const result = await this.s3Service.upload(this.meta, params);
+			this.registerLogger.debug(`Uploaded: ${result.Bucket ?? params.Bucket}/${result.Key ?? key} => ${result.Location}`);
+		} catch (err) {
+			this.registerLogger.error(`Upload Failed: key = ${key}, filename = ${filename}`, { error: err });
+			throw err;
+		}
+=======
 		await this.s3Service.upload(params)
 			.then(
 				result => {
@@ -415,6 +438,7 @@ export class DriveService {
 					this.registerLogger.error(`Upload Failed: key = ${key}, filename = ${filename}`, { error: err });
 				},
 			);
+>>>>>>> host
 	}
 
 	// Expire oldest file (without avatar or banner) of remote user
@@ -461,11 +485,32 @@ export class DriveService {
 		isLink = false,
 		url = null,
 		uri = null,
+		remoteBlurhash,
 		sensitive = null,
 		requestIp = null,
 		requestHeaders = null,
 		ext = null,
 	}: AddFileArgs): Promise<MiDriveFile> {
+		const md5 = user || force ? await this.fileInfoService.calcHash(path) : undefined;
+		if (user && !force) {
+			// Check if there is a file with the same hash
+			const matched = await this.driveFilesRepository.findOneBy({
+				md5,
+				userId: user.id,
+			});
+
+			if (matched) {
+				this.registerLogger.info(`file with same hash is found: ${matched.id}`);
+				if (sensitive && !matched.isSensitive) {
+					// The file is federated as sensitive for this time, but was federated as non-sensitive before.
+					// Therefore, update the file to sensitive.
+					await this.driveFilesRepository.update({ id: matched.id }, { isSensitive: true });
+					matched.isSensitive = true;
+				}
+				return matched;
+			}
+		}
+
 		let skipNsfwCheck = false;
 		const instance = this.meta;
 
@@ -480,6 +525,8 @@ export class DriveService {
 
 		const info = await this.fileInfoService.getFileInfo(path, {
 			fileName: name,
+			precomputedMd5: md5,
+			precomputedBlurhash: isLink && user?.host != null ? remoteBlurhash : undefined,
 			skipSensitiveDetection: skipNsfwCheck,
 			sensitiveThreshold: // 感度が高いほどしきい値は低くすることになる
 				instance.sensitiveMediaDetectionSensitivity === 'veryHigh' ? 0.1 :
@@ -504,25 +551,6 @@ export class DriveService {
 			(name && this.driveFileEntityService.validateFileName(name)) ? name : 'untitled',
 			ext ?? info.type.ext,
 		);
-
-		if (user && !force) {
-		// Check if there is a file with the same hash
-			const matched = await this.driveFilesRepository.findOneBy({
-				md5: info.md5,
-				userId: user.id,
-			});
-
-			if (matched) {
-				this.registerLogger.info(`file with same hash is found: ${matched.id}`);
-				if (sensitive && !matched.isSensitive) {
-					// The file is federated as sensitive for this time, but was federated as non-sensitive before.
-					// Therefore, update the file to sensitive.
-					await this.driveFilesRepository.update({ id: matched.id }, { isSensitive: true });
-					matched.isSensitive = true;
-				}
-				return matched;
-			}
-		}
 
 		this.registerLogger.debug(`ADD DRIVE FILE: user ${user?.id ?? 'not set'}, name ${detectedName}, tmp ${path}`);
 
@@ -893,11 +921,32 @@ export class DriveService {
 	}
 
 	@bindThis
-	public async uploadFromUrl({
+	public async uploadFromUrl(args: UploadFromUrlArgs): Promise<MiDriveFile> {
+		const { user, url, uri, isLink, force, folderId, requestIp, requestHeaders, sensitive, comment, remoteBlurhash } = args;
+		if (user?.host == null || !isLink || force || uri !== url || folderId != null || requestIp != null || requestHeaders != null) {
+			return this.downloadAndAddFile(args);
+		}
+
+		// Remote URLs can change in place, so only share work while the upload is pending.
+		const key = JSON.stringify([user.id, url, sensitive ?? false, comment ?? null, remoteBlurhash ?? null]);
+		const pending = this.pendingRemoteLinks.get(key);
+		if (pending) return pending;
+
+		const upload = this.downloadAndAddFile(args);
+		this.pendingRemoteLinks.set(key, upload);
+		try {
+			return await upload;
+		} finally {
+			this.pendingRemoteLinks.delete(key);
+		}
+	}
+
+	private async downloadAndAddFile({
 		url,
 		user,
 		folderId = null,
 		uri = null,
+		remoteBlurhash,
 		sensitive = false,
 		force = false,
 		isLink = false,
@@ -918,7 +967,7 @@ export class DriveService {
 				comment = null;
 			}
 
-			const driveFile = await this.addFile({ user, path, name, comment, folderId, force, isLink, url, uri, sensitive, requestIp, requestHeaders });
+			const driveFile = await this.addFile({ user, path, name, comment, folderId, force, isLink, url, uri, remoteBlurhash, sensitive, requestIp, requestHeaders });
 			this.downloaderLogger.succ(`Got: ${driveFile.id}`);
 			return driveFile!;
 		} catch (err) {

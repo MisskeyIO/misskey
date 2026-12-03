@@ -100,7 +100,15 @@ export class FanoutTimelineEndpointService {
 			: await this.fanoutTimelineService.getMultiDimension(ps.redisTimelines, dimension, ps.untilId, ps.sinceId);
 
 		// TODO: いい感じにgetMulti内でソート済だからuniqするときにredisResultが全てソート済なのを利用して再ソートを避けたい
-		const redisResultIds = Array.from(new Set(redisResult.flat(1))).sort(idCompare);
+		let redisResultIds = Array.from(new Set(redisResult.flat(1))).sort(idCompare);
+
+		if (ps.redisTimelines.length > 1) {
+			const oldestIds = (await this.fanoutTimelineService.getOldestIds(ps.redisTimelines, dimension)).filter(id => id != null);
+			if (oldestIds.length > 0) {
+				const coveredSinceId = oldestIds.reduce((a, b) => a > b ? a : b);
+				redisResultIds = redisResultIds.filter(id => id >= coveredSinceId);
+			}
+		}
 
 		let noteIds = redisResultIds.slice(0, ps.limit);
 		const oldestNoteId = ascending ? redisResultIds[0] : redisResultIds[redisResultIds.length - 1];

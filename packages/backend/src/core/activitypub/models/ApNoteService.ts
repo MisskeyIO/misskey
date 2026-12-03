@@ -151,7 +151,9 @@ export class ApNoteService {
 
 		const note = object as IPost;
 
-		this.logger.debug(`Note fetched: ${JSON.stringify(note, null, 2)}`);
+		if (this.logger.isLevelEnabled('debug')) {
+			this.logger.debug(`Note fetched: ${JSON.stringify(note, null, 2)}`);
+		}
 
 		if (note.id == null) {
 			throw new Error('Refusing to create note without id');

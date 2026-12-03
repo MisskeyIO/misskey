@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { promises as dns } from 'node:dns';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
+import { connect } from 'node:net';
 import { Gunzip, gzipSync } from 'node:zlib';
 import forge from 'node-forge';
-import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, assert, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { ApRequestService } from '@/core/activitypub/ApRequestService.js';
 import { validateContentTypeSetAsActivityPub } from '@/core/activitypub/misc/validator.js';
 import { discardResponseBody, HttpRequestService } from '@/core/HttpRequestService.js';
@@ -20,7 +22,8 @@ import type { UserKeypairService } from '@/core/UserKeypairService.js';
 import type { MiMeta } from '@/models/Meta.js';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { Agent as HttpsAgent } from 'node:https';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, LookupFunction } from 'node:net';
+import type { Duplex } from 'node:stream';
 
 describe('HTTP response body lifecycle', () => {
 	const payload = { message: 'hello' };
@@ -43,7 +46,8 @@ describe('HTTP response body lifecycle', () => {
 		req.resume();
 		res.setHeader('Content-Encoding', 'gzip');
 		res.setHeader('Content-Type', 'application/json');
-		const path = req.url!;
+		const path = req.url;
+		assert(path);
 		if (path.startsWith('/stall/')) {
 			res.statusCode = Number(path.split('/').at(-1));
 			res.once('close', () => closed.add(path));
@@ -135,6 +139,8 @@ describe('HTTP response body lifecycle', () => {
 			expect(body.readableEnded).toBe(false);
 			await expectDiscarded(path, origin);
 			expect(await (await service.send(origin)).json()).toEqual(payload);
+			await service.sendStatusOnly(origin, { body: '{}', headers: {} });
+			await service.sendStatusOnly(origin, { body: '{}', headers: {} });
 			expect(connections).toBe(2);
 		} finally {
 			agent.destroy();
@@ -212,7 +218,8 @@ describe('HTTP response body lifecycle', () => {
 			await expect(service.send(url + '/stall/500', { timeout })).rejects.toMatchObject({ statusCode: 500 });
 		} else {
 			const res = await service.send(url + (outcome === 'discarded' ? '/stall/200' : ''), { timeout });
-			const done = once(res.body!, 'close');
+			assert(res.body);
+			const done = once(res.body, 'close');
 			if (outcome === 'discarded') discardResponseBody(res);
 			else await res.text();
 			await done;
@@ -221,5 +228,122 @@ describe('HTTP response body lifecycle', () => {
 		const timerIndex = scheduled.mock.calls.findIndex(([, ms]) => ms === timeout);
 		expect(timerIndex).toBeGreaterThanOrEqual(0);
 		expect(cleared).toHaveBeenCalledWith(scheduled.mock.results[timerIndex].value);
+	});
+});
+
+describe('HTTP agent and DNS bounds', () => {
+	test.each([undefined, 'http://proxy.example:8080'])('limits native, filtered and proxy pools (proxy %s)', proxy => {
+		const service = new HttpRequestService({ proxy } as Config, {} as UtilityService);
+		for (const protocol of ['http:', 'https:']) {
+			const url = new URL(protocol + '//remote.example');
+			const agents = [
+				service.getAgentByUrl(url),
+				service.getAgentByUrl(url, true),
+				service.getAgentByUrl(url, true, true),
+			];
+			for (const agent of agents) {
+				expect(agent).toHaveProperty('keepAlive', true);
+				expect(agent.maxSockets).toBe(512);
+				expect(agent.maxTotalSockets).toBe(2048);
+				expect(agent.maxFreeSockets).toBe(16);
+				agent.destroy();
+			}
+		}
+	});
+
+	test.each(['idle', 'busy'])('drains the second-origin proxy queue with a %s first tunnel', async state => {
+		const firstRequest = Promise.withResolvers<ServerResponse>();
+		const originA = createServer((req, res) => {
+			if (req.url === '/held') firstRequest.resolve(res);
+			else res.end('origin A');
+		});
+		const originB = createServer((_req, res) => res.end('origin B'));
+		const proxy = createServer();
+		const tunnels = new Set<Duplex>();
+		proxy.on('connect', (req, socket, head) => {
+			tunnels.add(socket);
+			const target = new URL(`http://${req.url}`);
+			const upstream = connect(Number(target.port), target.hostname);
+			upstream.on('error', () => socket.destroy());
+			socket.on('error', () => upstream.destroy());
+			upstream.once('close', () => socket.destroy());
+			socket.once('close', () => {
+				upstream.destroy();
+				tunnels.delete(socket);
+			});
+			upstream.once('connect', () => {
+				socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+				if (head.length) upstream.write(head);
+				socket.pipe(upstream).pipe(socket);
+			});
+		});
+		const servers = [originA, originB, proxy];
+		for (const server of servers) server.listen(0, '127.0.0.1');
+		await Promise.all(servers.map(server => once(server, 'listening')));
+		const urlOf = (server: Server) => `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		const service = new HttpRequestService({ proxy: urlOf(proxy), userAgent: 'Misskey test' } as Config, {} as UtilityService);
+		const agent = service.httpAgent;
+		agent.maxSockets = 1;
+		agent.maxTotalSockets = 1;
+
+		try {
+			await service.sendStatusOnly(urlOf(originA), { body: '{}', headers: {} });
+			await vi.waitFor(() => expect(Object.values(agent.freeSockets).flat()).toHaveLength(1));
+			const idle = Object.values(agent.freeSockets).flat().at(0);
+			assert(idle);
+			expect(idle.destroyed).toBe(false);
+			expect(tunnels.size).toBe(1);
+
+			let busyBody: Promise<string> | undefined;
+			let heldResponse: ServerResponse | undefined;
+			if (state === 'busy') {
+				busyBody = service.send(urlOf(originA) + '/held').then(res => res.text());
+				heldResponse = await firstRequest.promise;
+			} else {
+				// Exercise automatic idle eviction without waiting for the production timeout.
+				idle.setTimeout(100);
+			}
+
+			const second = service.send(urlOf(originB), { timeout: 2000 }).then(res => res.text());
+			expect(Object.values(agent.requests).flat()).toHaveLength(1);
+			heldResponse?.end('origin A');
+			await expect(second).resolves.toBe('origin B');
+			if (busyBody) await expect(busyBody).resolves.toBe('origin A');
+			expect(Object.keys(agent.requests)).toEqual([]);
+		} finally {
+			agent.destroy();
+			const closing = servers.map(server => new Promise<void>(resolve => server.close(() => resolve())));
+			for (const tunnel of tunnels) tunnel.destroy();
+			for (const server of servers) server.closeAllConnections();
+			await Promise.all(closing);
+		}
+	});
+
+	test('evicts old hostnames at capacity and expires positive DNS results at five minutes', async () => {
+		vi.useFakeTimers();
+		try {
+			const resolve4 = vi.spyOn(dns.Resolver.prototype, 'resolve4').mockResolvedValue([{ address: '192.0.2.1', ttl: 3600 }] as never);
+			vi.spyOn(dns.Resolver.prototype, 'resolve6').mockRejectedValue(Object.assign(new Error('no AAAA'), { code: 'ENODATA' }));
+			const service = new HttpRequestService({} as Config, {} as UtilityService);
+			const lookup = (service.httpAgent as HttpsAgent).options.lookup as LookupFunction;
+			const resolveHost = (host: string) => new Promise<string | import('node:dns').LookupAddress[]>((resolve, reject) => {
+				lookup(host, { family: 4 }, (error, address) => error ? reject(error) : resolve(address));
+			});
+
+			await resolveHost('host0.example');
+			await Promise.all(Array.from({ length: 4095 }, (_, i) => resolveHost(`host${i + 1}.example`)));
+			await resolveHost('host4096.example');
+			expect(resolve4).toHaveBeenCalledTimes(4097);
+			expect(await resolveHost('host4096.example')).toBe('192.0.2.1');
+			expect(resolve4).toHaveBeenCalledTimes(4097);
+			await resolveHost('host0.example');
+			expect(resolve4).toHaveBeenCalledTimes(4098);
+
+			await vi.advanceTimersByTimeAsync(301_000);
+			await resolveHost('host4096.example');
+			expect(resolve4).toHaveBeenCalledTimes(4099);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

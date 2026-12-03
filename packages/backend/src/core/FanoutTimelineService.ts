@@ -131,6 +131,22 @@ export class FanoutTimelineService {
 	}
 
 	@bindThis
+	public getOldestIds(names: FanoutTimelineName[], dimension?: number | null): Promise<(string | null)[]> {
+		const pipeline = this.redisForTimelines.pipeline();
+		for (const name of names) {
+			if (dimension == null) {
+				pipeline.lindex('list:' + name, -1);
+			} else {
+				pipeline.zrange('list:' + this.buildDimensionTimelineName(name, dimension), 0, 0);
+			}
+		}
+		return pipeline.exec().then(res => (res ?? []).map(r => {
+			const value = r?.[1] as string | string[] | null | undefined;
+			return (Array.isArray(value) ? value[0] : value) ?? null;
+		}));
+	}
+
+	@bindThis
 	public purge(name: FanoutTimelineName) {
 		return this.redisForTimelines.del('list:' + name);
 	}

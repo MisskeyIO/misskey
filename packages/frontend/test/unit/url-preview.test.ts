@@ -97,10 +97,41 @@ describe('MkUrlPreview', () => {
 		});
 		assert.exists(iframe, 'iframe should exist');
 		assert.strictEqual(iframe?.src, 'https://example.local/player?autoplay=1&auto_play=1');
+		assert.isNull(iframe?.getAttribute('referrerpolicy'));
 		assert.strictEqual(
 			iframe?.getAttribute('sandbox'),
 			'allow-popups allow-popups-to-escape-sandbox allow-scripts allow-storage-access-by-user-activation allow-same-origin',
 		);
+	});
+
+	test.each([
+		'https://www.youtube.com/embed/dQw4w9WgXcQ',
+		'https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ',
+	])('Sets the referrer policy for the final YouTube player URL: %s', async (url) => {
+		const iframe = await renderAndOpenPreview({
+			url: 'https://example.local/video',
+			player: { url, width: null, height: null, allow: [] },
+		});
+		assert.exists(iframe, 'iframe should exist');
+		assert.strictEqual(iframe?.src, `${url}?autoplay=1&auto_play=1`);
+		assert.strictEqual(iframe?.getAttribute('referrerpolicy'), 'strict-origin-when-cross-origin');
+	});
+
+	test.each([
+		'https://example.local/embed/dQw4w9WgXcQ',
+		'https://www.youtube.com.example.local/embed/dQw4w9WgXcQ',
+		'https://www.youtube.com@example.local/embed/dQw4w9WgXcQ',
+		'https://user@www.youtube.com/embed/dQw4w9WgXcQ',
+		'https://www.youtube.com:8443/embed/dQw4w9WgXcQ',
+		'http://www.youtube.com/embed/dQw4w9WgXcQ',
+		'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+	])('Does not set the referrer policy for non-YouTube embed URLs: %s', async (url) => {
+		const iframe = await renderAndOpenPreview({
+			url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+			player: { url, width: null, height: null, allow: [] },
+		});
+		assert.exists(iframe, 'iframe should exist');
+		assert.isNull(iframe?.getAttribute('referrerpolicy'));
 	});
 
 	test('Having a player with `allow` field should set permissions', async () => {
@@ -206,6 +237,7 @@ describe('MkUrlPreview', () => {
 			url: 'https://x.com/i/web/status/1685072521782325249',
 		});
 		assert.exists(iframe, 'iframe should exist');
+		assert.isNull(iframe?.getAttribute('referrerpolicy'));
 		assert.strictEqual(iframe?.getAttribute('allow'), 'fullscreen;web-share');
 		assert.strictEqual(iframe?.getAttribute('sandbox'), 'allow-popups allow-popups-to-escape-sandbox allow-scripts allow-same-origin');
 	});

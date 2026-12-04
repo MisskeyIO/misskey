@@ -4,7 +4,6 @@
  */
 
 import { Inject, Injectable } from '@nestjs/common';
-import promiseLimit from 'promise-limit';
 import { DataSource } from 'typeorm';
 import { ModuleRef } from '@nestjs/core';
 import { DI } from '@/di-symbols.js';
@@ -719,28 +718,30 @@ export class ApPersonService implements OnModuleInit {
 		const collection = await _resolver.resolveCollection(user.featured);
 		if (!isCollectionOrOrderedCollection(collection)) throw new Error('Object is not Collection or OrderedCollection');
 
-		// Resolve to Object(may be Note) arrays
 		const unresolvedItems = isCollection(collection) ? collection.items : collection.orderedItems;
-		const items = await Promise.all(toArray(unresolvedItems).map(x => _resolver.resolve(x)));
+		const featuredNotes: MiNote[] = [];
+		const sentFrom = new URL(user.uri);
+		for (const unresolvedItem of toArray(unresolvedItems)) {
+			try {
+				const item = await _resolver.resolve(unresolvedItem);
+				if (getApType(item) !== 'Note') continue;
 
-		// Resolve and regist Notes
-		const limit = promiseLimit<MiNote | null>(2);
-		const featuredNotes = await Promise.all(items
-			.filter(item => getApType(item) === 'Note')	// TODO: Noteでなくてもいいかも
-			.slice(0, 5)
-			.map(item => limit(() => this.apNoteService.resolveNote(item, {
-				resolver: _resolver,
-				sentFrom: new URL(user.uri),
-			}))));
+				const note = await this.apNoteService.resolveNote(item, { resolver: _resolver, sentFrom });
+				if (note != null) featuredNotes.push(note);
+				if (featuredNotes.length === 5) break;
+			} catch (err) {
+				this.logger.error(err instanceof Error || typeof err === 'string' ? err : new Error('Featured item resolution failed', { cause: err }));
+			}
+		}
 
 		await this.db.transaction(async transactionalEntityManager => {
 			await transactionalEntityManager.delete(MiUserNotePining, { userId: user.id });
 
 			// とりあえずidを別の時間で生成して順番を維持
 			let td = 0;
-			for (const note of featuredNotes.filter(x => x != null)) {
+			for (const note of featuredNotes) {
 				td -= 1000;
-				transactionalEntityManager.insert(MiUserNotePining, {
+				await transactionalEntityManager.insert(MiUserNotePining, {
 					id: this.idService.gen(Date.now() + td),
 					userId: user.id,
 					noteId: note.id,

@@ -37,7 +37,8 @@ COPY --link ["packages/misskey-js/package.json", "./packages/misskey-js/"]
 COPY --link ["packages/misskey-reversi/package.json", "./packages/misskey-reversi/"]
 COPY --link ["packages/misskey-bubble-game/package.json", "./packages/misskey-bubble-game/"]
 
-RUN pnpm i --frozen-lockfile --aggregate-output --prefer-offline \
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
+	pnpm i --frozen-lockfile --aggregate-output --prefer-offline \
 	&& pnpm rebuild -r
 
 COPY --link . ./
@@ -48,7 +49,11 @@ RUN NODE_ENV=production pnpm build
 
 FROM --platform=$TARGETPLATFORM node:${NODE_VERSION} AS target-builder
 
-RUN apt-get update \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+	--mount=type=cache,target=/var/lib/apt,sharing=locked \
+	rm -f /etc/apt/apt.conf.d/docker-clean \
+	; echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache \
+	&& apt-get update \
 	&& apt-get install -yqq --no-install-recommends \
 	build-essential libpq-dev
 
@@ -57,19 +62,23 @@ WORKDIR /misskey
 COPY --link ["pnpm-lock.yaml", "pnpm-workspace.yaml", "./"]
 COPY --link patches ./patches
 RUN npm install -g pnpm@11.11.0 && mkdir -p /root/.local/share/pnpm/.tools
-RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
-	pnpm fetch --ignore-scripts
 
 COPY --link package.json ./
 COPY --link ["scripts", "./scripts"]
-COPY --link ["patches", "./patches"]
 COPY --link ["packages/backend/package.json", "./packages/backend/"]
 COPY --link ["packages/i18n/package.json", "./packages/i18n/"]
 COPY --link ["packages/misskey-js/package.json", "./packages/misskey-js/"]
 COPY --link ["packages/misskey-reversi/package.json", "./packages/misskey-reversi/"]
 COPY --link ["packages/misskey-bubble-game/package.json", "./packages/misskey-bubble-game/"]
 
-RUN pnpm i --frozen-lockfile --aggregate-output --prefer-offline \
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
+	pnpm i --prod --frozen-lockfile --aggregate-output --prefer-offline \
+		--filter . \
+		--filter backend \
+		--filter i18n \
+		--filter misskey-js \
+		--filter misskey-reversi \
+		--filter misskey-bubble-game \
 	&& pnpm rebuild -r
 
 FROM --platform=$TARGETPLATFORM node:${NODE_VERSION}-slim AS runner
@@ -120,4 +129,4 @@ ENV TF_CPP_MIN_LOG_LEVEL=2
 ENV NODE_ENV=production
 HEALTHCHECK --interval=5s --retries=20 CMD ["/bin/bash", "/misskey/healthcheck.sh"]
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["pnpm", "run", "migrateandstart:docker"]
+CMD ["/bin/sh", "/misskey/scripts/docker-start.sh", "--migrate"]

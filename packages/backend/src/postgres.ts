@@ -117,7 +117,7 @@ function truncateSql(sql: string) {
 	return sql.length > 100 ? `${sql.substring(0, 100)}...` : sql;
 }
 
-function stringifyParameter(param: any) {
+function stringifyParameter(param: unknown) {
 	if (param instanceof Date) {
 		return param.toISOString();
 	} else {
@@ -142,7 +142,7 @@ class MyCustomLogger implements Logger {
 	}
 
 	@bindThis
-	private transformParameters(parameters?: any[]) {
+	private transformParameters(parameters?: unknown[]) {
 		if (this.props.enableQueryParamLogging && parameters && parameters.length > 0) {
 			return parameters.map(stringifyParameter);
 		}
@@ -151,12 +151,12 @@ class MyCustomLogger implements Logger {
 	}
 
 	@bindThis
-	public logQuery(query: string, parameters?: any[]) {
+	public logQuery(query: string) {
 		sqlLogger.debug(this.transformQueryLog(query));
 	}
 
 	@bindThis
-	public logQueryError(error: string, query: string, parameters?: any[], queryRunner?: QueryRunner) {
+	public logQueryError(_error: string, query: string, parameters?: unknown[], queryRunner?: QueryRunner) {
 		const prefix = (this.props.printReplicationMode && queryRunner)
 			? `[${queryRunner.getReplicationMode()}] `
 			: undefined;
@@ -164,7 +164,7 @@ class MyCustomLogger implements Logger {
 	}
 
 	@bindThis
-	public logQuerySlow(time: number, query: string, parameters?: any[], queryRunner?: QueryRunner) {
+	public logQuerySlow(_time: number, query: string, parameters?: unknown[], queryRunner?: QueryRunner) {
 		const prefix = (this.props.printReplicationMode && queryRunner)
 			? `[${queryRunner.getReplicationMode()}] `
 			: undefined;
@@ -277,39 +277,28 @@ export const entities = [
 ];
 
 const log = process.env.NODE_ENV !== 'production';
-const timeoutFinalizationRegistry = new FinalizationRegistry((reference: { name: string; timeout: NodeJS.Timeout }) => {
-	dbLogger.info(`Finalizing timeout: ${reference.name}`);
-	clearInterval(reference.timeout);
-});
 
 class InMemoryQueryResultCache implements QueryResultCache {
-	private cache: Map<string, QueryResultCacheOptions>;
-
-	constructor(
-		private dataSource: DataSource,
-	) {
-		this.cache = new Map();
-
-		const gcIntervalHandle = setInterval(() => {
-			this.gc();
-		}, 1000 * 60 * 3);
-
-		timeoutFinalizationRegistry.register(this, { name: typeof this, timeout: gcIntervalHandle });
-	}
+	private readonly cache = new Map<string, QueryResultCacheOptions>();
+	private gcInterval?: NodeJS.Timeout;
 
 	connect(): Promise<void> {
+		this.gcInterval ??= setInterval(() => this.gc(), 1000 * 60 * 3).unref();
 		return Promise.resolve(undefined);
 	}
 
 	disconnect(): Promise<void> {
+		clearInterval(this.gcInterval);
+		this.gcInterval = undefined;
+		this.cache.clear();
 		return Promise.resolve(undefined);
 	}
 
-	synchronize(queryRunner: QueryRunner): Promise<void> {
+	synchronize(): Promise<void> {
 		return Promise.resolve(undefined);
 	}
 
-	async clear(queryRunner?: QueryRunner): Promise<void> {
+	async clear(): Promise<void> {
 		return new Promise<void>((ok) => {
 			this.cache.clear();
 			ok();
@@ -318,8 +307,6 @@ class InMemoryQueryResultCache implements QueryResultCache {
 
 	storeInCache(
 		options: QueryResultCacheOptions,
-		savedCache: QueryResultCacheOptions | undefined,
-		queryRunner?: QueryRunner,
 	): Promise<void> {
 		return new Promise<void>((ok, fail) => {
 			if (options.identifier) {
@@ -335,7 +322,6 @@ class InMemoryQueryResultCache implements QueryResultCache {
 
 	getFromCache(
 		options: QueryResultCacheOptions,
-		queryRunner?: QueryRunner,
 	): Promise<QueryResultCacheOptions | undefined> {
 		return new Promise<QueryResultCacheOptions | undefined>((ok) => {
 			if (options.identifier) {
@@ -352,7 +338,7 @@ class InMemoryQueryResultCache implements QueryResultCache {
 		return (savedCache.time ?? 0) + savedCache.duration < Date.now();
 	}
 
-	remove(identifiers: string[], queryRunner?: QueryRunner): Promise<void> {
+	remove(identifiers: string[]): Promise<void> {
 		return new Promise<void>((ok) => {
 			for (const identifier of identifiers) {
 				this.cache.delete(identifier);
@@ -372,6 +358,10 @@ class InMemoryQueryResultCache implements QueryResultCache {
 }
 
 export function createPostgresDataSource(config: Config) {
+	const dbSlaves = config.dbReplications ? config.dbSlaves : undefined;
+	if (config.dbReplications && !dbSlaves) throw new Error('dbSlaves is required when dbReplications is enabled');
+	const nonHttpRole = process.env.MK_ONLY_STREAMING === 'true' || process.env.MK_ONLY_QUEUE === 'true';
+	const disableCache = config.db.disableCache ?? nonHttpRole;
 	return new DataSource({
 		type: 'postgres',
 		host: config.db.host,
@@ -387,7 +377,7 @@ export function createPostgresDataSource(config: Config) {
 			null: 'ignore',
 			undefined: 'ignore',
 		},
-		...(config.dbReplications ? {
+		...(dbSlaves ? {
 			replication: {
 				master: {
 					host: config.db.host,
@@ -396,7 +386,7 @@ export function createPostgresDataSource(config: Config) {
 					password: config.db.pass,
 					database: config.db.db,
 				},
-				slaves: config.dbSlaves!.map(rep => ({
+				slaves: dbSlaves.map(rep => ({
 					host: rep.host,
 					port: rep.port,
 					username: rep.user,
@@ -407,9 +397,9 @@ export function createPostgresDataSource(config: Config) {
 		} : {}),
 		synchronize: process.env.NODE_ENV === 'test',
 		dropSchema: process.env.NODE_ENV === 'test',
-		cache: !config.db.disableCache && process.env.NODE_ENV !== 'test' ? {
-			provider(dataSource) {
-				return new InMemoryQueryResultCache(dataSource);
+		cache: !disableCache && process.env.NODE_ENV !== 'test' ? {
+			provider() {
+				return new InMemoryQueryResultCache();
 			},
 		} : false,
 		logging: log,

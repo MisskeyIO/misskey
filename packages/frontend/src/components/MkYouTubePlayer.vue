@@ -17,6 +17,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				:src="transformPlayerUrl(player.url)"
 				frameborder="0"
 				:allow="player.allow == null ? 'autoplay;encrypted-media;fullscreen' : player.allow.filter(x => ['autoplay', 'clipboard-write', 'fullscreen', 'encrypted-media', 'picture-in-picture', 'web-share'].includes(x)).join(';')"
+				referrerpolicy="strict-origin-when-cross-origin"
 				allowfullscreen
 				:style="{ opacity: iframeLoaded ? 1 : 0, transition: 'opacity 0.3s' }"
 				@load="onFrameLoad"

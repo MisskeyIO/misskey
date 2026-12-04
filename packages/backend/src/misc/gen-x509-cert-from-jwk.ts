@@ -1,4 +1,3 @@
-import forge from 'node-forge';
 import * as jose from 'jose';
 
 export async function genX509CertFromJWK(
@@ -9,6 +8,7 @@ export async function genX509CertFromJWK(
 	privateKey: string,
 	alg: string,
 ): Promise<string> {
+	const { default: forge } = await import('node-forge');
 	const cert = forge.pki.createCertificate();
 	cert.serialNumber = '01';
 	cert.validity.notBefore = notBefore;

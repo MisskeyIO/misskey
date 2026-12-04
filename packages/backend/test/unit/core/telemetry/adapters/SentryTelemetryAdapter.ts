@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { getDefaultIntegrations } from '@sentry/node';
 import { describe, expect, test, vi } from 'vitest';
 import { SentryTelemetryAdapter, buildSentryIntegrations, buildSentryNodeOptions } from '@/core/telemetry/adapters/SentryTelemetryAdapter.js';
 
@@ -26,6 +27,35 @@ describe('SentryTelemetryAdapter', () => {
 		]);
 
 		expect(result.map((integration: TestIntegration) => integration.name)).toEqual(['Http', 'Redis']);
+	});
+
+	test('removes unused instrumentation from the installed Sentry defaults', () => {
+		const selectIntegrations = buildSentryIntegrations({ enableNodeProfiling: false });
+		const defaults = getDefaultIntegrations({ tracesSampleRate: 1 });
+		const names = selectIntegrations(defaults).map(({ name }) => name);
+
+		expect(names).toEqual(expect.arrayContaining([
+			'Fastify', 'Http', 'Postgres', 'Redis', 'NodeFetch', 'OnUncaughtException', 'OnUnhandledRejection',
+		]));
+		expect(defaults.map(({ name }) => name).filter(name => !names.includes(name))).toEqual([
+			'Express', 'Graphql', 'Hono', 'Mongo', 'Mongoose', 'Mysql', 'Mysql2', 'Prisma', 'Hapi', 'Koa',
+			'Connect', 'Tedious', 'GenericPool', 'Kafka', 'Amqplib', 'LruMemoizer', 'LangChain', 'LangGraph',
+			'VercelAI', 'OpenAI', 'Anthropic_AI', 'Google_GenAI', 'PostgresJs', 'Firebase',
+		]);
+	});
+
+	test('does not load the profiling module when profiling is disabled', async () => {
+		const loadProfiling = vi.fn(() => ({ nodeProfilingIntegration: vi.fn() }));
+		vi.doMock('@sentry/node', () => ({ init: vi.fn() }));
+		vi.doMock('@sentry/profiling-node', loadProfiling);
+
+		try {
+			await SentryTelemetryAdapter.create({ enableNodeProfiling: false, options: {} });
+			expect(loadProfiling).not.toHaveBeenCalled();
+		} finally {
+			vi.doUnmock('@sentry/node');
+			vi.doUnmock('@sentry/profiling-node');
+		}
 	});
 
 	test('keeps profiling integration when enabled', () => {

@@ -12,6 +12,19 @@ import { DI } from '@/di-symbols.js';
 import { ApiError } from '@/server/api/error.js';
 import { LoggerService } from '@/core/LoggerService.js';
 
+const LOG_REQUEST_HEADER_NAMES = ['user-agent', 'cf-ray', 'cf-ipcountry', 'x-client-transaction-id', 'origin', 'referer'] as const;
+
+export function pickLogRequestHeaders(headers?: Partial<Record<string, string>> | null): Record<string, string> | null | undefined {
+	if (headers == null) return headers;
+
+	const selected: Record<string, string> = {};
+	for (const name of LOG_REQUEST_HEADER_NAMES) {
+		const value = headers[name];
+		if (value !== undefined) selected[name] = value;
+	}
+	return selected;
+}
+
 export const meta = {
 	tags: ['account'],
 
@@ -49,13 +62,13 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		private loggerService: LoggerService,
 		private userEntityService: UserEntityService,
 	) {
-		super(meta, paramDef, async (ps, user, token, _file, _cleanup, ip, headers) => {
+		super(meta, paramDef, async (_ps, user, token, _file, _cleanup, ip, headers) => {
 			const isSecure = token == null;
 
 			const logger = this.loggerService.getLogger('api:account:i');
 			logger.info({
 				message: 'Fetching account information',
-				attributes: { userId: user.id, username: user.username, client: isSecure ? 'misskey' : 'app', ip, headers, span: (headers ? headers['x-client-transaction-id'] : undefined) ?? randomUUID() },
+				attributes: { userId: user.id, username: user.username, client: isSecure ? 'misskey' : 'app', ip, headers: pickLogRequestHeaders(headers), span: headers?.['x-client-transaction-id'] ?? randomUUID() },
 			});
 
 			const now = new Date();
@@ -81,7 +94,9 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			}
 
 			try {
-				const result = await this.userEntityService.pack(userProfile.user!, userProfile.user!, {
+				// The repository loaded this relation above.
+				const profileUser = userProfile.user!; // eslint-disable-line @typescript-eslint/no-non-null-assertion
+				const result = await this.userEntityService.pack(profileUser, profileUser, {
 					schema: 'MeDetailed',
 					includeSecrets: isSecure,
 					userProfile,

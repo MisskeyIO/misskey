@@ -5,7 +5,7 @@
 
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { Options } from 'modern-screenshot';
-import { installIoFeedbackCollector, openIoFeedbackModal, redactIoFeedbackSecrets, startIoFeedbackPicker } from '@/utility/io-feedback.js';
+import { detectIoFeedbackDeviceType, installIoFeedbackCollector, openIoFeedbackModal, redactIoFeedbackSecrets, setIoFeedbackUiMode, startIoFeedbackPicker } from '@/utility/io-feedback.js';
 
 const { account, renderCanvas, alert } = vi.hoisted(() => ({
 	account: { id: 'user-id', username: 'feedback-user', token: 'example-private-account-token' },
@@ -25,6 +25,7 @@ afterEach(() => {
 	renderCanvas.mockReset();
 	alert.mockClear();
 	vi.restoreAllMocks();
+	setIoFeedbackUiMode(undefined);
 });
 
 function addTarget() {
@@ -54,6 +55,55 @@ function getCaptureStatus() {
 }
 
 describe('Misskey.io feedback', () => {
+	test('describes the diagnostics checkbox in plain language', () => {
+		openIoFeedbackModal();
+		const label = getDialog().querySelector('input[type="checkbox"]')!.closest('label')!;
+		const title = label.querySelector('span')!.firstChild?.textContent?.trim();
+		const description = label.querySelector('small')!.textContent;
+		expect(title).toBe('診断情報を含める');
+		expect(description).toBe('不具合の調査に必要なエラーログやブラウザ・画面情報などを送信します。');
+		expect(description).not.toMatch(/IP|パスワード|DOM/i);
+	});
+
+	test.each([
+		{ userAgent: 'iPad Mobile Safari', deviceType: 'tablet' },
+		{ userAgent: 'Android Tablet', userAgentData: { mobile: true }, deviceType: 'tablet' },
+		{ userAgent: 'Android Chrome', deviceType: 'tablet' },
+		{ userAgent: 'Android Mobile Chrome', deviceType: 'mobile' },
+		{ userAgent: 'iPod Safari', deviceType: 'mobile' },
+		{ userAgent: 'Chrome', userAgentData: { mobile: true }, deviceType: 'mobile' },
+		{ userAgent: 'Chrome', userAgentData: { mobile: 'true' }, deviceType: 'desktop' },
+	])('detects $deviceType for $userAgent with $userAgentData', ({ userAgent, userAgentData, deviceType }) => {
+		vi.spyOn(globalThis, 'navigator', 'get').mockReturnValue(Object.assign({}, navigator, { userAgent, userAgentData, maxTouchPoints: 0 }));
+		expect(detectIoFeedbackDeviceType()).toBe(deviceType);
+	});
+
+	test.each([
+		{ userAgent: 'iPhone Safari', maxTouchPoints: 5, standalone: true, deviceType: 'mobile', uiMode: 'zen', language: 'ja-JP' },
+		{ userAgent: 'Macintosh Safari', maxTouchPoints: 5, standalone: false, deviceType: 'tablet', uiMode: 'deck', language: 'en-US' },
+		{ userAgent: 'Macintosh Safari', maxTouchPoints: 0, standalone: false, deviceType: 'desktop', uiMode: 'universal', language: 'en-x-abcdefgh-abcdefgh-abcdefgh-abcdefgh' },
+	])('submits $deviceType client diagnostics in $uiMode mode', async ({ userAgent, maxTouchPoints, standalone, deviceType, uiMode, language }) => {
+		vi.spyOn(globalThis, 'navigator', 'get').mockReturnValue(Object.assign({}, navigator, { userAgent, maxTouchPoints, standalone, language }));
+		expect(window.matchMedia('(display-mode: standalone)').matches).toBe(false);
+		setIoFeedbackUiMode(uiMode);
+		const requests = vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId: 'rep_environment' }));
+
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		dialog.querySelector('textarea')!.value = '端末環境の報告';
+		submit(dialog);
+		await vi.waitFor(() => expect(alert).toHaveBeenCalledOnce());
+
+		const payload = JSON.parse(String(requests.mock.lastCall?.[1]?.body));
+		expect(payload.diagnostics).toMatchObject({
+			userAgent,
+			deviceType,
+			uiMode,
+			language: language.slice(0, 32),
+			isPwa: standalone,
+		});
+	});
+
 	test.each([
 		{ open: 'pointer', close: 'pointer', restoreFocus: false },
 		{ open: 'pointer', close: 'escape', restoreFocus: false },
@@ -389,6 +439,7 @@ describe('Misskey.io feedback', () => {
 				},
 			});
 			expect(payload.diagnostics.errors).toHaveLength(40);
+			expect(payload.diagnostics).not.toHaveProperty('uiMode');
 			expect(payload.diagnostics.errors.map((entry: { kind: string }) => entry.kind)).toContain('error');
 			expect(payload.diagnostics.errors.at(-1)).toMatchObject({ kind: 'unhandledrejection', message: 'Example rejection' });
 			expect(params?.body).not.toContain('discarded');

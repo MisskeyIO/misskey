@@ -35,6 +35,24 @@ type ErrorKind = 'error' | 'unhandledrejection' | 'console.error';
 const errors: { kind: ErrorKind; message: string; stack?: string; timestamp: string }[] = [];
 const failedApis: { method: string; endpoint: string; status: number; cfRay?: string; timestamp: string }[] = [];
 let installed = false;
+let uiMode: string | undefined;
+
+export function setIoFeedbackUiMode(mode: string | null | undefined) {
+	uiMode = mode ?? undefined;
+}
+
+export function detectIoFeedbackDeviceType(): 'mobile' | 'tablet' | 'desktop' {
+	const { userAgent, maxTouchPoints } = navigator;
+	if (/iPad|Tablet/i.test(userAgent) || (/Macintosh/i.test(userAgent) && maxTouchPoints > 1) ||
+		(/Android/i.test(userAgent) && !/Mobile/i.test(userAgent))) {
+		return 'tablet';
+	}
+
+	const userAgentData: unknown = 'userAgentData' in navigator ? navigator.userAgentData : undefined;
+	const isMobile = typeof userAgentData === 'object' && userAgentData !== null &&
+		'mobile' in userAgentData && userAgentData.mobile === true;
+	return isMobile || /iPhone|iPod|Mobile/i.test(userAgent) ? 'mobile' : 'desktop';
+}
 
 function formatError(value: unknown): string {
 	if (typeof value === 'string') return value;
@@ -489,8 +507,8 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 				<small data-counter style="text-align:right">0 / ${maxMessageLength}</small>
 				<label>
 					<input type="checkbox" checked>
-					<span>エラーログ・診断情報を含める
-						<small>オンにすると、画面情報・選択箇所の DOM・直近のエラーログを調査のため運営に送信します。認証トークンやパスワードは除外します。ビルド番号と接続元情報（IP 等）は、送信時に運営が取得します。</small>
+					<span>診断情報を含める
+						<small>不具合の調査に必要なエラーログやブラウザ・画面情報などを送信します。</small>
 					</span>
 				</label>
 			</fieldset>
@@ -615,7 +633,11 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 			route: redactIoFeedbackSecrets(pathname + search).slice(0, 512),
 			viewport: { width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1 },
 			userAgent: navigator.userAgent,
-			isPwa: window.matchMedia('(display-mode: standalone)').matches,
+			isPwa: window.matchMedia('(display-mode: standalone)').matches ||
+				('standalone' in navigator && navigator.standalone === true),
+			deviceType: detectIoFeedbackDeviceType(),
+			uiMode,
+			language: navigator.language ? navigator.language.slice(0, 32) : undefined,
 			selectedElement,
 			errors,
 			failedApis,

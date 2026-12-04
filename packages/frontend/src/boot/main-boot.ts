@@ -29,7 +29,7 @@ import { updateCurrentAccountPartial } from '@/accounts.js';
 import { signout } from '@/signout.js';
 import { unisonReload } from '@/utility/unison-reload.js';
 import { isBirthday } from '@/utility/is-birthday.js';
-import { installIoFeedbackCollector } from '@/utility/io-feedback.js';
+import { installIoFeedbackCollector, setIoFeedbackUiMode } from '@/utility/io-feedback.js';
 
 export async function mainBoot() {
 	installIoFeedbackCollector();
@@ -57,9 +57,11 @@ export async function mainBoot() {
 				rootComponent = await import('@/ui/visitor.vue').then(x => x.default);
 				break;
 			default:
+				uiStyle = 'universal';
 				rootComponent = await import('@/ui/universal.vue').then(x => x.default);
 				break;
 		}
+		setIoFeedbackUiMode(uiStyle);
 
 		return createApp(rootComponent);
 	});

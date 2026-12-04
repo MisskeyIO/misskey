@@ -552,7 +552,7 @@ function menuEdit() {
 			}
 		}
 
-		&:hover, &.active, &:focus {
+		&:hover, &.active, &:focus-visible {
 			color: var(--MI_THEME-accent);
 
 			&::before {
@@ -754,7 +754,7 @@ function menuEdit() {
 			}
 		}
 
-		&:hover, &.active, &:focus {
+		&:hover, &.active, &:focus-visible {
 			text-decoration: none;
 			color: var(--MI_THEME-accent);
 

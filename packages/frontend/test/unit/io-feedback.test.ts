@@ -7,12 +7,14 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 import type { Options } from 'modern-screenshot';
 import { installIoFeedbackCollector, openIoFeedbackModal, redactIoFeedbackSecrets, startIoFeedbackPicker } from '@/utility/io-feedback.js';
 
-const { account, renderCanvas } = vi.hoisted(() => ({
+const { account, renderCanvas, alert } = vi.hoisted(() => ({
 	account: { id: 'user-id', username: 'feedback-user', token: 'example-private-account-token' },
 	renderCanvas: vi.fn<(node: Node, options: Options) => Promise<HTMLCanvasElement>>(),
+	alert: vi.fn<typeof import('@/os.js').alert>().mockResolvedValue(undefined),
 }));
 
 vi.mock('@/i.js', () => ({ $i: account }));
+vi.mock('@/os.js', () => ({ alert }));
 vi.mock('modern-screenshot', () => ({
 	domToCanvas: renderCanvas,
 }));
@@ -20,6 +22,8 @@ vi.mock('modern-screenshot', () => ({
 afterEach(() => {
 	document.body.replaceChildren();
 	Reflect.deleteProperty(document, 'elementsFromPoint');
+	renderCanvas.mockReset();
+	alert.mockClear();
 	vi.restoreAllMocks();
 });
 
@@ -45,7 +49,53 @@ function submit(dialog: HTMLDialogElement) {
 	dialog.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
 }
 
+function getCaptureStatus() {
+	return document.body.querySelector('[data-feedback-ignore] [role="status"][aria-live="polite"]');
+}
+
 describe('Misskey.io feedback', () => {
+	test.each([
+		{ open: 'pointer', close: 'pointer', restoreFocus: false },
+		{ open: 'pointer', close: 'escape', restoreFocus: false },
+		{ open: 'keyboard', close: 'pointer', restoreFocus: false },
+		{ open: 'keyboard', close: 'touch', restoreFocus: false },
+		{ open: 'keyboard', close: 'cancel', restoreFocus: false },
+		{ open: 'keyboard', close: 'escape', restoreFocus: true },
+		{ open: 'keyboard', close: 'keyboard', restoreFocus: true },
+	])('restores focus after $open open and $close close only for keyboard operation', ({ open, close, restoreFocus }) => {
+		const opener = document.createElement('button');
+		document.body.append(opener);
+		opener.addEventListener('click', openIoFeedbackModal);
+		opener.focus();
+		const blur = vi.spyOn(opener, 'blur');
+		vi.spyOn(opener, 'matches').withImplementation(selector => selector === ':focus-visible' && open === 'keyboard', () => {
+			opener.dispatchEvent(new MouseEvent('click', { detail: open === 'pointer' ? 1 : 0 }));
+		});
+		expect(blur).toHaveBeenCalledTimes(open === 'pointer' ? 1 : 0);
+		const focus = vi.spyOn(opener, 'focus');
+		const dialog = getDialog();
+		const textarea = dialog.querySelector('textarea')!;
+		textarea.focus();
+		textarea.value = '入力済み';
+		if (close === 'escape') {
+			textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+		} else if (close === 'cancel') {
+			dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+		} else if (close === 'touch') {
+			dialog.querySelector('[data-close]')!.dispatchEvent(new PointerEvent('click', { pointerType: 'touch' }));
+		} else {
+			dialog.querySelector('[data-close]')!.dispatchEvent(new MouseEvent('click', { detail: close === 'pointer' ? 1 : 0 }));
+		}
+		expect(dialog.isConnected).toBe(false);
+		if (restoreFocus) {
+			expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+			expect(document.activeElement).toBe(opener);
+		} else {
+			expect(focus).not.toHaveBeenCalled();
+			expect(document.activeElement).not.toBe(opener);
+		}
+	});
+
 	test('redacts secrets while preserving Ray IDs, build versions and ordinary URLs', () => {
 		const text = [
 			'{"Authorization":"Basic top-secret","Cookie":"session=cookie-secret","cf-ray":"aabb-NRT","i":"api-secret","password":"two words","apiKey":"api-key-secret"}',
@@ -112,6 +162,119 @@ describe('Misskey.io feedback', () => {
 		expect(document.querySelector('[data-feedback-ignore]')).toBeNull();
 	});
 
+	test('blocks page shortcuts during selection and keeps keyboard activation for picker controls', async () => {
+		const { target, icon } = addTarget();
+		const onKey = vi.fn();
+		target.addEventListener('keydown', onKey);
+		const pick = startIoFeedbackPicker();
+		const [confirm, cancel] = document.querySelectorAll<HTMLButtonElement>('[data-feedback-ignore] button');
+		expect(document.activeElement).toBe(cancel);
+		for (const key of ['x', 'Enter', ' ']) {
+			expect(target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))).toBe(false);
+		}
+		expect(onKey).not.toHaveBeenCalled();
+		point(icon, 'click', 'touch');
+		cancel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+		expect(document.activeElement).toBe(confirm);
+		for (const key of ['Enter', ' ']) {
+			expect(confirm.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))).toBe(true);
+		}
+		confirm.click();
+		await expect(pick).resolves.toBe(target);
+	});
+
+	test.each(['element', 'viewport'])('locks %s capture until success or failure', async mode => {
+		const { target, icon } = addTarget();
+		const rect = vi.spyOn(target, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 20, 30, 40));
+		const canvas = document.createElement('canvas');
+		const draw = { scale: vi.fn(), fillRect: vi.fn(), strokeRect: vi.fn() };
+		vi.spyOn(canvas, 'getContext').mockReturnValue(draw as unknown as CanvasRenderingContext2D);
+		vi.spyOn(canvas, 'toDataURL').mockReturnValue('data:image/webp;base64,YWJjZA==');
+		const onInput = vi.fn();
+		const events = [
+			() => new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+			() => new WheelEvent('wheel', { bubbles: true, cancelable: true }),
+			() => new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }),
+		];
+		for (const event of events) target.addEventListener(event().type, onInput);
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		const button = dialog.querySelector<HTMLButtonElement>(`[data-capture="${mode}"]`)!;
+
+		for (const succeeds of [true, false]) {
+			const capture = Promise.withResolvers<HTMLCanvasElement>();
+			renderCanvas.mockReturnValueOnce(capture.promise);
+			onInput.mockClear();
+			rect.mockClear();
+			button.click();
+			if (mode === 'element') {
+				point(icon, 'click', 'mouse');
+				expect(rect).toHaveBeenCalledTimes(1);
+			}
+			expect(dialog.open).toBe(false);
+			expect(getCaptureStatus()?.textContent).toContain('撮影中');
+			expect(target.dispatchEvent(events[1]())).toBe(false);
+			await vi.waitFor(() => expect(renderCanvas).toHaveBeenCalledTimes(succeeds ? 1 : 2));
+			const status = getCaptureStatus();
+			expect(status?.textContent).toContain('撮影中');
+			const overlay = status!.closest('[data-feedback-ignore]')!;
+			expect(renderCanvas.mock.lastCall?.[1].filter?.(overlay)).toBe(false);
+			for (const event of events) expect(target.dispatchEvent(event())).toBe(false);
+			expect(onInput).not.toHaveBeenCalled();
+			if (succeeds) capture.resolve(canvas);
+			else capture.reject(new Error('screenshot failed'));
+			await vi.waitFor(() => expect(dialog.open).toBe(true));
+			expect(overlay.isConnected).toBe(false);
+			expect(getCaptureStatus()).toBeNull();
+			for (const event of events) expect(target.dispatchEvent(event())).toBe(true);
+			expect(onInput).toHaveBeenCalledTimes(events.length);
+			if (succeeds) expect(dialog.querySelector('img')?.getAttribute('src')).toBe('data:image/webp;base64,YWJjZA==');
+			else expect(dialog.querySelector('[role="status"]')?.textContent).toContain('スクリーンショットの取得に失敗しました');
+		}
+		if (mode === 'element') expect(draw.strokeRect).toHaveBeenCalledExactlyOnceWith(10, 20, 30, 40);
+	});
+
+	test('keeps the draft and attachment on failure and shows the receipt after a successful retry', async () => {
+		const canvas = document.createElement('canvas');
+		vi.spyOn(canvas, 'toDataURL').mockReturnValue('data:image/webp;base64,YWJjZA==');
+		renderCanvas.mockResolvedValueOnce(canvas);
+		const fetchOriginal = window.fetch;
+		const requests = vi.fn<typeof window.fetch>()
+			.mockResolvedValueOnce(Response.json({ error: 'Service unavailable' }, { status: 503 }))
+			.mockResolvedValueOnce(Response.json({ reportId: 'rep_retry' }));
+		vi.spyOn(window, 'fetch').mockImplementation((input, init) => input === 'https://feedback.misskey.io/api/reports'
+			? requests(input, init)
+			: fetchOriginal(input, init));
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		const textarea = dialog.querySelector('textarea')!;
+		const submitButton = dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+		textarea.value = '再送する下書き';
+		textarea.dispatchEvent(new Event('input'));
+		dialog.querySelector<HTMLButtonElement>('[data-capture="viewport"]')!.click();
+		await vi.waitFor(() => expect(dialog.open).toBe(true));
+		submitButton.click();
+		await vi.waitFor(() => expect(dialog.querySelector('[role="status"]')?.textContent).toBe('送信に失敗しました（Service unavailable）。'));
+		expect(dialog.open).toBe(true);
+		expect(textarea.value).toBe('再送する下書き');
+		expect(dialog.querySelector('img')?.getAttribute('src')).toBe('data:image/webp;base64,YWJjZA==');
+		expect(submitButton.disabled).toBe(false);
+		expect(alert).not.toHaveBeenCalled();
+
+		alert.mockImplementationOnce(async () => {
+			expect(dialog.open).toBe(false);
+			expect(dialog.isConnected).toBe(false);
+		});
+		submitButton.click();
+		await vi.waitFor(() => expect(alert).toHaveBeenCalledExactlyOnceWith({
+			type: 'success',
+			title: 'フィードバックを送信しました',
+			text: 'ご協力ありがとうございます。\n受付 ID: rep_retry',
+		}));
+		expect(requests).toHaveBeenCalledTimes(2);
+		expect(requests.mock.lastCall?.[1]?.body).toBe(requests.mock.calls[0][1]?.body);
+	});
+
 	test('preserves draft, counter and opt-out across category changes and screenshot capture', async () => {
 		const { icon } = addTarget();
 		const canvas = document.createElement('canvas');
@@ -159,7 +322,8 @@ describe('Misskey.io feedback', () => {
 
 		const requests = vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId: 'rep_screenshot' }));
 		submit(dialog);
-		await vi.waitFor(() => expect(dialog.querySelector('[role="status"]')?.textContent).toContain('rep_screenshot'));
+		await vi.waitFor(() => expect(alert).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('rep_screenshot') })));
+		expect(dialog.isConnected).toBe(false);
 		expect(JSON.parse(String(requests.mock.lastCall?.[1]?.body))).toMatchObject({
 			category: 'feature',
 			message: '下書き',
@@ -201,7 +365,8 @@ describe('Misskey.io feedback', () => {
 			const dialog = getDialog();
 			dialog.querySelector('textarea')!.value = `不具合の詳細 ${account.token}`;
 			submit(dialog);
-			await vi.waitFor(() => expect(dialog.querySelector('[role="status"]')?.textContent).toContain('rep_example'));
+			await vi.waitFor(() => expect(alert).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('rep_example') })));
+			expect(dialog.isConnected).toBe(false);
 
 			const [url, params] = requests.mock.lastCall!;
 			expect(url).toBe('https://feedback.misskey.io/api/reports');
@@ -228,10 +393,13 @@ describe('Misskey.io feedback', () => {
 			expect(payload.diagnostics.errors.at(-1)).toMatchObject({ kind: 'unhandledrejection', message: 'Example rejection' });
 			expect(params?.body).not.toContain('discarded');
 
-			dialog.querySelector('input')!.checked = false;
-			dialog.querySelector('textarea')!.value = '診断情報なし';
-			submit(dialog);
-			await vi.waitFor(() => expect(dialog.querySelector('textarea')?.value).toBe(''));
+			openIoFeedbackModal();
+			const optOutDialog = getDialog();
+			optOutDialog.querySelector('input')!.checked = false;
+			optOutDialog.querySelector('textarea')!.value = '診断情報なし';
+			submit(optOutDialog);
+			await vi.waitFor(() => expect(alert).toHaveBeenCalledTimes(2));
+			expect(optOutDialog.isConnected).toBe(false);
 			const optOutPayload = JSON.parse(String(requests.mock.lastCall?.[1]?.body));
 			expect(optOutPayload.includeDiagnostics).toBe(false);
 			expect(optOutPayload).not.toHaveProperty('diagnostics');

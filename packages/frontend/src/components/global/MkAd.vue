@@ -4,7 +4,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 -->
 
 <template>
-<div v-if="chosen && !shouldHide">
+<div v-if="managedPending && !shouldHide" ref="slotEl" :style="reserveStyle" aria-hidden="true"></div>
+<div v-else-if="chosen && !shouldHide" ref="slotEl">
 	<div
 		v-if="!showMenu"
 		:class="[$style.main, {
@@ -31,6 +32,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 					:class="$style.img"
 					:hash="chosen.imageBlurhash"
 					:src="hideSensitive ? null : chosen.imageUrl"
+					:alt="isManaged(chosen) ? chosen.alt : ''"
 					:forceBlurhash="hideSensitive"
 					:cover="false"
 					:width="adDimensions.width"
@@ -60,8 +62,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <script lang="ts" setup>
 /* eslint-disable id-denylist */
-import { ref, computed, onActivated, onMounted, watch } from 'vue';
+import { ref, computed, onActivated, onMounted, useTemplateRef, watch } from 'vue';
 import { url as local, host } from '@@/js/config.js';
+import { getScrollContainer } from '@@/js/scroll.js';
+import type { ManagedAdView } from '@/composables/use-managed-ad.js';
 import { i18n } from '@/i18n.js';
 import { instance } from '@/instance.js';
 import MkButton from '@/components/MkButton.vue';
@@ -72,8 +76,10 @@ import { $i } from '@/i.js';
 import { prefer } from '@/preferences.js';
 import { usageReport } from '@/utility/usage-report.js';
 import { sensitiveContentConsent, requestSensitiveContentConsent } from '@/utility/sensitive-content-consent.js';
+import { isMkAdSelf, shouldBypassManagedAd, useManagedAd } from '@/composables/use-managed-ad.js';
 
 type Ad = (typeof instance)['ads'][number];
+const ALL_PLACES = ['square', 'horizontal', 'horizontal-big', 'vertical'] as const;
 
 const props = defineProps<{
 	preferForms?: string[];
@@ -138,9 +144,9 @@ const choseAd = (): Ad | null => {
 	return null;
 };
 
-const chosen = ref(choseAd());
-
-const self = computed(() => chosen.value?.url.startsWith(local));
+// useManagedAd の currentId 監視より前に宣言する
+const chosen = ref<Ad | ManagedAdView | null>(null);
+const slotEl = useTemplateRef<HTMLElement>('slotEl');
 
 const shouldHide = computed(() => {
 	const hideByPolicy = !prefer.s.forceShowAds && $i && $i.policies.canHideAds && (props.specify == null);
@@ -151,6 +157,46 @@ const shouldHide = computed(() => {
 	if (prefer.s.displayOfSensitiveAds === 'filtered') return true;
 	return sensitiveContentConsent.value === false;
 });
+
+function reportLegacyView(ad: Ad | ManagedAdView | null): void {
+	if (shouldHide.value || ad == null || isManaged(ad)) return;
+	usageReport({
+		t: Math.floor(Date.now() / 1000),
+		e: 'a',
+		i: ad.id,
+		a: 'v',
+	});
+}
+
+const { pending: managedPending, reserveStyle, isManaged } = useManagedAd({
+	slotEl,
+	origin: globalThis.location.origin,
+	enabled: () => !shouldBypassManagedAd({
+		specify: props.specify,
+		forceShowAds: prefer.s.forceShowAds,
+		canHideAds: Boolean($i?.policies.canHideAds),
+	}),
+	places: () => (props.preferForms && props.preferForms.length > 0 ? props.preferForms : ALL_PLACES),
+	mutedIds: () => store.s.mutedAds,
+	excludeSensitive: () => excludeSensitive.value,
+	currentId: () => chosen.value?.id,
+	scrollRoot: () => (slotEl.value ? getScrollContainer(slotEl.value) : null),
+	onResolve: (ad) => {
+		if (ad != null) {
+			chosen.value = ad;
+		} else {
+			const fallbackAd = choseAd();
+			chosen.value = fallbackAd;
+			reportLegacyView(fallbackAd);
+		}
+	},
+});
+
+if (!managedPending.value) {
+	chosen.value = choseAd();
+}
+
+const self = computed(() => isMkAdSelf(chosen.value, local, isManaged(chosen.value)));
 
 const adDimensions = computed(() => {
 	switch (chosen.value?.place) {
@@ -189,15 +235,23 @@ watch([excludeSensitive, chosen], () => {
 
 function reduceFrequency(): void {
 	if (chosen.value == null) return;
-	if (store.s.mutedAds.includes(chosen.value.id)) return;
-	store.push('mutedAds', chosen.value.id);
+	const current = chosen.value;
+	const managedAd = isManaged(current) ? current : null;
+	const alreadyMuted = store.s.mutedAds.includes(current.id);
+	if (alreadyMuted && (!managedAd?.advertiserKey || store.s.mutedAds.includes(managedAd.advertiserKey))) return;
+	if (!alreadyMuted) {
+		store.push('mutedAds', current.id);
+	}
+	if (managedAd?.advertiserKey && !store.s.mutedAds.includes(managedAd.advertiserKey)) {
+		store.push('mutedAds', managedAd.advertiserKey);
+	}
 	os.success();
 	chosen.value = choseAd();
 	showMenu.value = false;
 }
 
 function onAdClicked(): void {
-	if (chosen.value == null) return;
+	if (chosen.value == null || isManaged(chosen.value)) return;
 	usageReport({
 		t: Math.floor(Date.now() / 1000),
 		e: 'a',
@@ -207,17 +261,18 @@ function onAdClicked(): void {
 }
 
 async function showHiddenSensitiveAd(ev: MouseEvent) {
-	if (!hideSensitive.value) return;
-	if (chosen.value == null || !chosen.value.isSensitive) return;
+	const ad = chosen.value;
+	if (!hideSensitive.value || !ad?.isSensitive) return;
 
 	ev.preventDefault();
 	ev.stopPropagation();
 
 	// `displayOfSensitiveAds` is the "master" switch; when filtered, don't allow revealing.
-	if (prefer.s.displayOfSensitiveAds === 'filtered') return;
+	if (excludeSensitive.value) return;
 
 	if (sensitiveContentConsent.value !== true) {
 		const allowed = await requestSensitiveContentConsent();
+		if (chosen.value !== ad) return;
 		if (!allowed) {
 			if (props.specify == null) {
 				chosen.value = choseAd();
@@ -227,27 +282,15 @@ async function showHiddenSensitiveAd(ev: MouseEvent) {
 		}
 	}
 
-	hideSensitive.value = false;
+	if (!shouldHide.value) hideSensitive.value = false;
 }
 
 onMounted(() => {
-	if (shouldHide.value || chosen.value == null) return;
-	usageReport({
-		t: Math.floor(Date.now() / 1000),
-		e: 'a',
-		i: chosen.value.id,
-		a: 'v',
-	});
+	reportLegacyView(chosen.value);
 });
 
 onActivated(() => {
-	if (shouldHide.value || chosen.value == null) return;
-	usageReport({
-		t: Math.floor(Date.now() / 1000),
-		e: 'a',
-		i: chosen.value.id,
-		a: 'v',
-	});
+	reportLegacyView(chosen.value);
 });
 </script>
 

@@ -1,0 +1,692 @@
+/*
+ * SPDX-FileCopyrightText: syuilo and misskey-project
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { $i } from '@/i.js';
+
+const endpoint = 'https://feedback.misskey.io/api/reports';
+const ignoreSelector = '[data-feedback-ignore]';
+const maxMessageLength = 500;
+const maxScreenshotBytes = 1_500_000;
+const redacted = '[REDACTED_SECRET]';
+const secretKeys = 'i|token|password|passwd|secret|api[-_]?key|(?:access|refresh|session|id)[-_]?token|session|private[-_]?key|client[-_]?secret|authorization|(?:set[-_]?)?cookie';
+const secretKey = new RegExp(`^(?:${secretKeys})$`, 'i');
+const quotedSecret = new RegExp(`((?:^|[^\\w-])["']?(?:${secretKeys})["']?\\s*[:=]\\s*)(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*')`, 'gi');
+const bareSecret = new RegExp(`((?:^|[^\\w?&#=-])(?:${secretKeys})\\s*[:=][ \\t]*)(?!["'\\[])[^\\s,;<>}\\]]+`, 'gi');
+
+export function redactIoFeedbackSecrets(text: string): string {
+	const token = $i?.token;
+	return (token ? text.replaceAll(token, redacted) : text)
+		.replace(/(https?:\/\/)[^\s/?#@]+@/gi, `$1${redacted}@`)
+		.replace(/([?&#])([^?&#=\s"'<>]+)=([^&#\s"'<>]*)/g, (match, separator: string, key: string) =>
+			secretKey.test(new URLSearchParams(`${key}=`).keys().next().value ?? '') ? `${separator}${key}=${redacted}` : match)
+		.replace(quotedSecret, `$1"${redacted}"`)
+		.replace(/(\b(?:set-)?cookie[ \t]*[:=][ \t]*)[^\s"'\[][^\r\n]*?(?=\s+(?:cf-ray\s*[:=]|https?:\/\/)|$)/gim, `$1${redacted}`)
+		.replace(/(\bauthorization[ \t]*[:=][ \t]*)(?:bearer|basic)[ \t]+[^\s,;"'<>]+/gi, `$1${redacted}`)
+		.replace(/\b(Bearer)[ \t]+[\w.+/~=-]{12,}/gi, `$1 ${redacted}`)
+		.replace(bareSecret, `$1${redacted}`)
+		.replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, redacted)
+		.replace(/\b(?:gh[pousr]_[\w]{20,}|github_pat_[\w]{20,}|xox[baprs]-[\w-]{16,}|ATATT3xFfGF0[\w=+-]{20,}|sk-[\w-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/g, redacted);
+}
+
+type ErrorKind = 'error' | 'unhandledrejection' | 'console.error';
+
+const errors: { kind: ErrorKind; message: string; stack?: string; timestamp: string }[] = [];
+const failedApis: { method: string; endpoint: string; status: number; cfRay?: string; timestamp: string }[] = [];
+let installed = false;
+let uiMode: string | undefined;
+
+export function setIoFeedbackUiMode(mode: string | null | undefined) {
+	uiMode = mode ?? undefined;
+}
+
+export function detectIoFeedbackDeviceType(): 'mobile' | 'tablet' | 'desktop' {
+	const { userAgent, maxTouchPoints } = navigator;
+	if (/iPad|Tablet/i.test(userAgent) || (/Macintosh/i.test(userAgent) && maxTouchPoints > 1) ||
+		(/Android/i.test(userAgent) && !/Mobile/i.test(userAgent))) {
+		return 'tablet';
+	}
+
+	const userAgentData: unknown = 'userAgentData' in navigator ? navigator.userAgentData : undefined;
+	const isMobile = typeof userAgentData === 'object' && userAgentData !== null &&
+		'mobile' in userAgentData && userAgentData.mobile === true;
+	return isMobile || /iPhone|iPod|Mobile/i.test(userAgent) ? 'mobile' : 'desktop';
+}
+
+function formatError(value: unknown): string {
+	if (typeof value === 'string') return value;
+	if (value instanceof Error) return `${value.name}: ${value.message}`;
+	try {
+		if (typeof value !== 'object') return String(value);
+		return String(JSON.stringify(value));
+	} catch {
+		return '[Unserializable error]';
+	}
+}
+
+function recordError(kind: ErrorKind, value: unknown, stack?: string) {
+	errors.push({
+		kind,
+		message: redactIoFeedbackSecrets(formatError(value)).slice(0, 2000),
+		stack: stack ? redactIoFeedbackSecrets(stack).slice(0, 2000) : undefined,
+		timestamp: new Date().toISOString(),
+	});
+	if (errors.length > 40) errors.shift();
+}
+
+export function installIoFeedbackCollector() {
+	if (installed) return;
+	installed = true;
+
+	window.addEventListener('error', event => {
+		recordError('error', event.error instanceof Error ? event.error : event.message || 'Error', event.error instanceof Error ? event.error.stack : undefined);
+	});
+	window.addEventListener('unhandledrejection', event => {
+		recordError('unhandledrejection', event.reason, event.reason instanceof Error ? event.reason.stack : undefined);
+	});
+
+	const originalConsoleError = console.error;
+	console.error = (...args: unknown[]) => {
+		try {
+			recordError('console.error', args.map(formatError).join(' '));
+		} catch {
+			// Formatting a diagnostic must never interfere with the original call.
+		}
+		originalConsoleError.apply(console, args);
+	};
+
+	const originalFetch = window.fetch.bind(window);
+	const collectFetch: typeof window.fetch = async (input, init) => {
+		const recordFailure = (status: number, cfRay?: string) => {
+			try {
+				const rawUrl = input instanceof Request ? input.url : String(input);
+				if (new URL(rawUrl, window.location.href).origin !== window.location.origin) return;
+				failedApis.push({
+					method: (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase().slice(0, 12),
+					endpoint: redactIoFeedbackSecrets(rawUrl).slice(0, 512),
+					status,
+					cfRay: cfRay?.trim().slice(0, 80),
+					timestamp: new Date().toISOString(),
+				});
+				if (failedApis.length > 25) failedApis.shift();
+			} catch {
+				// A malformed URL or diagnostic must not change fetch's result.
+			}
+		};
+
+		let response: Response;
+		try {
+			response = await originalFetch(input, init);
+		} catch (err) {
+			if (!(err instanceof DOMException && err.name === 'AbortError')) recordFailure(0);
+			throw err;
+		}
+		if (response.status >= 400) recordFailure(response.status, response.headers.get('cf-ray') ?? undefined);
+		return response;
+	};
+	Object.assign(window, { fetch: collectFetch });
+}
+
+const snapSelector = 'button, a, article, section, nav, header, footer, aside, form, dialog, [role], [data-testid]';
+const tinySelector = 'svg, path, circle, rect, line, polyline, polygon, g, use, i, span, b, strong, em, small';
+
+function elementLabel(element: Element): string {
+	const label = [
+		element.getAttribute('aria-label')?.trim(),
+		element.getAttribute('title')?.trim(),
+		element.textContent.replace(/\s+/g, ' ').trim(),
+	].find(Boolean) ?? element.localName;
+	return redactIoFeedbackSecrets(label).slice(0, 160);
+}
+
+function isSecretInput(node: Element): boolean {
+	return (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) &&
+		(node.matches('input[type="password"], [autocomplete="current-password"], [autocomplete="new-password"], [autocomplete="one-time-code"]') ||
+			secretKey.test(node.name) || secretKey.test(node.id));
+}
+
+function snapshotElement(element: Element) {
+	const parts: string[] = [];
+	const doc = window.document;
+	for (let node: Element | null = element; node && node !== doc.body && node !== doc.documentElement && parts.length < 6; node = node.parentElement) {
+		const testId = node.getAttribute('data-testid');
+		if (testId) {
+			parts.unshift(`[data-testid="${CSS.escape(testId)}"]`);
+			break;
+		}
+		if (node.id) {
+			parts.unshift(`#${CSS.escape(node.id)}`);
+			break;
+		}
+		const tagName = node.localName;
+		const siblings = Array.from(node.parentElement?.children ?? []).filter(sibling => sibling.localName === tagName);
+		parts.unshift(siblings.length > 1 ? `${tagName}:nth-of-type(${siblings.indexOf(node) + 1})` : tagName);
+	}
+
+	const clone = element.cloneNode(true) as Element;
+	for (const node of clone.querySelectorAll(`${ignoreSelector}, script, style`)) node.remove();
+	for (const node of [clone, ...clone.querySelectorAll('*')]) {
+		if (isSecretInput(node)) {
+			node.removeAttribute('value');
+			if (node instanceof HTMLTextAreaElement) node.textContent = '';
+		}
+		for (const attr of Array.from(node.attributes)) {
+			const value = secretKey.test(attr.name.replace(/^data-/, '')) ? redacted : redactIoFeedbackSecrets(attr.value);
+			if (value !== attr.value) attr.value = value;
+		}
+	}
+	const textNodes = doc.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+	while (textNodes.nextNode()) {
+		const node = textNodes.currentNode;
+		if (node instanceof Text) node.data = redactIoFeedbackSecrets(node.data);
+	}
+
+	const { x, y, width, height } = element.getBoundingClientRect();
+	return {
+		selector: redactIoFeedbackSecrets(parts.join(' > ')).slice(0, 512),
+		tagName: element.localName.slice(0, 64),
+		accessibleName: elementLabel(clone),
+		role: redactIoFeedbackSecrets(element.getAttribute('role') ?? '').slice(0, 64) || undefined,
+		rect: { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) },
+		domSnippet: redactIoFeedbackSecrets(clone.outerHTML).slice(0, 8192),
+	};
+}
+
+function blockInput(event: Event) {
+	event.preventDefault();
+	event.stopImmediatePropagation();
+}
+
+function isKeyboardClick(event: MouseEvent) {
+	return event.detail === 0 && !('pointerType' in event && event.pointerType);
+}
+
+export function startIoFeedbackPicker(onSelect?: (target: Element) => void): Promise<Element | null> {
+	const doc = window.document;
+	const overlay = doc.createElement('div');
+	const bar = doc.createElement('div');
+	overlay.setAttribute('data-feedback-ignore', '');
+	bar.setAttribute('data-feedback-ignore', '');
+	overlay.hidden = true;
+	Object.assign(overlay.style, {
+		position: 'fixed', pointerEvents: 'none', zIndex: '2147483645', boxSizing: 'border-box',
+		border: '2px solid var(--MI_THEME-accent)', borderRadius: '6px',
+		background: 'color-mix(in srgb, var(--MI_THEME-accent) 16%, transparent)',
+	});
+	Object.assign(bar.style, {
+		position: 'fixed', left: '50%', bottom: 'max(20px, env(safe-area-inset-bottom))', transform: 'translateX(-50%)',
+		zIndex: '2147483646', display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 14px',
+		boxSizing: 'border-box', borderRadius: '20px', width: 'max-content', maxWidth: 'calc(100% - 24px)',
+		background: 'var(--MI_THEME-panel)', color: 'var(--MI_THEME-fg)', border: '1px solid var(--MI_THEME-divider)',
+		boxShadow: '0 8px 28px rgba(0,0,0,.45)', fontSize: '13px',
+	});
+	bar.innerHTML = `
+		<span role="status" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">問題のある場所を選択してください（Esc で中止）</span>
+		<button class="_button" type="button" style="flex-shrink:0;color:var(--MI_THEME-accent)" hidden>ここを選択</button>
+		<button class="_button" type="button" style="flex-shrink:0">キャンセル</button>
+	`;
+	const status = queryRequired<HTMLSpanElement>(bar, 'span');
+	const [confirmButton, cancelButton] = bar.querySelectorAll('button');
+	const instructions = status.textContent;
+	const listeners = new AbortController();
+	const capture = { capture: true, signal: listeners.signal };
+	let highlighted: Element | null = null;
+	let touchTarget: Element | null = null;
+	let pointerType = '';
+
+	function pickAt(event: MouseEvent): Element | null {
+		const candidate = doc.elementsFromPoint(event.clientX, event.clientY).find(element =>
+			element !== doc.body && element !== doc.documentElement && !element.closest(ignoreSelector));
+		if (!candidate) return null;
+		return candidate.matches(tinySelector) ? candidate.closest(snapSelector) ?? candidate : candidate;
+	}
+
+	function highlight(target: Element | null) {
+		highlighted = target;
+		overlay.hidden = target == null;
+		confirmButton.hidden = target == null || target !== touchTarget;
+		status.textContent = target == null ? instructions : `${target === touchTarget ? '選択中' : '選択対象'}: ${elementLabel(target)}`;
+		if (!target) return;
+		const rect = target.getBoundingClientRect();
+		Object.assign(overlay.style, {
+			left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px`,
+		});
+	}
+
+	return new Promise((resolve, reject) => {
+		const finish = (target: Element | null) => {
+			try {
+				if (target) onSelect?.(target);
+				resolve(target);
+			} catch (err) {
+				reject(err);
+			} finally {
+				listeners.abort();
+				overlay.remove();
+				bar.remove();
+			}
+		};
+		const isPickerControl = (target: EventTarget | null) => target instanceof Node && bar.contains(target);
+
+		window.addEventListener('pointermove', event => {
+			if (event.pointerType !== 'mouse' || isPickerControl(event.target)) return;
+			touchTarget = null;
+			highlight(pickAt(event));
+		}, capture);
+		window.addEventListener('pointerdown', event => {
+			if (isPickerControl(event.target)) return;
+			pointerType = event.pointerType;
+			if (pointerType === 'mouse') event.preventDefault();
+			event.stopImmediatePropagation();
+		}, capture);
+		window.addEventListener('pointerup', event => {
+			if (!isPickerControl(event.target)) event.stopImmediatePropagation();
+		}, capture);
+		window.addEventListener('pointercancel', () => { pointerType = ''; }, capture);
+		window.addEventListener('click', event => {
+			if (isPickerControl(event.target)) return;
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			if (event.button !== 0 || (event.detail === 0 && !pointerType)) return;
+			const target = pickAt(event);
+			const type = event instanceof PointerEvent ? event.pointerType || pointerType : pointerType;
+			pointerType = '';
+			if (target && (type === 'mouse' || target === touchTarget)) {
+				finish(target);
+			} else {
+				touchTarget = target;
+				highlight(target);
+			}
+		}, capture);
+		window.addEventListener('keydown', event => {
+			if (event.key === 'Escape') {
+				blockInput(event);
+				finish(null);
+			} else if (event.key === 'Tab') {
+				blockInput(event);
+				const next = !confirmButton.hidden && doc.activeElement !== confirmButton ? confirmButton : cancelButton;
+				next.focus({ preventScroll: true });
+			} else if (!isPickerControl(event.target) || (event.key !== 'Enter' && event.key !== ' ')) {
+				blockInput(event);
+			}
+		}, capture);
+		// Keep native button activation without forwarding its keys to page shortcuts.
+		bar.addEventListener('keydown', event => event.stopPropagation());
+		window.addEventListener('scroll', () => highlight(highlighted?.isConnected ? highlighted : null), capture);
+		window.addEventListener('resize', () => highlight(highlighted?.isConnected ? highlighted : null), capture);
+		confirmButton.addEventListener('click', () => finish(touchTarget?.isConnected ? touchTarget : null));
+		cancelButton.addEventListener('click', () => finish(null));
+		doc.body.append(overlay, bar);
+		cancelButton.focus({ preventScroll: true });
+	});
+}
+
+type ElementSnapshot = ReturnType<typeof snapshotElement>;
+
+function lockScreenshot() {
+	const overlay = window.document.createElement('div');
+	overlay.setAttribute('data-feedback-ignore', '');
+	Object.assign(overlay.style, {
+		position: 'fixed', inset: '0', zIndex: '2147483646', cursor: 'wait', touchAction: 'none', userSelect: 'none',
+		background: 'rgba(0, 0, 0, 0.18)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px',
+	});
+	const status = window.document.createElement('div');
+	status.setAttribute('role', 'status');
+	status.setAttribute('aria-live', 'polite');
+	status.textContent = 'スクリーンショットを撮影中…（操作せずにお待ちください）';
+	Object.assign(status.style, {
+		padding: '12px 16px', borderRadius: 'var(--MI-radius)', textAlign: 'center',
+		background: 'var(--MI_THEME-panel)', color: 'var(--MI_THEME-fg)',
+		border: '1px solid var(--MI_THEME-divider)',
+	});
+	overlay.append(status);
+	const listeners = new AbortController();
+	const options = { capture: true, passive: false, signal: listeners.signal };
+	for (const type of [
+		'pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'mousedown', 'mouseup',
+		'click', 'dblclick', 'auxclick', 'contextmenu', 'touchstart', 'touchmove', 'touchend', 'touchcancel',
+		'wheel', 'keydown', 'keyup',
+	]) {
+		window.addEventListener(type, blockInput, options);
+	}
+	window.document.body.append(overlay);
+	return () => {
+		listeners.abort();
+		overlay.remove();
+	};
+}
+
+function waitForScreenshotPaint() {
+	if (typeof window.requestAnimationFrame !== 'function') return;
+	return new Promise<void>(resolve => {
+		// Leave a paint between callbacks, with a timeout when frames are paused.
+		let frame = window.requestAnimationFrame(() => {
+			frame = window.requestAnimationFrame(() => {
+				window.clearTimeout(timeout);
+				resolve();
+			});
+		});
+		const timeout = window.setTimeout(() => {
+			window.cancelAnimationFrame(frame);
+			resolve();
+		}, 100);
+	});
+}
+
+function queryRequired<T extends Element>(container: Element, selector: string): T {
+	const element = container.querySelector<T>(selector);
+	if (!element) throw new Error(`Missing feedback element: ${selector}`);
+	return element;
+}
+
+async function captureScreenshot(rect?: ElementSnapshot['rect']) {
+	const { domToCanvas } = await import('modern-screenshot');
+	await waitForScreenshotPaint();
+	const doc = window.document;
+	const width = window.innerWidth;
+	const height = window.innerHeight;
+	const canvas = await domToCanvas(doc.documentElement, {
+		width,
+		height,
+		scale: Math.min(window.devicePixelRatio || 1, 1.5),
+		features: { restoreScrollPosition: true },
+		filter: node => {
+			if (node instanceof Element) {
+				if (node.matches(ignoreSelector) || isSecretInput(node)) return false;
+				if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {
+					return node.value === redactIoFeedbackSecrets(node.value);
+				}
+			}
+			return !(node instanceof Text) || node.data === redactIoFeedbackSecrets(node.data);
+		},
+	});
+
+	if (rect) {
+		const ctx = canvas.getContext('2d');
+		if (!ctx) throw new Error('Canvas 2D context unavailable');
+		ctx.scale(canvas.width / width, canvas.height / height);
+		ctx.fillStyle = 'rgba(134, 179, 0, 0.14)';
+		ctx.strokeStyle = '#86b300';
+		ctx.lineWidth = 3;
+		ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
+		ctx.strokeRect(rect.x, rect.y, rect.width, rect.height);
+	}
+
+	let image = canvas;
+	for (let attempt = 0; attempt < 3; attempt++) {
+		for (const mimeType of ['image/webp', 'image/jpeg']) {
+			for (const quality of [0.82, 0.65, 0.48]) {
+				const prefix = `data:${mimeType};base64,`;
+				const dataUrl = image.toDataURL(mimeType, quality);
+				if (!dataUrl.startsWith(prefix)) continue;
+				const base64 = dataUrl.slice(prefix.length);
+				if (base64.length > 0 && base64.length <= maxScreenshotBytes / 3 * 4) {
+					return { dataUrl, base64, mimeType };
+				}
+			}
+		}
+
+		const scaled = doc.createElement('canvas');
+		scaled.width = Math.max(1, Math.round(image.width * 0.6));
+		scaled.height = Math.max(1, Math.round(image.height * 0.6));
+		const ctx = scaled.getContext('2d');
+		if (!ctx) throw new Error('Canvas 2D context unavailable');
+		ctx.drawImage(image, 0, 0, scaled.width, scaled.height);
+		image = scaled;
+	}
+	throw new Error('Screenshot exceeds size limit');
+}
+
+export function openIoFeedbackModal(openEvent?: MouseEvent) {
+	const doc = window.document;
+	if (doc.querySelector('.io-feedback-dialog')) return;
+
+	const opener = openEvent?.currentTarget instanceof HTMLElement ? openEvent.currentTarget : doc.activeElement;
+	const keyboardOpener = opener instanceof HTMLElement && opener.matches(':focus-visible') && (!openEvent || isKeyboardClick(openEvent));
+	if (!keyboardOpener && opener instanceof HTMLElement) opener.blur();
+	const dialog = doc.createElement('dialog');
+	dialog.className = 'io-feedback-dialog';
+	dialog.setAttribute('data-feedback-ignore', '');
+	dialog.setAttribute('aria-labelledby', 'io-feedback-title');
+	dialog.innerHTML = `
+		<style>
+			.io-feedback-dialog {
+				width: min(520px, calc(100% - 32px)); max-height: 90dvh; overflow: auto;
+				box-sizing: border-box; padding: 20px; border-radius: 14px;
+				background: var(--MI_THEME-panel); color: var(--MI_THEME-fg);
+				border: 1px solid var(--MI_THEME-divider); box-shadow: 0 20px 60px #0007;
+			}
+			.io-feedback-dialog::backdrop { background: #0009; }
+			.io-feedback-dialog h2 { font-size: 16px; margin: 0 0 14px; }
+			.io-feedback-dialog fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+			.io-feedback-dialog .actions { display: flex; gap: 8px; margin: 0 0 12px; }
+			.io-feedback-dialog .actions > button { flex: 1; }
+			.io-feedback-dialog button {
+				padding: 9px 12px; border-radius: 9px; cursor: pointer; color: inherit;
+				background: transparent; border: 1px solid var(--MI_THEME-divider);
+			}
+			.io-feedback-dialog button[aria-pressed="true"] {
+				border-color: var(--MI_THEME-accent); background: var(--MI_THEME-accentedBg);
+			}
+			.io-feedback-dialog button[type="submit"] {
+				background: var(--MI_THEME-accent); color: var(--MI_THEME-fgOnAccent);
+			}
+			.io-feedback-dialog button:disabled { opacity: .55; cursor: wait; }
+			.io-feedback-dialog textarea {
+				display: block; width: 100%; min-height: 110px; resize: vertical; box-sizing: border-box;
+				background: var(--MI_THEME-bg); color: inherit; padding: 10px 12px;
+				border: 1px solid var(--MI_THEME-divider); border-radius: 9px; font: inherit;
+			}
+			.io-feedback-dialog small { display: block; margin: 4px 0 12px; opacity: .8; }
+			.io-feedback-dialog label { display: flex; align-items: flex-start; gap: 8px; }
+			.io-feedback-dialog figure { margin: 0 0 12px; padding: 10px; border: 1px solid var(--MI_THEME-divider); border-radius: 9px; }
+			.io-feedback-dialog img { display: block; width: 100%; max-height: 180px; object-fit: contain; }
+			.io-feedback-dialog [hidden] { display: none; }
+			.io-feedback-dialog figcaption, .io-feedback-dialog footer { display: flex; gap: 8px; align-items: center; }
+			.io-feedback-dialog figcaption { justify-content: space-between; }
+			.io-feedback-dialog footer { justify-content: flex-end; }
+		</style>
+		<h2 id="io-feedback-title">フィードバックを送信</h2>
+		<form>
+			<fieldset>
+				<div class="actions" role="group" aria-label="フィードバックの種類">
+					<button type="button" data-category="bug" aria-pressed="true">バグ・不具合の報告</button>
+					<button type="button" data-category="feature" aria-pressed="false">機能改善の要望</button>
+				</div>
+				<small>アカウントやモデレーションに関するお問い合わせは、<a href="https://go.misskey.io/support" target="_blank" rel="noopener noreferrer">公式サポート</a>へお願いします。</small>
+				<div class="actions">
+					<button type="button" data-capture="element">場所を選択</button>
+					<button type="button" data-capture="viewport">画面全体をスクリーンショット</button>
+				</div>
+				<figure hidden>
+					<img alt="添付スクリーンショットプレビュー">
+					<figcaption><span></span><button type="button" data-clear>クリア</button></figcaption>
+				</figure>
+				<textarea aria-label="フィードバックの内容" maxlength="${maxMessageLength}" required></textarea>
+				<small data-counter style="text-align:right">0 / ${maxMessageLength}</small>
+				<label>
+					<input type="checkbox" checked>
+					<span>診断情報を含める
+						<small>不具合の調査に必要なエラーログやブラウザ・画面情報などを送信します。</small>
+					</span>
+				</label>
+			</fieldset>
+			<p role="status" hidden></p>
+			<footer>
+				<button type="button" data-close>閉じる</button>
+				<button type="submit">送信する</button>
+			</footer>
+		</form>
+	`;
+
+	const form = queryRequired<HTMLFormElement>(dialog, 'form');
+	const fields = queryRequired<HTMLFieldSetElement>(form, 'fieldset');
+	const textarea = queryRequired<HTMLTextAreaElement>(fields, 'textarea');
+	const checkbox = queryRequired<HTMLInputElement>(fields, 'input');
+	const counter = queryRequired(fields, '[data-counter]');
+	const categoryButtons = fields.querySelectorAll('button[data-category]');
+	const preview = queryRequired<HTMLElement>(fields, 'figure');
+	const image = queryRequired<HTMLImageElement>(preview, 'img');
+	const caption = queryRequired(preview, 'span');
+	const status = queryRequired<HTMLParagraphElement>(form, 'p');
+	const submitButton = queryRequired<HTMLButtonElement>(form, 'button[type="submit"]');
+	const closeButton = queryRequired<HTMLButtonElement>(form, 'button[data-close]');
+	let category: 'bug' | 'feature' = 'bug';
+	let selectedElement: ElementSnapshot | undefined;
+	let screenshot: Awaited<ReturnType<typeof captureScreenshot>> | undefined;
+	let keyboardSubmit = false;
+
+	function closeDialog(keyboard: boolean) {
+		dialog.close();
+		dialog.remove();
+		if (opener instanceof HTMLElement) {
+			if (keyboard && keyboardOpener && opener.isConnected) opener.focus({ preventScroll: true });
+			else if (doc.activeElement === opener) opener.blur();
+		}
+	}
+
+	function updateCategory() {
+		for (const button of categoryButtons) button.setAttribute('aria-pressed', String(button.getAttribute('data-category') === category));
+		textarea.placeholder = category === 'bug' ? '起きた現象や操作手順を入力してください（最大500文字）' : '改善してほしい点や欲しい機能を入力してください（最大500文字）';
+	}
+
+	function showStatus(text: string) {
+		status.textContent = text;
+		status.hidden = !text;
+	}
+
+	function updatePreview() {
+		preview.hidden = !screenshot && !selectedElement;
+		image.hidden = !screenshot;
+		if (screenshot) image.src = screenshot.dataUrl;
+		else image.removeAttribute('src');
+		caption.textContent = selectedElement ? `選択箇所: ${selectedElement.accessibleName}` : '画面全体のスクリーンショット';
+	}
+
+	for (const button of categoryButtons) {
+		button.addEventListener('click', () => {
+			category = button.getAttribute('data-category') === 'feature' ? 'feature' : 'bug';
+			updateCategory();
+		});
+	}
+	for (const button of fields.querySelectorAll<HTMLButtonElement>('button[data-capture]')) {
+		button.addEventListener('click', async () => {
+			let unlockScreenshot: (() => void) | undefined;
+
+			function prepareCapture(element?: Element) {
+				unlockScreenshot = lockScreenshot();
+				selectedElement = element ? snapshotElement(element) : undefined;
+				screenshot = undefined;
+			}
+
+			dialog.close();
+			showStatus('');
+			try {
+				if (button.dataset.capture === 'element') {
+					if (await startIoFeedbackPicker(prepareCapture) === null) return;
+				} else {
+					prepareCapture();
+				}
+				screenshot = await captureScreenshot(selectedElement?.rect);
+			} catch {
+				showStatus('スクリーンショットの取得に失敗しました。');
+			} finally {
+				unlockScreenshot?.();
+				updatePreview();
+				dialog.showModal();
+				button.focus();
+			}
+		});
+	}
+	queryRequired(fields, 'button[data-clear]').addEventListener('click', () => {
+		selectedElement = undefined;
+		screenshot = undefined;
+		updatePreview();
+	});
+	textarea.addEventListener('input', () => { counter.textContent = `${textarea.value.length} / ${maxMessageLength}`; });
+	closeButton.addEventListener('click', event => closeDialog(isKeyboardClick(event)));
+	dialog.addEventListener('keydown', event => {
+		if (event.key !== 'Escape') return;
+		blockInput(event);
+		if (!submitButton.disabled) closeDialog(true);
+	});
+	dialog.addEventListener('cancel', event => {
+		event.preventDefault();
+		if (!submitButton.disabled) closeDialog(false);
+	});
+	submitButton.addEventListener('click', event => { keyboardSubmit = isKeyboardClick(event); });
+	form.addEventListener('submit', async event => {
+		event.preventDefault();
+		const restoreFocus = keyboardSubmit;
+		keyboardSubmit = false;
+		if (submitButton.disabled) return;
+		const message = textarea.value.trim();
+		if (!message || message.length > maxMessageLength) {
+			showStatus('内容を500文字以内で入力してください。');
+			return;
+		}
+		const includeDiagnostics = checkbox.checked;
+		const { pathname, search } = window.location;
+		const diagnostics = includeDiagnostics ? {
+			buildVersion: _VERSION_,
+			route: redactIoFeedbackSecrets(pathname + search).slice(0, 512),
+			viewport: { width: window.innerWidth, height: window.innerHeight, dpr: window.devicePixelRatio || 1 },
+			userAgent: navigator.userAgent,
+			isPwa: window.matchMedia('(display-mode: standalone)').matches ||
+				('standalone' in navigator && navigator.standalone === true),
+			deviceType: detectIoFeedbackDeviceType(),
+			uiMode,
+			language: navigator.language ? navigator.language.slice(0, 32) : undefined,
+			selectedElement,
+			errors,
+			failedApis,
+		} : undefined;
+		fields.disabled = closeButton.disabled = submitButton.disabled = true;
+		submitButton.textContent = '送信中…';
+		showStatus('');
+		let reportId: string;
+		try {
+			const response = await window.fetch(endpoint, {
+				method: 'POST',
+				credentials: 'omit',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					category,
+					message: redactIoFeedbackSecrets(message),
+					buildVersion: _VERSION_,
+					includeDiagnostics,
+					diagnostics,
+					screenshotBase64: screenshot?.base64,
+					screenshotMimeType: screenshot?.mimeType,
+					clientUserHint: $i ? { userId: $i.id, username: $i.username } : undefined,
+				}),
+			});
+			if (!response.ok) {
+				const body: { error?: string } | null = await response.json().catch(() => null);
+				throw new Error(body?.error ?? `HTTP ${response.status}`);
+			}
+			const result: { reportId?: string } = await response.json();
+			if (typeof result.reportId !== 'string' || !result.reportId) throw new Error('受付 ID を確認できませんでした。');
+			reportId = result.reportId;
+		} catch (err) {
+			const detail = err instanceof Error ? redactIoFeedbackSecrets(err.message) : '';
+			showStatus(detail ? `送信に失敗しました（${detail}）。` : '送信に失敗しました。');
+			return;
+		} finally {
+			fields.disabled = closeButton.disabled = submitButton.disabled = false;
+			submitButton.textContent = '送信する';
+		}
+		closeDialog(restoreFocus);
+		const os = await import('@/os.js');
+		void os.alert({
+			type: 'success',
+			title: 'フィードバックを送信しました',
+			text: `ご協力ありがとうございます。\n受付 ID: ${reportId}`,
+		});
+	});
+
+	updateCategory();
+	doc.body.append(dialog);
+	dialog.showModal();
+}

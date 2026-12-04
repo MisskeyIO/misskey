@@ -195,6 +195,35 @@ describe('MkUrlPreview', () => {
 		});
 	});
 
+	test('Sets the referrer policy for the separate-window YouTube player', async () => {
+		const url = 'https://www.youtube.com/embed/dQw4w9WgXcQ';
+		const player = render(MkYouTubePlayer, {
+			props: {
+				urlOrSummalyResult: {
+					url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+					title: null,
+					icon: null,
+					description: null,
+					thumbnail: null,
+					thumbnailStyle: null,
+					sitename: null,
+					player: { url, width: null, height: null, allow: [] },
+					activityPub: null,
+					fediverseCreator: null,
+				},
+			},
+			global: { directives, components, stubs: { MkWindow: { template: '<div><slot/></div>' } } },
+		});
+
+		const iframe = await waitFor(() => {
+			const iframe = player.container.querySelector('iframe');
+			assert.exists(iframe, 'iframe should exist');
+			return iframe;
+		});
+		assert.strictEqual(iframe.src, `${url}?autoplay=1&auto_play=1`);
+		assert.strictEqual(iframe.getAttribute('referrerpolicy'), 'strict-origin-when-cross-origin');
+	});
+
 	test('Having a player width should keep the fixed aspect ratio', async () => {
 		const iframe = await renderAndOpenPreview({
 			url: 'https://example.local',

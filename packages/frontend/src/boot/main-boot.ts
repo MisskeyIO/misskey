@@ -29,8 +29,11 @@ import { updateCurrentAccountPartial } from '@/accounts.js';
 import { signout } from '@/signout.js';
 import { unisonReload } from '@/utility/unison-reload.js';
 import { isBirthday } from '@/utility/is-birthday.js';
+import { installIoFeedbackCollector } from '@/utility/io-feedback.js';
 
 export async function mainBoot() {
+	installIoFeedbackCollector();
+
 	const { isClientUpdated } = await common(async () => {
 		let uiStyle = ui;
 		const searchParams = new URLSearchParams(window.location.search);

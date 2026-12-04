@@ -21,6 +21,7 @@ import type { EmojisRepository, MiRole, MiUser } from '@/models/_.js';
 import type { MiEmoji } from '@/models/Emoji.js';
 import type { MiMeta } from '@/models/Meta.js';
 import type { Serialized } from '@/types.js';
+import type { FindOptionsWhere } from 'typeorm';
 
 const parseEmojiStrRegexp = /^([-\w]+)(?:@([\w.-]+))?$/;
 
@@ -83,7 +84,10 @@ export class CustomEmojiService implements OnApplicationShutdown {
 	) {
 		this.logger = this.loggerService.getLogger('emoji');
 
-		this.emojisCache = new MemoryKVCache<MiEmoji | null>(1000 * 60 * 60 * 12); // 12h
+		const isOnlyQueue = process.env.MK_ONLY_QUEUE === 'true';
+		const isOnlyStreaming = process.env.MK_ONLY_STREAMING === 'true';
+		const emojisCacheLimit = isOnlyQueue ? 2_000 : isOnlyStreaming ? 10_000 : 20_000;
+		this.emojisCache = new MemoryKVCache<MiEmoji | null>(1000 * 60 * 60 * 12, emojisCacheLimit); // 12h
 
 		this.localEmojisCache = new RedisSingleCache<Map<string, MiEmoji>>(this.redisClient, 'localEmojis', {
 			lifetime: 1000 * 60 * 30, // 30m
@@ -174,16 +178,22 @@ export class CustomEmojiService implements OnApplicationShutdown {
 		| 'NO_SUCH_EMOJI'
 		| 'SAME_NAME_EMOJI_EXISTS'
 	> {
-		const emoji = data.id
-			? await this.getEmojiById(data.id)
-			: await this.getEmojiByName(data.name!);
+		let emoji: MiEmoji | null;
+		if (data.id) {
+			emoji = await this.getEmojiById(data.id);
+		} else if (data.name !== undefined) {
+			emoji = await this.getEmojiByName(data.name);
+		} else {
+			return 'NO_SUCH_EMOJI';
+		}
 		if (emoji === null) return 'NO_SUCH_EMOJI';
 		const id = emoji.id;
 
 		// IDと絵文字名が両方指定されている場合は絵文字名の変更を行うため重複チェックが必要
-		const doNameUpdate = data.id && data.name && (data.name !== emoji.name);
+		const { name } = data;
+		const doNameUpdate = data.id && name && name !== emoji.name;
 		if (doNameUpdate) {
-			const isDuplicate = await this.checkDuplicate(data.name!);
+			const isDuplicate = await this.checkDuplicate(name);
 			if (isDuplicate) return 'SAME_NAME_EMOJI_EXISTS';
 		}
 
@@ -408,7 +418,8 @@ export class CustomEmojiService implements OnApplicationShutdown {
 					await this.deleteBulk(chunkIds, undefined, true)
 						.then(() => {
 							for (const emoji of chunk) {
-								const normalizedHost = this.utilityService.normalizeHost(emoji.host!);
+								if (emoji.host == null) continue;
+								const normalizedHost = this.utilityService.normalizeHost(emoji.host);
 								cacheKeysToDelete.add(`${emoji.name} ${normalizedHost}`);
 							}
 							totalDeletedCount += chunk.length;
@@ -514,7 +525,7 @@ export class CustomEmojiService implements OnApplicationShutdown {
 		const notCachedEmojis = emojis
 			.filter(emoji => this.emojisCache.get(`${emoji.name} ${emoji.host}`) == null)
 			.filter(emoji => !this.isBlockedRemoteEmoji(emoji));
-		const emojisQuery: any[] = [];
+		const emojisQuery: FindOptionsWhere<MiEmoji>[] = [];
 		const hosts = new Set(notCachedEmojis.map(e => e.host));
 		for (const host of hosts) {
 			if (host == null) continue;
@@ -707,7 +718,7 @@ export class CustomEmojiService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
+	public onApplicationShutdown(_signal?: string | undefined): void {
 		this.dispose();
 	}
 }

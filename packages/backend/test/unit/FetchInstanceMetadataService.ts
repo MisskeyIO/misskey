@@ -128,7 +128,7 @@ describe('FetchInstanceMetadataService', () => {
 		expect(httpRequestService.getJson).toHaveBeenCalledTimes(0);
 	});
 
-	test('Do when lock not acquired but forced', async () => {
+	test('Forced refresh preserves a lock held by another refresh', async () => {
 		const now = Date.now();
 		federatedInstanceService.fetchOrRegister.mockResolvedValue({ infoUpdatedAt: { getTime: () => now - 10 * 1000 * 60 * 60 * 24 } } as any);
 		httpRequestService.getJson.mockImplementation(() => { throw Error(); });
@@ -138,8 +138,9 @@ describe('FetchInstanceMetadataService', () => {
 
 		await fetchInstanceMetadataService.fetchInstanceMetadata({ host: 'example.com' } as any, true);
 		expect(tryLockSpy).toHaveBeenCalledTimes(1);
-		expect(unlockSpy).toHaveBeenCalledTimes(1);
+		expect(unlockSpy).not.toHaveBeenCalled();
 		expect(federatedInstanceService.fetchOrRegister).toHaveBeenCalledTimes(0);
 		expect(httpRequestService.getJson).toHaveBeenCalled();
+		expect(await fetchInstanceMetadataService.tryLock('example.com')).toBe(false);
 	});
 });

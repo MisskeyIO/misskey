@@ -3,10 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import * as nodemailer from 'nodemailer';
-import juice from 'juice';
 import { Inject, Injectable } from '@nestjs/common';
 import Redis from 'ioredis';
+import { loadNodemailer } from '@/misc/lazy-runtime-libraries.js';
 import { UtilityService } from '@/core/UtilityService.js';
 import { DI } from '@/di-symbols.js';
 import type Logger from '@/logger.js';
@@ -16,6 +15,8 @@ import { bindThis } from '@/decorators.js';
 import { HttpRequestService } from '@/core/HttpRequestService.js';
 import { RedisKVCache } from '@/misc/cache.js';
 import type { Config } from '@/config.js';
+
+let juiceImport: Promise<typeof import('juice')> | undefined;
 
 @Injectable()
 export class EmailService {
@@ -60,12 +61,14 @@ export class EmailService {
 	public async sendEmail(to: string, subject: string, html: string, text: string) {
 		if (!this.meta.enableEmail) return;
 
+		const { createTransport } = await loadNodemailer();
+
 		const iconUrl = `${this.config.url}/static-assets/mi-white.png`;
 		const emailSettingUrl = `${this.config.url}/settings/email`;
 
 		const enableAuth = this.meta.smtpUser != null && this.meta.smtpUser !== '';
 
-		const transporter = nodemailer.createTransport({
+		const transporter = createTransport({
 			host: this.meta.smtpHost,
 			port: this.meta.smtpPort,
 			secure: this.meta.smtpSecure,
@@ -158,6 +161,10 @@ export class EmailService {
 	</body>
 </html>`;
 
+		const { default: juice } = await (juiceImport ??= import('juice').catch(error => {
+			juiceImport = undefined;
+			throw error;
+		}));
 		const inlinedHtml = juice(htmlContent);
 
 		try {

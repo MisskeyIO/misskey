@@ -175,7 +175,16 @@ function snapshotElement(element: Element) {
 	};
 }
 
-export function startIoFeedbackPicker(): Promise<Element | null> {
+function blockInput(event: Event) {
+	event.preventDefault();
+	event.stopImmediatePropagation();
+}
+
+function isKeyboardClick(event: MouseEvent) {
+	return event.detail === 0 && !('pointerType' in event && event.pointerType);
+}
+
+export function startIoFeedbackPicker(onSelect?: (target: Element) => void): Promise<Element | null> {
 	const doc = window.document;
 	const overlay = doc.createElement('div');
 	const bar = doc.createElement('div');
@@ -227,12 +236,18 @@ export function startIoFeedbackPicker(): Promise<Element | null> {
 		});
 	}
 
-	return new Promise(resolve => {
+	return new Promise((resolve, reject) => {
 		const finish = (target: Element | null) => {
-			listeners.abort();
-			overlay.remove();
-			bar.remove();
-			resolve(target);
+			try {
+				if (target) onSelect?.(target);
+				resolve(target);
+			} catch (err) {
+				reject(err);
+			} finally {
+				listeners.abort();
+				overlay.remove();
+				bar.remove();
+			}
 		};
 		const isPickerControl = (target: EventTarget | null) => target instanceof Node && bar.contains(target);
 
@@ -268,11 +283,18 @@ export function startIoFeedbackPicker(): Promise<Element | null> {
 		}, capture);
 		window.addEventListener('keydown', event => {
 			if (event.key === 'Escape') {
-				event.preventDefault();
-				event.stopImmediatePropagation();
+				blockInput(event);
 				finish(null);
+			} else if (event.key === 'Tab') {
+				blockInput(event);
+				const next = !confirmButton.hidden && doc.activeElement !== confirmButton ? confirmButton : cancelButton;
+				next.focus({ preventScroll: true });
+			} else if (!isPickerControl(event.target) || (event.key !== 'Enter' && event.key !== ' ')) {
+				blockInput(event);
 			}
 		}, capture);
+		// Keep native button activation without forwarding its keys to page shortcuts.
+		bar.addEventListener('keydown', event => event.stopPropagation());
 		window.addEventListener('scroll', () => highlight(highlighted?.isConnected ? highlighted : null), capture);
 		window.addEventListener('resize', () => highlight(highlighted?.isConnected ? highlighted : null), capture);
 		confirmButton.addEventListener('click', () => finish(touchTarget?.isConnected ? touchTarget : null));
@@ -284,6 +306,56 @@ export function startIoFeedbackPicker(): Promise<Element | null> {
 
 type ElementSnapshot = ReturnType<typeof snapshotElement>;
 
+function lockScreenshot() {
+	const overlay = window.document.createElement('div');
+	overlay.setAttribute('data-feedback-ignore', '');
+	Object.assign(overlay.style, {
+		position: 'fixed', inset: '0', zIndex: '2147483646', cursor: 'wait', touchAction: 'none', userSelect: 'none',
+		background: 'rgba(0, 0, 0, 0.18)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px',
+	});
+	const status = window.document.createElement('div');
+	status.setAttribute('role', 'status');
+	status.setAttribute('aria-live', 'polite');
+	status.textContent = 'スクリーンショットを撮影中…（操作せずにお待ちください）';
+	Object.assign(status.style, {
+		padding: '12px 16px', borderRadius: 'var(--MI-radius)', textAlign: 'center',
+		background: 'var(--MI_THEME-panel)', color: 'var(--MI_THEME-fg)',
+		border: '1px solid var(--MI_THEME-divider)',
+	});
+	overlay.append(status);
+	const listeners = new AbortController();
+	const options = { capture: true, passive: false, signal: listeners.signal };
+	for (const type of [
+		'pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'mousedown', 'mouseup',
+		'click', 'dblclick', 'auxclick', 'contextmenu', 'touchstart', 'touchmove', 'touchend', 'touchcancel',
+		'wheel', 'keydown', 'keyup',
+	]) {
+		window.addEventListener(type, blockInput, options);
+	}
+	window.document.body.append(overlay);
+	return () => {
+		listeners.abort();
+		overlay.remove();
+	};
+}
+
+function waitForScreenshotPaint() {
+	if (typeof window.requestAnimationFrame !== 'function') return;
+	return new Promise<void>(resolve => {
+		// Leave a paint between callbacks, with a timeout when frames are paused.
+		let frame = window.requestAnimationFrame(() => {
+			frame = window.requestAnimationFrame(() => {
+				window.clearTimeout(timeout);
+				resolve();
+			});
+		});
+		const timeout = window.setTimeout(() => {
+			window.cancelAnimationFrame(frame);
+			resolve();
+		}, 100);
+	});
+}
+
 function queryRequired<T extends Element>(container: Element, selector: string): T {
 	const element = container.querySelector<T>(selector);
 	if (!element) throw new Error(`Missing feedback element: ${selector}`);
@@ -292,6 +364,7 @@ function queryRequired<T extends Element>(container: Element, selector: string):
 
 async function captureScreenshot(rect?: ElementSnapshot['rect']) {
 	const { domToCanvas } = await import('modern-screenshot');
+	await waitForScreenshotPaint();
 	const doc = window.document;
 	const width = window.innerWidth;
 	const height = window.innerHeight;
@@ -347,11 +420,13 @@ async function captureScreenshot(rect?: ElementSnapshot['rect']) {
 	throw new Error('Screenshot exceeds size limit');
 }
 
-export function openIoFeedbackModal() {
+export function openIoFeedbackModal(openEvent?: MouseEvent) {
 	const doc = window.document;
 	if (doc.querySelector('.io-feedback-dialog')) return;
 
-	const opener = doc.activeElement;
+	const opener = openEvent?.currentTarget instanceof HTMLElement ? openEvent.currentTarget : doc.activeElement;
+	const keyboardOpener = opener instanceof HTMLElement && opener.matches(':focus-visible') && (!openEvent || isKeyboardClick(openEvent));
+	if (!keyboardOpener && opener instanceof HTMLElement) opener.blur();
 	const dialog = doc.createElement('dialog');
 	dialog.className = 'io-feedback-dialog';
 	dialog.setAttribute('data-feedback-ignore', '');
@@ -442,6 +517,16 @@ export function openIoFeedbackModal() {
 	let category: 'bug' | 'feature' = 'bug';
 	let selectedElement: ElementSnapshot | undefined;
 	let screenshot: Awaited<ReturnType<typeof captureScreenshot>> | undefined;
+	let keyboardSubmit = false;
+
+	function closeDialog(keyboard: boolean) {
+		dialog.close();
+		dialog.remove();
+		if (opener instanceof HTMLElement) {
+			if (keyboard && keyboardOpener && opener.isConnected) opener.focus({ preventScroll: true });
+			else if (doc.activeElement === opener) opener.blur();
+		}
+	}
 
 	function updateCategory() {
 		for (const button of categoryButtons) button.setAttribute('aria-pressed', String(button.getAttribute('data-category') === category));
@@ -469,17 +554,27 @@ export function openIoFeedbackModal() {
 	}
 	for (const button of fields.querySelectorAll<HTMLButtonElement>('button[data-capture]')) {
 		button.addEventListener('click', async () => {
+			let unlockScreenshot: (() => void) | undefined;
+
+			function prepareCapture(element?: Element) {
+				unlockScreenshot = lockScreenshot();
+				selectedElement = element ? snapshotElement(element) : undefined;
+				screenshot = undefined;
+			}
+
 			dialog.close();
 			showStatus('');
 			try {
-				const element = button.dataset.capture === 'element' ? await startIoFeedbackPicker() : undefined;
-				if (element === null) return;
-				selectedElement = element ? snapshotElement(element) : undefined;
-				screenshot = undefined;
+				if (button.dataset.capture === 'element') {
+					if (await startIoFeedbackPicker(prepareCapture) === null) return;
+				} else {
+					prepareCapture();
+				}
 				screenshot = await captureScreenshot(selectedElement?.rect);
 			} catch {
 				showStatus('スクリーンショットの取得に失敗しました。');
 			} finally {
+				unlockScreenshot?.();
 				updatePreview();
 				dialog.showModal();
 				button.focus();
@@ -492,17 +587,21 @@ export function openIoFeedbackModal() {
 		updatePreview();
 	});
 	textarea.addEventListener('input', () => { counter.textContent = `${textarea.value.length} / ${maxMessageLength}`; });
-	closeButton.addEventListener('click', () => {
-		dialog.close();
-		dialog.remove();
-		if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
+	closeButton.addEventListener('click', event => closeDialog(isKeyboardClick(event)));
+	dialog.addEventListener('keydown', event => {
+		if (event.key !== 'Escape') return;
+		blockInput(event);
+		if (!submitButton.disabled) closeDialog(true);
 	});
 	dialog.addEventListener('cancel', event => {
 		event.preventDefault();
-		if (!submitButton.disabled) closeButton.click();
+		if (!submitButton.disabled) closeDialog(false);
 	});
+	submitButton.addEventListener('click', event => { keyboardSubmit = isKeyboardClick(event); });
 	form.addEventListener('submit', async event => {
 		event.preventDefault();
+		const restoreFocus = keyboardSubmit;
+		keyboardSubmit = false;
 		if (submitButton.disabled) return;
 		const message = textarea.value.trim();
 		if (!message || message.length > maxMessageLength) {
@@ -524,6 +623,7 @@ export function openIoFeedbackModal() {
 		fields.disabled = closeButton.disabled = submitButton.disabled = true;
 		submitButton.textContent = '送信中…';
 		showStatus('');
+		let reportId: string;
 		try {
 			const response = await window.fetch(endpoint, {
 				method: 'POST',
@@ -544,21 +644,24 @@ export function openIoFeedbackModal() {
 				const body: { error?: string } | null = await response.json().catch(() => null);
 				throw new Error(body?.error ?? `HTTP ${response.status}`);
 			}
-			const { reportId }: { reportId?: string } = await response.json();
-			if (typeof reportId !== 'string' || !reportId) throw new Error('受付 ID を確認できませんでした。');
-			textarea.value = '';
-			counter.textContent = `0 / ${maxMessageLength}`;
-			selectedElement = undefined;
-			screenshot = undefined;
-			updatePreview();
-			showStatus(`送信しました（受付 ID: ${reportId}）。ご協力ありがとうございます！`);
+			const result: { reportId?: string } = await response.json();
+			if (typeof result.reportId !== 'string' || !result.reportId) throw new Error('受付 ID を確認できませんでした。');
+			reportId = result.reportId;
 		} catch (err) {
 			const detail = err instanceof Error ? redactIoFeedbackSecrets(err.message) : '';
 			showStatus(detail ? `送信に失敗しました（${detail}）。` : '送信に失敗しました。');
+			return;
 		} finally {
 			fields.disabled = closeButton.disabled = submitButton.disabled = false;
 			submitButton.textContent = '送信する';
 		}
+		closeDialog(restoreFocus);
+		const os = await import('@/os.js');
+		void os.alert({
+			type: 'success',
+			title: 'フィードバックを送信しました',
+			text: `ご協力ありがとうございます。\n受付 ID: ${reportId}`,
+		});
 	});
 
 	updateCategory();

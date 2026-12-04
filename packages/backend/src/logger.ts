@@ -52,6 +52,8 @@ export default class Logger {
 			message,
 			context: this.context,
 			...(typeof error !== 'undefined' ? { error } : {}),
+			// JSON出力でもプレーンオブジェクトは構造化属性としても渡します。
+			...(typeof error === 'undefined' && data != null && Object.getPrototypeOf(data) === Object.prototype ? { attributes: data as Record<string, unknown> } : {}),
 			compatibility: {
 				legacyLevel,
 				important,

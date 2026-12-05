@@ -38,7 +38,10 @@ export async function clearCache() {
 			// ログイン情報や下書きと同じ保存領域なので、対象のキーだけを削除する。
 			await delMany(['emojis', 'lastEmojisFetchedAt'], signal);
 			signal.throwIfAborted();
-			await misskeyApiGet('clear-browser-cache', {}, 'misskey', signal);
+			await misskeyApiGet('clear-browser-cache', {}, 'misskey', signal).catch((error: unknown) => {
+				// ブラウザキャッシュ消去の通信だけが失敗しても、アプリ内キャッシュの更新は続ける。
+				if (!(error instanceof TypeError)) throw error;
+			});
 			signal.throwIfAborted();
 			await fetchInstance(true, signal);
 		})();

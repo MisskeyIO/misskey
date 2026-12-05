@@ -764,7 +764,7 @@ function removeVisibleUser(id: string) {
 	visibleUsers.value = visibleUsers.value.filter(u => u.id !== id);
 }
 
-function clear() {
+function clear({ preserveHashtags = false } = {}) {
 	removeFormState();
 	initialNoteRecipients.value = null;
 	formStateReady = false;
@@ -779,6 +779,10 @@ function clear() {
 	files.value = [];
 	poll.value = null;
 	visibleUsers.value = [];
+	if (!preserveHashtags) {
+		hashtags.value = '';
+		withHashtags.value = false;
+	}
 	scheduledAt.value = null;
 	noExtractMentions.value = false;
 	noExtractHashtags.value = false;
@@ -1017,7 +1021,7 @@ async function post(ev?: PointerEvent) {
 		}
 
 		await postAsScheduled();
-		clear();
+		clear({ preserveHashtags: true });
 		emit('posting');
 		emit('posted');
 		return;
@@ -1134,7 +1138,7 @@ async function post(ev?: PointerEvent) {
 		if (props.freezeAfterPosted) {
 			posted.value = true;
 		} else {
-			clear();
+			clear({ preserveHashtags: true });
 		}
 
 		nextTick(async () => {

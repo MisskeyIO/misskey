@@ -491,6 +491,139 @@ describe('Misskey.io feedback', () => {
 		expect(filter(child)).toBe(false);
 	});
 
+	test('submits a screenshot failure diagnostic with browser details redacted', async () => {
+		const requests = vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId: 'rep_capture_error' }));
+		renderCanvas.mockRejectedValueOnce(new TypeError(
+			`Unable to draw https://example.test/user-1?token=${account.token} (#note-1)`,
+		));
+
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		getControl<HTMLTextAreaElement>(dialog, 'textarea').value = '撮影に失敗しました';
+		getControl<HTMLButtonElement>(dialog, '[data-capture="viewport"]').click();
+		await vi.waitFor(() => expect(dialog.open).toBe(true));
+		expect(renderCanvas).toHaveBeenCalledOnce();
+		expect(destroyContext).toHaveBeenCalledOnce();
+		submit(dialog);
+		await vi.waitFor(() => expect(alert).toHaveBeenCalledOnce());
+
+		const body = String(requests.mock.lastCall?.[1]?.body);
+		const payload = JSON.parse(body);
+		expect(payload.diagnostics.errors.at(-1)).toEqual({
+			kind: 'console.error',
+			message: 'feedback.screenshot: TypeError: [REDACTED]',
+			timestamp: expect.any(String),
+		});
+		expect(body).not.toContain(account.token);
+		expect(body).not.toContain('https://example.test/user-1');
+		expect(body).not.toContain('note-1');
+	});
+
+	test.each([
+		new DOMException('Invalid transform', 'SyntaxError'),
+		new TypeError('Failed to construct DOMMatrix'),
+	])('retries a failed scroll restoration with a fresh context for %s', async error => {
+		const canvas = document.createElement('canvas');
+		const image = 'data:image/webp;base64,YWJjZA==';
+		vi.spyOn(canvas, 'toDataURL').mockReturnValue(image);
+		renderCanvas.mockRejectedValueOnce(error).mockImplementationOnce(async () => {
+			expect(destroyContext).toHaveBeenCalledExactlyOnceWith(renderCanvas.mock.calls[0][0]);
+			return canvas;
+		});
+
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		getControl<HTMLButtonElement>(dialog, '[data-capture="viewport"]').click();
+		await vi.waitFor(() => expect(dialog.open).toBe(true));
+
+		expect(renderCanvas).toHaveBeenCalledTimes(2);
+		const [[first], [second]] = renderCanvas.mock.calls;
+		expect(first.features).toMatchObject({ restoreScrollPosition: true });
+		expect(second.features).toMatchObject({ restoreScrollPosition: false });
+		expect(second).not.toBe(first);
+		expect(destroyContext).toHaveBeenNthCalledWith(2, second);
+		expect(dialog.querySelector('img')?.getAttribute('src')).toBe(image);
+	});
+
+	test('gives the retry only the remaining time in the original capture deadline', async () => {
+		vi.useFakeTimers();
+		const start = Date.now();
+		const first = Promise.withResolvers<HTMLCanvasElement>();
+		const second = Promise.withResolvers<HTMLCanvasElement>();
+		renderCanvas.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+		const requests = vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId: 'rep_capture_timeout' }));
+
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		getControl<HTMLTextAreaElement>(dialog, 'textarea').value = '撮影がタイムアウトしました';
+		getControl<HTMLButtonElement>(dialog, '[data-capture="viewport"]').click();
+		await vi.waitFor(() => expect(renderCanvas).toHaveBeenCalledOnce());
+		await vi.advanceTimersByTimeAsync(5900 - (Date.now() - start));
+		first.reject(new SyntaxError('Invalid transform'));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(renderCanvas).toHaveBeenCalledTimes(2);
+		expect(renderCanvas.mock.calls[1][0].features).toMatchObject({ restoreScrollPosition: false });
+
+		await vi.advanceTimersByTimeAsync(99);
+		expect(dialog.open).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(dialog.open).toBe(true);
+		expect(dialog.querySelector('[role="status"]')?.textContent).toContain('時間内に完了しませんでした');
+
+		second.reject(new SyntaxError('Late failure'));
+		await vi.advanceTimersByTimeAsync(0);
+		expect(renderCanvas).toHaveBeenCalledTimes(2);
+		expect(destroyContext).toHaveBeenCalledTimes(2);
+
+		submit(dialog);
+		await vi.waitFor(() => expect(alert).toHaveBeenCalledOnce());
+		const payload = JSON.parse(String(requests.mock.lastCall?.[1]?.body));
+		expect(payload.diagnostics.errors.at(-1)).toMatchObject({
+			kind: 'console.error',
+			message: 'feedback.screenshot: ScreenshotTimeoutError: Screenshot timed out',
+		});
+	});
+
+	test('keeps SVG use elements with safe fragments and skips unsafe href and xlink:href fragments', async () => {
+		document.body.insertAdjacentHTML('beforeend', `
+			<svg>
+				<symbol id="icon-ok"></symbol>
+				<use href="#icon:1"></use>
+				<use xlink:href="#icon:1"></use>
+				<use href="#icon-ok" xlink:href="#icon:1"></use>
+				<use xlink:href="#icon-ok"></use>
+			</svg>
+		`);
+		const uses = Array.from(document.querySelectorAll('svg use'));
+		const canvas = document.createElement('canvas');
+		const image = 'data:image/webp;base64,YWJjZA==';
+		vi.spyOn(canvas, 'toDataURL').mockReturnValue(image);
+		const embedded: Element[] = [];
+		renderCanvas.mockImplementationOnce(async ({ filter }) => {
+			assert(filter);
+			for (const use of uses.filter(filter)) {
+				const href = use.getAttribute('href') ?? use.getAttribute('xlink:href');
+				const id = href?.split('#')[1];
+				const definition = document.querySelector(`svg #${id}`);
+				assert(definition);
+				embedded.push(definition);
+			}
+			return canvas;
+		});
+
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		getControl<HTMLButtonElement>(dialog, '[data-capture="viewport"]').click();
+		await vi.waitFor(() => expect(dialog.open).toBe(true));
+
+		expect(renderCanvas).toHaveBeenCalledOnce();
+		expect(dialog.querySelector('img')?.getAttribute('src')).toBe(image);
+		const definition = document.getElementById('icon-ok');
+		expect(embedded).toEqual([definition, definition]);
+		expect(uses[0].getAttribute('href')).toBe('#icon:1');
+		expect(uses[1].getAttribute('xlink:href')).toBe('#icon:1');
+	});
+
 	test.each(['element', 'viewport'])('recovers and can retry when %s capture never settles', async mode => {
 		vi.useFakeTimers();
 		const { icon, target } = addTarget();
@@ -673,6 +806,7 @@ describe('Misskey.io feedback', () => {
 		vi.doUnmock('modern-screenshot');
 		vi.doMock('modern-screenshot', () => Promise.reject(error));
 		try {
+			const requests = vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId: 'rep_capture_import' }));
 			openIoFeedbackModal();
 			const dialog = getDialog();
 			const captureButton = dialog.querySelector<HTMLButtonElement>('[data-capture="viewport"]');
@@ -686,6 +820,16 @@ describe('Misskey.io feedback', () => {
 			expect(dialog.querySelector('figure')?.hidden).toBe(true);
 			expect(getCaptureStatus()).toBeNull();
 			expect(renderCanvas).not.toHaveBeenCalled();
+
+			getControl<HTMLTextAreaElement>(dialog, 'textarea').value = '読み込みに失敗しました';
+			submit(dialog);
+			await vi.waitFor(() => expect(alert).toHaveBeenCalledOnce());
+			const body = String(requests.mock.lastCall?.[1]?.body);
+			const payload = JSON.parse(body);
+			expect(payload.diagnostics.errors.at(-1)).toMatchObject({
+				kind: 'console.error',
+				message: 'feedback.screenshot: ScreenshotModuleLoadError: Could not load the screenshot module',
+			});
 		} finally {
 			vi.doMock('modern-screenshot', () => screenshotModule);
 		}

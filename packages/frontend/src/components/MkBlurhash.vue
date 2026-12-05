@@ -21,9 +21,7 @@ import TestWebGL2 from '@/workers/test-webgl2?worker';
 import { WorkerMultiDispatch } from '@@/js/worker-multi-dispatch.js';
 
 // テスト環境で Web Worker インスタンスは作成できない
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-expect-error
-const isTest = (import.meta.env.MODE === 'test' || window.isPlaywright);
+const isTest = import.meta.env.MODE === 'test' || ('isPlaywright' in window && window.isPlaywright === true);
 
 const canvasPromise = new Promise<WorkerMultiDispatch | HTMLCanvasElement>(resolve => {
 	if (isTest) {
@@ -55,7 +53,7 @@ const canvasPromise = new Promise<WorkerMultiDispatch | HTMLCanvasElement>(resol
 </script>
 
 <script lang="ts" setup>
-import { watch, ref, shallowRef, useTemplateRef, onMounted, onUnmounted } from 'vue';
+import { computed, watch, useTemplateRef, onMounted, onUnmounted } from 'vue';
 import { genId } from '@/utility/id.js';
 import { extractAvgColorFromBlurhash } from '@@/js/extract-avg-color-from-blurhash.js';
 
@@ -74,38 +72,19 @@ const props = withDefaults(defineProps<{
 });
 
 const canvas = useTemplateRef('canvas');
-const canvasWidth = ref(64);
-const canvasHeight = ref(64);
 const viewId = genId();
-const bitmapTmp = shallowRef<CanvasImageSource | undefined>();
 
-watch([() => props.width, () => props.height, canvas], () => {
+const aspectRatio = computed(() => {
 	const ratio = props.width / props.height;
-	if (ratio > 1) {
-		canvasWidth.value = Math.round(64 * ratio);
-		canvasHeight.value = 64;
-	} else {
-		canvasWidth.value = 64;
-		canvasHeight.value = Math.round(64 / ratio);
-	}
-}, {
-	immediate: true,
+	return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
 });
+const canvasWidth = computed(() => Math.round(64 * Math.max(1, aspectRatio.value)));
+const canvasHeight = computed(() => Math.round(64 * Math.max(1, 1 / aspectRatio.value)));
 
-watch(() => props.blurhash, () => {
-	draw();
-});
+watch([() => props.blurhash, () => props.onlyAvgColor, canvasWidth, canvasHeight], draw, { flush: 'post' });
 
 function drawImage(bitmap: CanvasImageSource) {
-	// canvasがない（mountedされていない）場合はTmpに保存しておく
-	if (!canvas.value) {
-		bitmapTmp.value = bitmap;
-		return;
-	}
-
-	// canvasがあれば描画する
-	bitmapTmp.value = undefined;
-	const ctx = canvas.value.getContext('2d');
+	const ctx = canvas.value?.getContext('2d');
 	if (!ctx) return;
 	ctx.drawImage(bitmap, 0, 0, canvasWidth.value, canvasHeight.value);
 }
@@ -162,16 +141,9 @@ canvasPromise.then(work => {
 	if (work instanceof WorkerMultiDispatch) {
 		work.addListener(workerOnMessage);
 	}
-
-	draw();
 });
 
-onMounted(() => {
-	// drawImageがmountedより先に呼ばれている場合はここで描画する
-	if (bitmapTmp.value) {
-		drawImage(bitmapTmp.value);
-	}
-});
+onMounted(draw);
 
 onUnmounted(() => {
 	canvasPromise.then(work => {

@@ -60,8 +60,38 @@ test('キャッシュだけを削除し、絵文字を再取得せずに再読�
 	expect(vi.getTimerCount()).toBe(0);
 });
 
-test.each(['api', 'delMany', 'fetchInstance'] as const)('%sの失敗時は待機を閉じ、再試行できる', async (stage) => {
-	mocks[stage].mockRejectedValueOnce(new Error('検査用'));
+test('ブラウザキャッシュ消去の fetch が通信エラーで拒否されても、インスタンス情報を取得して再読込する', async () => {
+	mocks.api.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+	await clearCache();
+
+	expect(mocks.fetchInstance).toHaveBeenCalledExactlyOnceWith(true, mocks.api.mock.calls[0][3]);
+	expect(mocks.done).toHaveBeenCalledOnce();
+	expect(mocks.reload).toHaveBeenCalledOnce();
+	expect(mocks.alert).not.toHaveBeenCalled();
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test('ブラウザキャッシュ消去の通信エラー後にインスタンス情報も取得できなければエラーを表示する', async () => {
+	mocks.api.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+	mocks.fetchInstance.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+	await clearCache();
+
+	expect(mocks.fetchInstance).toHaveBeenCalledOnce();
+	expect(mocks.done).toHaveBeenCalledOnce();
+	expect(mocks.alert).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }));
+	expect(mocks.reload).not.toHaveBeenCalled();
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test.each([
+	['api', { statusCode: 503, message: 'Service Unavailable' }],
+	['api', new DOMException('検査用', 'AbortError')],
+	['delMany', new TypeError('検査用')],
+	['fetchInstance', new TypeError('Failed to fetch')],
+] as const)('%sの失敗（%s）時は待機を閉じ、再試行できる', async (stage, error) => {
+	mocks[stage].mockRejectedValueOnce(error);
 	await expect(clearCache()).resolves.toBeUndefined();
 	expect(mocks.done).toHaveBeenCalledOnce();
 	expect(mocks.alert).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }));
@@ -114,7 +144,7 @@ test.each([
 	expect(mocks.reload).toHaveBeenCalledOnce();
 
 	if (outcome === 'reject') {
-		stalled.reject(new DOMException('検査用', 'AbortError'));
+		stalled.reject(stage === 'api' ? new TypeError('Failed to fetch') : new DOMException('検査用', 'AbortError'));
 	} else {
 		stalled.resolve();
 	}

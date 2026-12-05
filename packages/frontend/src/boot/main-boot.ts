@@ -29,7 +29,7 @@ import { updateCurrentAccountPartial } from '@/accounts.js';
 import { signout } from '@/signout.js';
 import { unisonReload } from '@/utility/unison-reload.js';
 import { isBirthday } from '@/utility/is-birthday.js';
-import { installIoFeedbackCollector, setIoFeedbackUiMode } from '@/utility/io-feedback.js';
+import { handleIoFeedbackShortcut, installIoFeedbackCollector, setIoFeedbackUiMode } from '@/utility/io-feedback.js';
 
 export async function mainBoot() {
 	installIoFeedbackCollector();
@@ -101,8 +101,8 @@ export async function mainBoot() {
 	}
 
 	if ($i) {
-		store.loaded.then(async () => {
-			if (store.s.accountSetupWizard !== -1) {
+		store.loaded.then(async (loaded) => {
+			if (loaded && store.s.accountSetupWizard !== -1) {
 				await popup(defineAsyncComponent(() => import('@/components/MkUserSetupDialog.vue')), {}, {}, 'closed');
 			}
 		});
@@ -415,6 +415,7 @@ export async function mainBoot() {
 		},
 	} as const satisfies Keymap;
 	window.document.addEventListener('keydown', makeHotkey(keymap), { passive: false });
+	window.document.addEventListener('keydown', handleIoFeedbackShortcut);
 
 	initializeSw();
 }

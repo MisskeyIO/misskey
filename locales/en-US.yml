@@ -2842,6 +2842,7 @@ _visibility:
   disableFederationDescription: "Don't transmit to other instances"
 _postForm:
   quitInspiteOfThereAreUnuploadedFilesConfirm: "There are files that have not been uploaded, do you want to discard them and close the form?"
+  discardDeleteAndEditWithExistingDraftConfirm: "You already have another draft in progress. If you close this form, your current edits will be discarded. Are you sure you want to close?"
   uploaderTip: "The file has not yet been uploaded. From the file menu, you can rename, crop images, watermark and compress or uncompress the file. Files are automatically uploaded when you publish a note."
   replyPlaceholder: "Reply to this note..."
   quotePlaceholder: "Quote this note..."

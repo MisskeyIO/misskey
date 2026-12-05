@@ -3,112 +3,46 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { ref, watch, onBeforeUnmount } from 'vue';
+import { watch, onBeforeUnmount } from 'vue';
 import type { Ref } from 'vue';
+import { createTooltipTrigger } from '@/utility/tooltip-trigger.js';
 
 export function useTooltip(
 	elRef: Ref<HTMLElement | { $el: HTMLElement } | null | undefined>,
 	onShow: (showing: Ref<boolean>) => void,
 	delay = 300,
 ): void {
-	let isHovering = false;
-
-	// iOS(Androidも？)では、要素をタップした直後に(おせっかいで)mouseoverイベントを発火させたりするため、それを無視するためのフラグ
-	// 無視しないと、画面に触れてないのにツールチップが出たりし、ユーザビリティが損なわれる
-	// TODO: 一度でもタップすると二度とマウスでツールチップ出せなくなるのをどうにかする 定期的にfalseに戻すとか...？
+	// タップ直後にブラウザーが発火する互換 mouseover で再表示しない。
 	let shouldIgnoreMouseover = false;
 
-	let timeoutId: number;
+	const stop = watch(elRef, (target, _, onCleanup) => {
+		const el = target instanceof Element ? target : target?.$el;
+		if (!(el instanceof Element)) return;
 
-	let changeShowingState: (() => void) | null;
+		const trigger = createTooltipTrigger(el, onShow, delay);
+		const controller = new AbortController();
+		const options = { passive: true, signal: controller.signal };
 
-	let autoHidingTimer: number | null = null;
+		el.addEventListener('mouseover', () => {
+			if (!shouldIgnoreMouseover) trigger.start();
+		}, options);
+		el.addEventListener('mouseleave', trigger.leave, options);
+		el.addEventListener('touchstart', () => {
+			shouldIgnoreMouseover = true;
+			trigger.start(true);
+		}, options);
+		el.addEventListener('touchend', trigger.leave, options);
+		el.addEventListener('touchcancel', trigger.dismiss, options);
+		el.addEventListener('click', trigger.dismiss, options);
 
-	const open = () => {
-		close();
-		if (!isHovering) return;
-		if (elRef.value == null) return;
-		const el = elRef.value instanceof Element ? elRef.value : elRef.value.$el;
-		if (!window.document.body.contains(el)) return; // openしようとしたときに既に元要素がDOMから消えている場合があるため
-
-		const showing = ref(true);
-		onShow(showing);
-		changeShowingState = () => {
-			showing.value = false;
-		};
-
-		autoHidingTimer = window.setInterval(() => {
-			if (elRef.value == null || !window.document.body.contains(elRef.value instanceof Element ? elRef.value : elRef.value.$el)) {
-				if (!isHovering) return;
-				isHovering = false;
-				window.clearTimeout(timeoutId);
-				close();
-				if (autoHidingTimer != null) window.clearInterval(autoHidingTimer);
-			}
-		}, 1000);
-	};
-
-	const close = () => {
-		if (changeShowingState != null) {
-			changeShowingState();
-			changeShowingState = null;
-		}
-	};
-
-	const onMouseover = () => {
-		if (isHovering) return;
-		if (shouldIgnoreMouseover) return;
-		isHovering = true;
-		timeoutId = window.setTimeout(open, delay);
-	};
-
-	const onMouseleave = () => {
-		if (!isHovering) return;
-		isHovering = false;
-		window.clearTimeout(timeoutId);
-		if (autoHidingTimer != null) window.clearInterval(autoHidingTimer);
-		close();
-	};
-
-	const onTouchstart = () => {
-		shouldIgnoreMouseover = true;
-		if (isHovering) return;
-		isHovering = true;
-		timeoutId = window.setTimeout(open, delay);
-	};
-
-	const onTouchend = () => {
-		if (!isHovering) return;
-		isHovering = false;
-		window.clearTimeout(timeoutId);
-		if (autoHidingTimer != null) window.clearInterval(autoHidingTimer);
-		close();
-	};
-
-	const stop = watch(elRef, () => {
-		if (elRef.value) {
-			stop();
-			const el = elRef.value instanceof Element ? elRef.value : elRef.value.$el;
-			el.addEventListener('mouseover', onMouseover, { passive: true });
-			el.addEventListener('mouseleave', onMouseleave, { passive: true });
-			el.addEventListener('touchstart', onTouchstart, { passive: true });
-			el.addEventListener('touchend', onTouchend, { passive: true });
-			el.addEventListener('click', close, { passive: true });
-		}
+		onCleanup(() => {
+			trigger.dismiss();
+			controller.abort();
+		});
 	}, {
 		immediate: true,
 		flush: 'post',
 	});
 
-	onBeforeUnmount(() => {
-		close();
-		if (elRef.value) {
-			const el = elRef.value instanceof Element ? elRef.value : elRef.value.$el;
-			el.removeEventListener('mouseover', onMouseover);
-			el.removeEventListener('mouseleave', onMouseleave);
-			el.removeEventListener('touchstart', onTouchstart);
-			el.removeEventListener('touchend', onTouchend);
-			el.removeEventListener('click', close);
-		}
-	});
+	onBeforeUnmount(stop);
 }

@@ -229,6 +229,7 @@ const isPrivateDimension = computed(() => dimension.value >= 1000);
 const postingLang = ref<PostingLanguage | null>(null);
 const visibility = ref(props.initialVisibility ?? (prefer.s.rememberNoteVisibility ? store.s.visibility : prefer.s.defaultNoteVisibility));
 const visibleUsers = ref<Misskey.entities.UserDetailed[]>([]);
+const initialNoteRecipients = shallowRef<Promise<void> | null>(null);
 if (props.initialVisibleUsers) {
 	props.initialVisibleUsers.forEach(u => pushVisibleUser(u));
 }
@@ -246,7 +247,7 @@ const autocompleteHashtagsInput = ref<Autocomplete | null>(null);
 const draghover = ref(false);
 const quoteId = ref<string | null>(null);
 const hasNotSpecifiedMentions = ref(false);
-const recentHashtags = ref(JSON.parse(miLocalStorage.getItem('hashtags') ?? '[]'));
+const recentHashtags = computed<string[]>(() => props.mock ? [] : JSON.parse(miLocalStorage.getItem('hashtags') ?? '[]'));
 const imeText = ref('');
 const showingOptions = ref(false);
 const textAreaReadOnly = ref(false);
@@ -330,6 +331,7 @@ const canPost = computed((): boolean => {
 		&& !posting.value
 		&& !posted.value
 		&& !draftProcessing.value
+		&& initialNoteRecipients.value == null
 		&& !uploader.uploading.value
 		&& (uploader.items.value.length === 0 || uploader.readyForUpload.value)
 		&& (
@@ -578,9 +580,9 @@ async function toggleLocalOnly() {
 	}
 	if (isPrivateDimension.value) return;
 
-	const neverShowInfo = miLocalStorage.getItem('neverShowLocalOnlyInfo');
+	const neverShowInfo = props.mock || miLocalStorage.getItem('neverShowLocalOnlyInfo') === 'true';
 
-	if (!localOnly.value && neverShowInfo !== 'true') {
+	if (!localOnly.value && !neverShowInfo) {
 		const confirm = await os.actions({
 			type: 'question',
 			title: i18n.ts.disableFederationConfirm,
@@ -764,6 +766,7 @@ function removeVisibleUser(id: string) {
 
 function clear() {
 	removeFormState();
+	initialNoteRecipients.value = null;
 	formStateReady = false;
 	formStateChanged = false;
 	text.value = '';
@@ -957,6 +960,7 @@ async function saveServerDraft(options: {
 			noExtractEmojis: noExtractEmojis.value,
 		};
 
+		const submittedFormState = props.initialNote && retainFormState ? snapshotServerDraftFormState() : null;
 		if (serverDraftId.value == null) {
 			const result = await os.apiWithDialog('notes/drafts/create', data);
 			serverDraftId.value = result.createdDraft.id;
@@ -967,6 +971,7 @@ async function saveServerDraft(options: {
 			});
 			serverDraftId.value = result.updatedDraft.id;
 		}
+		lastServerSavedFormState = submittedFormState;
 	} finally {
 		draftProcessing.value = false;
 	}
@@ -1316,15 +1321,41 @@ const formState = reactive({
 const formStateKey = `postFormState:${JSON.stringify([
 	$i.id, props.channel?.id ?? null, props.reply?.id ?? null, props.renote?.id ?? null,
 ])}` as const;
-const retainFormState = !props.instant && !props.mock && !props.mention && !props.specified && !props.initialNote
+const retainFormState = !props.instant && !props.mock && !props.mention && !props.specified
 	&& props.initialText == null && props.initialCw == null && props.initialFiles == null
 	&& props.initialVisibility == null && props.initialLocalOnly == null && props.initialVisibleUsers.length === 0;
+const shouldRestoreFormState = retainFormState && !props.initialNote;
 let formStateReady = false;
 let formStateChanged = false;
 let lastSavedFormState: string | null = null;
+let lastServerSavedFormState: string | null = null;
+
+function snapshotServerDraftFormState() {
+	// 新規保存の応答で割り当てられる ID は編集内容に含めない。
+	return JSON.stringify({ ...formState, serverDraftId: undefined });
+}
+
+function hasFormStateContent(state: Partial<Pick<typeof formState, 'text' | 'useCw' | 'cw' | 'files' | 'poll' | 'scheduledAt'>>): boolean {
+	return (typeof state.text === 'string' && state.text.trim() !== '')
+		|| (state.useCw === true && typeof state.cw === 'string' && state.cw.trim() !== '')
+		|| (Array.isArray(state.files) && state.files.length > 0)
+		|| (state.poll != null && typeof state.poll === 'object')
+		|| typeof state.scheduledAt === 'number';
+}
+
+function hasSavedFormState(): boolean {
+	const saved = miLocalStorage.getItem(formStateKey);
+	if (saved == null) return false;
+	try {
+		const state = JSON.parse(saved) as Partial<typeof formState> | null;
+		return state != null && hasFormStateContent(state);
+	} catch {
+		return false;
+	}
+}
 
 function saveFormState() {
-	if (!retainFormState || !formStateReady || !formStateChanged || posted.value || draftProcessing.value) return;
+	if (!shouldRestoreFormState || !formStateReady || !formStateChanged || posted.value || draftProcessing.value) return;
 	try {
 		const value = JSON.stringify(formState);
 		if (value === lastSavedFormState) return;
@@ -1336,7 +1367,7 @@ function saveFormState() {
 }
 
 function removeFormState(expected = lastSavedFormState) {
-	if (!retainFormState || expected == null) return;
+	if (!shouldRestoreFormState || expected == null) return;
 	try {
 		// 送信待ちの間に別のフォームで書いた内容は消さない。
 		if (miLocalStorage.getItem(formStateKey) === expected) miLocalStorage.removeItem(formStateKey);
@@ -1347,7 +1378,7 @@ function removeFormState(expected = lastSavedFormState) {
 }
 
 async function restoreFormState() {
-	if (!retainFormState) return;
+	if (!shouldRestoreFormState) return;
 	try {
 		const saved = miLocalStorage.getItem(formStateKey);
 		if (saved == null) return;
@@ -1370,7 +1401,7 @@ async function restoreFormState() {
 }
 
 watch(formState, () => {
-	if (!formStateReady) return;
+	if (!shouldRestoreFormState || !formStateReady) return;
 	formStateChanged = true;
 	saveFormState();
 }, { deep: true });
@@ -1566,6 +1597,40 @@ function showTour() {
 	});
 }
 
+// 削除して編集では、元のノートの内容をフォームに引き継ぐ。
+if (props.initialNote) {
+	const init = props.initialNote;
+	text.value = init.text ?? '';
+	// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+	files.value = init.files?.filter(f => f?.id && f.type && f.name) ?? [];
+	cw.value = init.cw ?? null;
+	useCw.value = init.cw != null;
+	visibility.value = init.visibility;
+	localOnly.value = init.localOnly ?? false;
+	postingLang.value = init.lang ?? null;
+	dimension.value = init.dimension ?? dimension.value;
+	if (init.poll) {
+		poll.value = {
+			choices: init.poll.choices.map(x => x.text),
+			multiple: init.poll.multiple,
+			expiresAt: init.poll.expiresAt ? new Date(init.poll.expiresAt).getTime() : null,
+			expiredAfter: null,
+		};
+	}
+	if (init.visibleUserIds?.length) {
+		const recipients = misskeyApi('users/show', { userIds: init.visibleUserIds }).then(users => {
+			if (initialNoteRecipients.value === recipients) users.forEach(u => pushVisibleUser(u));
+		}).catch(err => {
+			console.error(err);
+		}).finally(() => {
+			if (initialNoteRecipients.value === recipients) initialNoteRecipients.value = null;
+		});
+		initialNoteRecipients.value = recipients;
+	}
+	quoteId.value = init.renote?.id ?? null;
+	reactionAcceptance.value = init.reactionAcceptance;
+}
+
 onMounted(() => {
 	if (props.autofocus) {
 		focus();
@@ -1579,40 +1644,13 @@ onMounted(() => {
 	if (cwInputEl.value) autocompleteCwInput.value = new Autocomplete(cwInputEl.value, cw);
 	if (hashtagsInputEl.value) autocompleteHashtagsInput.value = new Autocomplete(hashtagsInputEl.value, hashtags);
 
-	nextTick(async () => {
-		await restoreFormState();
-		// 削除して編集
-		if (props.initialNote) {
-			const init = props.initialNote;
-			text.value = init.text ? init.text : '';
-			// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-			files.value = init.files?.filter(f => f?.id && f.type && f.name) ?? [];
-			cw.value = init.cw ?? null;
-			useCw.value = init.cw != null;
-			visibility.value = init.visibility;
-			localOnly.value = init.localOnly ?? false;
-			postingLang.value = init.lang ?? null;
-			dimension.value = init.dimension ?? props.initialDimension ?? store.r.tl.value?.dimensionBySrc?.[store.r.tl.value.src] ?? prefer.s.dimension;
-			if (init.poll) {
-				poll.value = {
-					choices: init.poll.choices.map(x => x.text),
-					multiple: init.poll.multiple,
-					expiresAt: init.poll.expiresAt ? (new Date(init.poll.expiresAt)).getTime() : null,
-					expiredAfter: null,
-				};
-			}
-			if (init.visibleUserIds) {
-				misskeyApi('users/show', { userIds: init.visibleUserIds }).then(users => {
-					users.forEach(u => pushVisibleUser(u));
-				});
-			}
-			quoteId.value = init.renote ? init.renote.id : null;
-			scheduledAt.value = null;
-			reactionAcceptance.value = init.reactionAcceptance;
-		}
-		await nextTick();
-		formStateReady = true;
-	});
+	if (!props.initialNote) {
+		nextTick(async () => {
+			await restoreFormState();
+			await nextTick();
+			formStateReady = true;
+		});
+	}
 });
 
 onUnmounted(() => {
@@ -1624,8 +1662,15 @@ onUnmounted(() => {
 	autocompleteHashtagsInput.value = null;
 });
 
-async function canClose() {
+let closeRequest: Promise<boolean> | null = null;
+
+function canClose() {
+	return closeRequest ??= checkCanClose().finally(() => { closeRequest = null; });
+}
+
+async function checkCanClose() {
 	if (draftProcessing.value) return false;
+	if (props.mock) return true;
 	if (!uploader.allItemsUploaded.value) {
 		const { canceled } = await os.confirm({
 			type: 'question',
@@ -1636,8 +1681,34 @@ async function canClose() {
 		if (canceled) return false;
 	}
 
-	saveFormState();
-	return true;
+	if (!props.initialNote) {
+		saveFormState();
+		return true;
+	}
+
+	if (!retainFormState || posted.value) return true;
+	if (initialNoteRecipients.value) await initialNoteRecipients.value;
+	if (!hasFormStateContent(formState)) return true;
+	if (lastServerSavedFormState != null && lastServerSavedFormState === snapshotServerDraftFormState()) return true;
+
+	let hasExistingDraft = false;
+	try {
+		if (!hasSavedFormState()) {
+			miLocalStorage.setItem(formStateKey, JSON.stringify(formState));
+			return true;
+		}
+		hasExistingDraft = true;
+	} catch {
+		console.warn('投稿フォームの書きかけを保持できませんでした。');
+	}
+
+	const { canceled } = await os.confirm({
+		type: 'warning',
+		text: hasExistingDraft ? i18n.ts._postForm.discardDeleteAndEditWithExistingDraftConfirm : i18n.ts.discardChangesConfirm,
+		okText: i18n.ts.yes,
+		cancelText: i18n.ts.no,
+	});
+	return !canceled;
 }
 
 defineExpose({

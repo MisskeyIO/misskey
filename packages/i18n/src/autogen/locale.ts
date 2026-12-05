@@ -11059,6 +11059,10 @@ export interface Locale extends ILocale {
          */
         "quitInspiteOfThereAreUnuploadedFilesConfirm": string;
         /**
+         * 別の書きかけがあるため、このまま閉じると編集中の内容は破棄されます。閉じますか？
+         */
+        "discardDeleteAndEditWithExistingDraftConfirm": string;
+        /**
          * ファイルはまだアップロードされていません。ファイルのメニューから、リネームや画像のクロップ、ウォーターマークの付与、圧縮の有無などを設定できます。ファイルはノート投稿時に自動でアップロードされます。
          */
         "uploaderTip": string;

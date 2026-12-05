@@ -110,7 +110,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 									</div>
 								</div>
 								<div :class="$style.draftContent">
-									<Mfm :text="getNoteSummary(draft, { showRenote: false, showReply: false })" :plain="true" :author="draft.user"/>
+									<Mfm :text="(draft.cw ?? draft.text ?? '').trim()" :author="draft.user"/>
+									<span v-if="draft.files?.length"> ({{ i18n.tsx.withNFiles({ n: draft.files.length }) }})</span>
+									<span v-if="draft.poll"> ({{ i18n.ts.poll }})</span>
 								</div>
 								<div :class="$style.draftFooter">
 									<div :class="$style.draftVisibility">
@@ -183,7 +185,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<div class="_gaps_s">
 				<div v-for="entry in legacyEntries" :key="entry.key" v-panel :class="$style.draft">
 					<div :class="$style.draftBody" class="_gaps_s">
-						<div :class="$style.draftContent"><Mfm :text="legacySummary(entry.draft)" :plain="true"/></div>
+						<div :class="$style.draftContent"><Mfm :text="legacySummary(entry.draft)"/></div>
 						<div :class="$style.draftFooter">
 							<div :class="$style.draftVisibility">
 								<span v-if="entry.draft.channel"><i class="ti ti-device-tv"></i> {{ entry.draft.channel.name }}</span>
@@ -206,17 +208,16 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { computed, ref, shallowRef, markRaw } from 'vue';
 import * as Misskey from 'misskey-js';
+import type { LegacyNoteDraft, LegacyNoteDraftEntry } from '@/utility/note-draft-migration.js';
 import MkButton from '@/components/MkButton.vue';
 import MkPagination from '@/components/MkPagination.vue';
 import MkModalWindow from '@/components/MkModalWindow.vue';
-import { getNoteSummary } from '@/utility/get-note-summary.js';
 import { i18n } from '@/i18n.js';
 import * as os from '@/os.js';
 import { $i } from '@/i.js';
 import { miLocalStorage } from '@/local-storage.js';
 import { langmap } from '@/utility/langmap.js';
 import { legacyNoteDraftToRequest, parseLegacyNoteDrafts, removeUnchangedLegacyNoteDraft } from '@/utility/note-draft-migration.js';
-import type { LegacyNoteDraft, LegacyNoteDraftEntry } from '@/utility/note-draft-migration.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { Paginator } from '@/utility/paginator.js';
 import MkTabs from '@/components/MkTabs.vue';
@@ -311,7 +312,9 @@ async function cancelSchedule(draft: Misskey.entities.NoteDraft) {
 }
 
 function getLangTitle(lang: string): string {
-	const label = lang === 'other' ? i18n.ts.other : langmap[lang]?.nativeName ?? lang;
+	const label = lang === 'other'
+		? i18n.ts.other
+		: Object.hasOwn(langmap, lang) ? langmap[lang as keyof typeof langmap].nativeName : lang;
 	return `${i18n.ts.postingLanguage}: ${label}`;
 }
 

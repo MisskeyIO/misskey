@@ -31,12 +31,21 @@ const iconUrl = (name: BadgeNames): string => `/static-assets/tabler-badges/${na
 export async function createNotification<K extends keyof PushNotificationDataMap>(data: PushNotificationDataMap[K]): Promise<void> {
 	const n = await composeNotification(data);
 
-	if (n) {
-		return globalThis.registration.showNotification(...n);
-	} else {
+	if (!n) {
 		console.error('Could not compose notification', data);
 		return createEmptyNotification();
 	}
+
+	const windows = await globalThis.clients.matchAll({
+		includeUncontrolled: true,
+		type: 'window',
+	});
+	const [title, options] = n;
+	if (windows.some(client => client.visibilityState === 'visible' && client.focused)) {
+		options.silent = true;
+		options.renotify = false;
+	}
+	return globalThis.registration.showNotification(title, options);
 }
 
 async function composeNotification(data: PushNotificationDataMap[keyof PushNotificationDataMap]): Promise<[string, NotificationOptions & { actions?: Record<string, string>[], renotify?: boolean }] | null> {

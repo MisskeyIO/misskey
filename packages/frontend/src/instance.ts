@@ -46,6 +46,7 @@ export async function fetchInstance(force = false, signal?: AbortSignal): Promis
 	const meta = await (force ? misskeyApi : misskeyApiGet)('meta', {
 		detail: true,
 	}, undefined, signal);
+	signal?.throwIfAborted();
 
 	for (const [k, v] of Object.entries(meta)) {
 		(instance[k as keyof typeof meta] as any) = v;
@@ -56,3 +57,9 @@ export async function fetchInstance(force = false, signal?: AbortSignal): Promis
 
 	return instance;
 }
+
+export type ClientOptions = {
+	entrancePageStyle: 'classic' | 'simple' | 'special';
+	showTimelineForVisitor: boolean;
+	showActivitiesForVisitor: boolean;
+};

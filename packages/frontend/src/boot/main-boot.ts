@@ -29,8 +29,11 @@ import { updateCurrentAccountPartial } from '@/accounts.js';
 import { signout } from '@/signout.js';
 import { unisonReload } from '@/utility/unison-reload.js';
 import { isBirthday } from '@/utility/is-birthday.js';
+import { handleIoFeedbackShortcut, installIoFeedbackCollector, setIoFeedbackUiMode } from '@/utility/io-feedback.js';
 
 export async function mainBoot() {
+	installIoFeedbackCollector();
+
 	const { isClientUpdated } = await common(async () => {
 		let uiStyle = ui;
 		const searchParams = new URLSearchParams(window.location.search);
@@ -54,9 +57,11 @@ export async function mainBoot() {
 				rootComponent = await import('@/ui/visitor.vue').then(x => x.default);
 				break;
 			default:
+				uiStyle = 'universal';
 				rootComponent = await import('@/ui/universal.vue').then(x => x.default);
 				break;
 		}
+		setIoFeedbackUiMode(uiStyle);
 
 		return createApp(rootComponent);
 	});
@@ -410,6 +415,7 @@ export async function mainBoot() {
 		},
 	} as const satisfies Keymap;
 	window.document.addEventListener('keydown', makeHotkey(keymap), { passive: false });
+	window.document.addEventListener('keydown', handleIoFeedbackShortcut);
 
 	initializeSw();
 }

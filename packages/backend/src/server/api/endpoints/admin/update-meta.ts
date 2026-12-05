@@ -73,7 +73,7 @@ export const paramDef = {
 		clientOptions: {
 			type: 'object', nullable: false,
 			properties: {
-				entrancePageStyle: { type: 'string', nullable: false, enum: ['classic', 'simple'] },
+				entrancePageStyle: { type: 'string', nullable: false, enum: ['classic', 'simple', 'special'] },
 				showTimelineForVisitor: { type: 'boolean', nullable: false },
 				showActivitiesForVisitor: { type: 'boolean', nullable: false },
 			},

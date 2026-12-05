@@ -30,6 +30,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</button>
 		</div>
 		<div :class="$style.right">
+			<button v-click-anime v-tooltip="i18n.ts.feedback" type="button" :class="$style.item" class="_button" :aria-label="i18n.ts.feedback" @click="openIoFeedbackModal">
+				<i :class="$style.itemIcon" class="ti ti-message-report ti-fw" aria-hidden="true"></i>
+			</button>
 			<MkA v-click-anime v-tooltip="i18n.ts.settings" :class="$style.item" :activeClass="$style.active" to="/settings" :behavior="settingsWindowed ? 'window' : null">
 				<i :class="$style.itemIcon" class="ti ti-settings ti-fw"></i>
 			</MkA>
@@ -58,6 +61,7 @@ import { prefer } from '@/preferences.js';
 import { getAccountMenu } from '@/accounts.js';
 import { $i } from '@/i.js';
 import { getHTMLElementOrNull } from '@/utility/get-dom-node-or-null.js';
+import { openIoFeedbackModal } from '@/utility/io-feedback.js';
 
 const WINDOW_THRESHOLD = 1400;
 

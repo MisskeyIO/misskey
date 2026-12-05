@@ -117,6 +117,10 @@ globalThis.addEventListener('message', ev => {
 globalThis.addEventListener('fetch', ev => {
 	if (ev.request.method !== 'GET') return;
 
+	// 広告配信エッジ（/_p/v1/*）のクリック遷移等はブラウザ標準処理へ素通しする
+	const reqUrl = new URL(ev.request.url);
+	if (reqUrl.origin === globalThis.location.origin && reqUrl.pathname.startsWith('/_p/')) return;
+
 	let isHTMLRequest = false;
 	if (ev.request.headers.get('sec-fetch-dest') === 'document') {
 		isHTMLRequest = true;

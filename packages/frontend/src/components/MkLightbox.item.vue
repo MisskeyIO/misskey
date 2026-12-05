@@ -998,6 +998,11 @@ defineExpose({
 	width: 100%;
 	height: 100%;
 	object-fit: contain;
+
+	&:fullscreen {
+		// 通常表示の中央寄せ用の移動を、全画面表示時は解除する。
+		translate: none;
+	}
 }
 
 .videoSized {

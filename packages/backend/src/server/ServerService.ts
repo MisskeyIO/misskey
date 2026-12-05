@@ -7,7 +7,7 @@ import cluster from 'node:cluster';
 import os from 'node:os';
 import * as fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Inject, Injectable, OnApplicationShutdown } from '@nestjs/common';
+import { Inject, Injectable, OnApplicationShutdown, Optional } from '@nestjs/common';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import fastifyRawBody from 'fastify-raw-body';
@@ -63,7 +63,9 @@ export class ServerService implements OnApplicationShutdown {
 		private userEntityService: UserEntityService,
 		private apiServerService: ApiServerService,
 		private openApiServerService: OpenApiServerService,
-		private streamingApiServerService: StreamingApiServerService,
+		@Optional()
+		@Inject(StreamingApiServerService)
+		private streamingApiServerService: StreamingApiServerService | undefined,
 		private activityPubServerService: ActivityPubServerService,
 		private wellKnownServerService: WellKnownServerService,
 		private nodeinfoServerService: NodeinfoServerService,
@@ -274,7 +276,7 @@ export class ServerService implements OnApplicationShutdown {
 
 		fastify.register(this.clientServerService.createServer);
 
-		this.streamingApiServerService.attach(fastify.server);
+		this.streamingApiServerService?.attach(fastify.server);
 
 		const handleListenError = (err: unknown): void => {
 			switch ((err as NodeJS.ErrnoException).code) {
@@ -318,7 +320,7 @@ export class ServerService implements OnApplicationShutdown {
 
 	@bindThis
 	public async dispose(): Promise<void> {
-		await this.streamingApiServerService.detach();
+		await this.streamingApiServerService?.detach();
 		// fastify@5 close() waits for upgraded WebSocket connections to drain.
 		// streamingApiServerService.attach() adds raw ws.Server upgrades that
 		// fastify does not track in its connection registry, so close() can hang

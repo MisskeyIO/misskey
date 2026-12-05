@@ -1,10 +1,92 @@
-import { defineConfig } from 'rolldown';
+import { defineConfig, RolldownMagicString } from 'rolldown';
+import { parseSync, Visitor } from 'rolldown/utils';
 import { version as summalyVersion } from '@misskey-dev/summaly';
-import type { Plugin, ExternalOption } from 'rolldown';
 import { execa, execaNode } from 'execa';
-import type { ResultPromise } from 'execa';
 import fkill from 'fkill';
 import esmShim from '@rollup/plugin-esm-shim';
+import { transform, version as esbuildVersion } from 'esbuild';
+import type { ResultPromise } from 'execa';
+import type { Plugin, ExternalOption, SourceMap } from 'rolldown';
+
+// The package's CommonJS declarations describe its callable ESM default as a namespace.
+const createEsmShim = esmShim as unknown as () => Plugin;
+const nonAscii = /\P{ASCII}/u;
+
+// Rolldown 1.1.5 has no charset option. Escape the final code after minification.
+export function asciiChunksPlugin(): Plugin {
+	return {
+		name: 'ascii-chunks',
+		renderChunk(code, chunk) {
+			if (!nonAscii.test(code)) return;
+
+			// esbuild leaves regex bodies and legal comments untouched.
+			const { program, comments, errors } = parseSync(chunk.fileName, code);
+			if (errors.length) this.error(`Cannot parse ${chunk.fileName}: ${errors[0].message}`);
+
+			const edits = new RolldownMagicString(code);
+			new Visitor({
+				Literal(node) {
+					if (!('regex' in node) || !nonAscii.test(node.regex.pattern)) return;
+
+					// Preserve .source and Unicode matching by passing the exact pattern as
+					// a string. The literal's constructor also avoids a local RegExp binding.
+					const { pattern, flags } = node.regex;
+					edits.overwrite(node.start, node.end, `(new (/(?:)/.constructor)(${JSON.stringify(pattern)},${JSON.stringify(flags)}))`);
+				},
+			}).visit(program);
+			for (const { start, end, value } of comments) {
+				if (!nonAscii.test(value)) continue;
+				const comment = code.slice(start, end).replace(/[\u0080-\uffff]/g, character => {
+					if (character === '\u2028' || character === '\u2029') return '\n';
+					return `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`;
+				});
+				edits.overwrite(start, end, comment);
+			}
+			if (edits.hasChanged()) return edits;
+		},
+		augmentChunkHash() {
+			return `ascii-chunks-v2-esbuild-${esbuildVersion}`;
+		},
+		async generateBundle(options, bundle) {
+			for (const chunk of Object.values(bundle)) {
+				if (chunk.type !== 'chunk' || !nonAscii.test(chunk.code)) continue;
+
+				const originalMap = chunk.map;
+				// Keep Rolldown's original source list for chunks with no mappings.
+				const inputMap = originalMap?.mappings ? originalMap : null;
+				const sourceMapComment = chunk.code.match(/\n\/\/# sourceMappingURL=[^\n]*\n?$/)?.[0] ?? '';
+				const source = chunk.code.slice(0, chunk.code.length - sourceMapComment.length);
+				// esbuild composes the generated mappings with Rolldown's inline input map.
+				const result = await transform(inputMap ? `${source}\n//# sourceMappingURL=${inputMap.toUrl()}` : source, {
+					sourcefile: chunk.fileName,
+					sourcemap: inputMap !== null,
+					charset: 'ascii',
+					// Nest uses class names as provider tokens. Preserve them through esbuild's renaming.
+					keepNames: true,
+					minifyWhitespace: typeof options.minify === 'object',
+					legalComments: 'inline',
+					// Lower tagged templates so the original raw and cooked strings survive.
+					supported: { 'template-literal': false },
+				});
+
+				if (inputMap) {
+					const composedMap = JSON.parse(result.map) as SourceMap;
+					const ignoredSources = new Set(inputMap.x_google_ignoreList?.map(index => inputMap.sources[index]));
+					const ignoreList = composedMap.sources.flatMap((source, index) => ignoredSources.has(source) ? [index] : []);
+					Object.assign(inputMap, composedMap, { x_google_ignoreList: ignoreList });
+
+					const mapAsset = chunk.sourcemapFileName && bundle[chunk.sourcemapFileName];
+					if (mapAsset && mapAsset.type === 'asset') mapAsset.source = inputMap.toString();
+				}
+
+				chunk.code = result.code + (options.sourcemap === 'inline' && originalMap
+					? `//# sourceMappingURL=${originalMap.toUrl()}\n`
+					: sourceMapComment.trimStart());
+				if (nonAscii.test(chunk.code)) this.error(`Non-ASCII output in ${chunk.fileName}`);
+			}
+		},
+	};
+}
 
 /**
  * Watchモード時にバックエンドの起動・停止制御を行うプラグイン
@@ -76,6 +158,7 @@ function backendDevServerPlugin(): Plugin {
 	};
 }
 
+// eslint-disable-next-line import/no-default-export -- The Rolldown CLI loads the default export.
 export default defineConfig((args) => {
 	const isWatchMode = args.watch != null && args.watch !== 'false';
 	const isE2E = args.e2e != null && args.e2e !== 'false';
@@ -90,6 +173,8 @@ export default defineConfig((args) => {
 		'@nestjs/websockets/socket-module',
 		'@nestjs/microservices/microservices-module',
 		'@nestjs/microservices',
+		// Nest loads this adapter only for its own HTTP server. Misskey uses Fastify.
+		'@nestjs/platform-express',
 		/^@napi-rs\/.*/,
 		'mock-aws-s3',
 		'aws-sdk',
@@ -100,6 +185,8 @@ export default defineConfig((args) => {
 		're2',
 		'ipaddr.js',
 		'file-type',
+		// Keep the lazy SAML validator's asm.js intact.
+		'@authenio/samlify-node-xmllint',
 		// バンドルするとSentryの自動計装が正しく行われなくなるため外しておく
 		'pg',
 	];
@@ -115,7 +202,8 @@ export default defineConfig((args) => {
 			platform: 'node',
 			tsconfig: './test-server/tsconfig.json',
 			plugins: [
-				esmShim(),
+				createEsmShim(),
+				asciiChunksPlugin(),
 			],
 			transform: {
 				define,
@@ -141,8 +229,9 @@ export default defineConfig((args) => {
 			platform: 'node',
 			tsconfig: true,
 			plugins: [
-				esmShim(),
-				(isWatchMode ? backendDevServerPlugin() : undefined),
+				createEsmShim(),
+				asciiChunksPlugin(),
+				...(isWatchMode ? [backendDevServerPlugin()] : []),
 			],
 			transform: {
 				define,

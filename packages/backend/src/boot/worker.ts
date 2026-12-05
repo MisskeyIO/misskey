@@ -10,8 +10,9 @@ import { loadConfig } from '@/config.js';
 import type { Config } from '@/config.js';
 import { configureLogging, shutdownLogging } from '@/logging/logging-runtime.js';
 import { initTelemetry, shutdownTelemetry } from '@/core/telemetry/telemetry-registry.js';
-import { initExtraThreadPool, jobQueue, server } from './common.js';
+import { hasDedicatedServer, initExtraThreadPool, jobQueue, launchDedicatedServer, server } from './common.js';
 import { installShutdownSignalHandlers } from './shutdown-handler.js';
+import type { ShutdownTask } from './shutdown-handler.js';
 
 const logger = new Logger('core', 'cyan');
 const bootLogger = logger.createSubLogger('boot', 'magenta');
@@ -39,21 +40,38 @@ export async function workerMain() {
 		bootLogger.error(e instanceof Error ? e : new Error(String(e)), null, true);
 		process.exit(1);
 	}
+	let dedicatedServer: Promise<ShutdownTask> | undefined;
 	installShutdownSignalHandlers({
-		shutdownTasks: [shutdownTelemetry, shutdownLogging],
+		shutdownTasks: [
+			async () => {
+				if (dedicatedServer) await (await dedicatedServer)();
+			},
+			shutdownTelemetry,
+			shutdownLogging,
+		],
 		onRegistered: message => bootLogger.info(message),
 	});
 
-	if (envOption.onlyServer) {
+	if (hasDedicatedServer) {
+		try {
+			dedicatedServer = launchDedicatedServer(config);
+			await dedicatedServer;
+		} catch (error) {
+			bootLogger.error(error as Error, null, true);
+			if (cluster.isWorker && process.send) {
+				process.send('listenFailed', () => process.exit(1));
+				return;
+			}
+			process.exit(1);
+		}
+	} else if (envOption.onlyServer) {
 		await server();
-	} else if (envOption.onlyQueue) {
-		await jobQueue();
 	} else {
 		await jobQueue();
 	}
 
 	if (cluster.isWorker) {
 		// Send a 'ready' message to parent process
-		process.send!('ready');
+		process.send?.('ready');
 	}
 }

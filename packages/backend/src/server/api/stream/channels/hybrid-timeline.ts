@@ -4,16 +4,16 @@
  */
 
 import { Inject, Injectable, Scope } from '@nestjs/common';
+import { REQUEST } from '@nestjs/core';
 import type { Packed } from '@/misc/json-schema.js';
 import { MetaService } from '@/core/MetaService.js';
 import { NoteEntityService } from '@/core/entities/NoteEntityService.js';
-import { NoteStreamingHidingService } from '../NoteStreamingHidingService.js';
 import { bindThis } from '@/decorators.js';
 import { RoleService } from '@/core/RoleService.js';
 import { isRenotePacked, isQuotePacked } from '@/misc/is-renote.js';
 import type { JsonObject } from '@/misc/json-value.js';
+import { NoteStreamingHidingService } from '../NoteStreamingHidingService.js';
 import Channel, { type ChannelRequest } from '../channel.js';
-import { REQUEST } from '@nestjs/core';
 
 @Injectable({ scope: Scope.TRANSIENT })
 export class HybridTimelineChannel extends Channel {
@@ -55,8 +55,10 @@ export class HybridTimelineChannel extends Channel {
 
 	@bindThis
 	private async onNote(sourceNote: Packed<'Note'>) {
+		if (!this.user) return;
+		const userId = this.user.id;
 		let note = sourceNote;
-		const isMe = this.user!.id === note.userId;
+		const isMe = userId === note.userId;
 
 		// チャンネルの投稿ではなく、自分自身の投稿 または
 		// チャンネルの投稿ではなく、その投稿のユーザーをフォローしている または
@@ -79,12 +81,12 @@ export class HybridTimelineChannel extends Channel {
 			const reply = note.reply;
 			if ((this.following[note.userId]?.withReplies ?? false) || this.withReplies) {
 				// 自分のフォローしていないユーザーの visibility: followers な投稿への返信は弾く
-				if (reply.visibility === 'followers' && !Object.hasOwn(this.following, reply.userId) && reply.userId !== this.user!.id) return;
+				if (reply.visibility === 'followers' && !Object.hasOwn(this.following, reply.userId) && reply.userId !== userId) return;
 				// 自分の見ることができないユーザーの visibility: specified な投稿への返信は弾く
-				if (reply.visibility === 'specified' && !reply.visibleUserIds!.includes(this.user!.id)) return;
+				if (reply.visibility === 'specified' && !reply.visibleUserIds?.includes(userId)) return;
 			} else {
 				// 「チャンネル接続主への返信」でもなければ、「チャンネル接続主が行った返信」でもなければ、「投稿者の投稿者自身への返信」でもない場合
-				if (reply.userId !== this.user!.id && !isMe && reply.userId !== note.userId) return;
+				if (reply.userId !== userId && !isMe && reply.userId !== note.userId) return;
 			}
 		}
 
@@ -94,23 +96,23 @@ export class HybridTimelineChannel extends Channel {
 			if (note.renote.reply) {
 				const reply = note.renote.reply;
 				// 自分のフォローしていないユーザーの visibility: followers な投稿への返信のリノートは弾く
-				if (reply.visibility === 'followers' && !Object.hasOwn(this.following, reply.userId) && reply.userId !== this.user!.id) return;
+				if (reply.visibility === 'followers' && !Object.hasOwn(this.following, reply.userId) && reply.userId !== userId) return;
 			}
 		}
 
 		if (!this.shouldDeliverByDimension(note)) return;
 
-		if (!(await this.noteEntityService.isLanguageVisibleToMe(note, this.user?.id))) return;
+		if (!(await this.noteEntityService.isLanguageVisibleToMe(note, userId))) return;
 
 		if (this.isNoteMutedOrBlocked(note)) return;
 
-		const filtered = await this.noteStreamingHidingService.filter(note, this.user?.id ?? null, this.following);
+		const filtered = await this.noteStreamingHidingService.filter(note, userId, this.following);
 		if (!filtered) return;
 		note = filtered;
 
-		if (this.user && isRenotePacked(note) && !isQuotePacked(note)) {
+		if (isRenotePacked(note) && !isQuotePacked(note)) {
 			if (note.renote && Object.keys(note.renote.reactions).length > 0) {
-				const myRenoteReaction = await this.noteEntityService.populateMyReaction(note.renote, this.user.id);
+				const myRenoteReaction = await this.noteEntityService.populateMyReaction(note.renote, userId);
 				note = { ...note, renote: { ...note.renote, myReaction: myRenoteReaction } };
 			}
 		}
@@ -125,6 +127,8 @@ export class HybridTimelineChannel extends Channel {
 				renote: note.renote?.myReaction ? { myReaction: note.renote.myReaction } : undefined,
 				...(badgeRoles?.length ? { user: { badgeRoles } } : {}),
 			});
+		} else if (note === sourceNote) {
+			this.connection.sendSharedChannelMessage(this.id, 'note', note);
 		} else {
 			this.send('note', note);
 		}

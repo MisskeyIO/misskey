@@ -11,6 +11,7 @@ import { LoggerService } from '@/core/LoggerService.js';
 import { MetaService } from '@/core/MetaService.js';
 import { DI } from '@/di-symbols.js';
 import { sqlLikeEscape } from '@/misc/sql-like-escape.js';
+import { pickLogRequestHeaders } from '../i.js';
 
 export const meta = {
 	tags: ['federation'],
@@ -78,11 +79,11 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		private loggerService: LoggerService,
 		private instanceEntityService: InstanceEntityService,
 	) {
-			super(meta, paramDef, async (ps, me, _token, _file, _cleanup, ip, headers) => {
+		super(meta, paramDef, async (ps, me, _token, _file, _cleanup, ip, headers) => {
 			const logger = this.loggerService.getLogger('api:federation:instances');
 			logger.info({
 				message: 'Requested to fetch federated instances.',
-				attributes: { params: ps, userId: me?.id, ip, headers },
+				attributes: { params: ps, userId: me?.id, ip, headers: pickLogRequestHeaders(headers) },
 			});
 
 			const query = this.instancesRepository.createQueryBuilder('instance');

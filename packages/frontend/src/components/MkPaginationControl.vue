@@ -11,7 +11,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		</MkSelect>
 		<MkButton v-if="paginator.canSearch" v-tooltip="i18n.ts.search" iconOnly transparent rounded :active="searchOpened" @click="searchOpened = !searchOpened"><i class="ti ti-search"></i></MkButton>
 		<MkButton v-if="canFilter" v-tooltip="i18n.ts.filter" iconOnly transparent rounded :active="filterOpened" @click="filterOpened = !filterOpened"><i class="ti ti-filter"></i></MkButton>
-		<MkButton v-tooltip="i18n.ts.dateAndTime" iconOnly transparent rounded :active="date != null" @click="date = date == null ? Date.now() : null"><i class="ti ti-calendar-clock"></i></MkButton>
+		<MkButton v-tooltip="i18n.ts.dateAndTime" iconOnly transparent rounded :active="dateInput != null" @click="toggleDateInput"><i class="ti ti-calendar-clock"></i></MkButton>
 		<MkButton v-tooltip="i18n.ts.reload" iconOnly transparent rounded @click="paginator.reload()"><i class="ti ti-refresh"></i></MkButton>
 	</div>
 
@@ -26,10 +26,11 @@ SPDX-License-Identifier: AGPL-3.0-only
 	</MkInput>
 
 	<MkInput
-		v-if="date != null"
+		v-if="dateInput != null"
 		type="date"
-		:modelValue="formatDateTimeString(new Date(date), 'yyyy-MM-dd')"
-		@update:modelValue="date = new Date($event).getTime()"
+		:modelValue="dateInput"
+		@enter="applyDateInput"
+		@focusout="applyDateInput"
 	>
 	</MkInput>
 
@@ -70,7 +71,24 @@ const {
 	initialValue: 'newest',
 });
 const date = ref<number | null>(null);
+// Keep the model stable while the user edits the native date segments.
+const dateInput = ref<string | null>(null);
 const q = ref<string | null>(null);
+
+function toggleDateInput(): void {
+	date.value = dateInput.value == null ? Date.now() : null;
+	dateInput.value = date.value == null ? null : formatDateTimeString(new Date(date.value), 'yyyy-MM-dd');
+}
+
+function applyDateInput(event: Event): void {
+	const input = event.target;
+	if (!(input instanceof HTMLInputElement) || !input.validity.valid || input.value === dateInput.value) return;
+	const timestamp = input.valueAsNumber;
+	if (!Number.isFinite(timestamp)) return;
+
+	dateInput.value = input.value;
+	date.value = timestamp;
+}
 
 watch(order, () => {
 	props.paginator.order.value = order.value;

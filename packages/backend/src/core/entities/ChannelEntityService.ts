@@ -139,16 +139,14 @@ export class ChannelEntityService {
 		me?: { id: MiUser['id'] } | null | undefined,
 		detailed?: boolean,
 	): Promise<Packed<'Channel'>[]> {
-		// IDのみの要素がある場合、DBからオブジェクトを取得して補う
-		const channels = src.filter(it => typeof it === 'object') as MiChannel[];
-		channels.push(
-			...(await this.channelsRepository.find({
-				where: {
-					id: In(src.filter(it => typeof it !== 'object') as MiChannel['id'][]),
-				},
-			})),
-		);
-		channels.sort((a, b) => a.id.localeCompare(b.id));
+		const channelIds = src.filter(it => typeof it === 'string');
+		const fetchedChannels = channelIds.length > 0 ? await this.channelsRepository.findBy({ id: In(channelIds) }) : [];
+		const channelsById = new Map(fetchedChannels.map(channel => [channel.id, channel]));
+
+		// ページネーションなどで呼び出し元が指定した順序を維持する
+		const channels = src
+			.map(it => typeof it === 'string' ? channelsById.get(it) : it)
+			.filter(it => it != null);
 
 		const bannerFiles = await this.driveFilesRepository
 			.findBy({

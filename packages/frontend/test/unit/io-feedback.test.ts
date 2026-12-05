@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, assert, describe, expect, test, vi } from 'vitest';
 import type { Options } from 'modern-screenshot';
 import { detectIoFeedbackDeviceType, installIoFeedbackCollector, openIoFeedbackModal, redactIoFeedbackSecrets, setIoFeedbackUiMode, startIoFeedbackPicker } from '@/utility/io-feedback.js';
 
@@ -52,6 +52,33 @@ function submit(dialog: HTMLDialogElement) {
 
 function getCaptureStatus() {
 	return document.body.querySelector('[data-feedback-ignore] [role="status"][aria-live="polite"]');
+}
+
+function mockImageEncoding() {
+	const url = 'blob:https://example.test/image';
+	const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue(url);
+	const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+	const decode = vi.spyOn(HTMLImageElement.prototype, 'decode').mockResolvedValue(undefined);
+	vi.spyOn(HTMLImageElement.prototype, 'naturalWidth', 'get').mockReturnValue(200);
+	vi.spyOn(HTMLImageElement.prototype, 'naturalHeight', 'get').mockReturnValue(100);
+	const drawImage = vi.fn();
+	vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+	const encode = vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/webp;base64,YWJjZA==');
+	return { url, createObjectURL, revokeObjectURL, decode, drawImage, encode };
+}
+
+function getControl<T extends HTMLElement>(dialog: HTMLDialogElement, selector: string): T {
+	const control = dialog.querySelector<T>(selector);
+	if (!control) throw new Error(`Missing control: ${selector}`);
+	return control;
+}
+
+function selectImage(dialog: HTMLDialogElement, file: File) {
+	const input = getControl<HTMLInputElement>(dialog, 'input[type="file"]');
+	const transfer = new DataTransfer();
+	transfer.items.add(file);
+	input.files = transfer.files;
+	input.dispatchEvent(new Event('change'));
 }
 
 describe('Misskey.io feedback', () => {
@@ -278,10 +305,261 @@ describe('Misskey.io feedback', () => {
 			expect(getCaptureStatus()).toBeNull();
 			for (const event of events) expect(target.dispatchEvent(event())).toBe(true);
 			expect(onInput).toHaveBeenCalledTimes(events.length);
-			if (succeeds) expect(dialog.querySelector('img')?.getAttribute('src')).toBe('data:image/webp;base64,YWJjZA==');
-			else expect(dialog.querySelector('[role="status"]')?.textContent).toContain('スクリーンショットの取得に失敗しました');
+			if (succeeds) {
+				expect(dialog.querySelector('img')?.getAttribute('src')).toBe('data:image/webp;base64,YWJjZA==');
+				expect(dialog.querySelector('figcaption')?.textContent).toContain('送信前のプレビュー');
+			} else {
+				expect(dialog.querySelector('[role="status"]')?.textContent).toBe('スクリーンショットの取得に失敗しました。');
+			}
 		}
 		if (mode === 'element') expect(draw.strokeRect).toHaveBeenCalledExactlyOnceWith(10, 20, 30, 40);
+	});
+
+	test.each(['file selection', 'clipboard paste', 'file drop'])('previews and submits an image from %s', async source => {
+		const { url, createObjectURL, revokeObjectURL } = mockImageEncoding();
+		const requests = vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId: 'rep_image' }));
+		const file = new File(['image'], 'screenshot.png', { type: 'image/png' });
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		const textarea = getControl<HTMLTextAreaElement>(dialog, 'textarea');
+		textarea.value = '画像付きの報告';
+
+		if (source === 'file selection') {
+			const input = getControl<HTMLInputElement>(dialog, 'input[type="file"]');
+			const click = vi.spyOn(input, 'click');
+			expect(input.accept).toBe('image/*');
+			getControl<HTMLButtonElement>(dialog, '[data-select-image]').click();
+			expect(click).toHaveBeenCalledOnce();
+			selectImage(dialog, file);
+		} else {
+			const transfer = new DataTransfer();
+			transfer.items.add(file);
+			if (source === 'clipboard paste') {
+				const paste = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true });
+				expect(textarea.dispatchEvent(paste)).toBe(false);
+			} else {
+				transfer.items.add(new File(['another image'], 'photo.jpg', { type: 'image/jpeg' }));
+				Object.defineProperty(transfer, 'types', { value: ['Files'] });
+				const dragover = Object.assign(new Event('dragover', { bubbles: true, cancelable: true }), { dataTransfer: transfer });
+				const drop = Object.assign(new Event('drop', { bubbles: true, cancelable: true }), { dataTransfer: transfer });
+				expect(textarea.dispatchEvent(dragover)).toBe(false);
+				expect(transfer.dropEffect).toBe('copy');
+				expect(textarea.dispatchEvent(drop)).toBe(false);
+			}
+		}
+
+		await vi.waitFor(() => expect(dialog.querySelector('figure')?.hidden).toBe(false));
+		expect(dialog.querySelector('img')?.getAttribute('src')).toBe('data:image/webp;base64,YWJjZA==');
+		expect(dialog.querySelector('figcaption')?.textContent).toContain('添付画像');
+		expect(createObjectURL).toHaveBeenCalledExactlyOnceWith(file);
+		expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith(url);
+		submit(dialog);
+		await vi.waitFor(() => expect(alert).toHaveBeenCalledOnce());
+		const payload = JSON.parse(String(requests.mock.lastCall?.[1]?.body));
+		expect(payload).toMatchObject({
+			message: '画像付きの報告',
+			screenshotBase64: 'YWJjZA==',
+			screenshotMimeType: 'image/webp',
+		});
+		expect(requests.mock.lastCall?.[1]?.body).not.toContain('screenshot.png');
+	});
+
+	test('allows text paste and reports invalid attachments while preserving the previous preview', async () => {
+		const { url, createObjectURL, revokeObjectURL, decode } = mockImageEncoding();
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		const textarea = getControl<HTMLTextAreaElement>(dialog, 'textarea');
+		const status = getControl<HTMLParagraphElement>(dialog, '[role="status"]');
+		const clipboard = new DataTransfer();
+		clipboard.setData('text/plain', '下書き');
+		expect(textarea.dispatchEvent(new ClipboardEvent('paste', { clipboardData: clipboard, bubbles: true, cancelable: true }))).toBe(true);
+
+		selectImage(dialog, new File(['text'], 'notes.txt', { type: 'text/plain' }));
+		expect(status.textContent).toBe('画像ファイルを選択してください。');
+		expect(createObjectURL).not.toHaveBeenCalled();
+
+		selectImage(dialog, new File(['image'], 'photo.jpg', { type: 'image/jpeg' }));
+		await vi.waitFor(() => expect(status.textContent).toBe('画像を添付しました。'));
+
+		decode.mockRejectedValueOnce(new DOMException('Image decoding failed', 'EncodingError'));
+		selectImage(dialog, new File(['broken'], 'screenshot.png', { type: 'image/png' }));
+		await vi.waitFor(() => expect(status.textContent).toBe('画像を読み込めませんでした。別の画像を選択してください。'));
+		expect(revokeObjectURL).toHaveBeenCalledTimes(2);
+		expect(revokeObjectURL).toHaveBeenLastCalledWith(url);
+		expect(dialog.querySelector('img')?.getAttribute('src')).toBe('data:image/webp;base64,YWJjZA==');
+
+		getControl<HTMLButtonElement>(dialog, '[data-clear]').click();
+		expect(dialog.querySelector('figure')?.hidden).toBe(true);
+		expect(dialog.querySelector('img')?.hasAttribute('src')).toBe(false);
+		expect(document.activeElement).toBe(dialog.querySelector('[data-select-image]'));
+	});
+
+	test.each([true, false])('resizes an oversized source and handles whether encoding meets the limit (%s)', async fits => {
+		const { url, revokeObjectURL, drawImage, encode } = mockImageEncoding();
+		vi.spyOn(HTMLImageElement.prototype, 'naturalWidth', 'get').mockReturnValue(8000);
+		vi.spyOn(HTMLImageElement.prototype, 'naturalHeight', 'get').mockReturnValue(4000);
+		const overLimit = 'A'.repeat(2_000_004);
+		encode.mockImplementation(function (this: HTMLCanvasElement, mimeType) {
+			const data = fits && this.width < 4096 && mimeType === 'image/jpeg' ? 'YWJjZA==' : overLimit;
+			return `data:${mimeType};base64,${data}`;
+		});
+
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		const file = new File([new Uint8Array(1_500_001)], 'screenshot.heic', { type: 'image/heic' });
+		selectImage(dialog, file);
+		await vi.waitFor(() => expect(dialog.querySelector('[role="status"]')?.textContent).toBe(fits
+			? '画像を添付しました。'
+			: '画像を1.5 MB以下に縮小できませんでした。小さい画像を選択してください。'));
+		expect(drawImage).toHaveBeenNthCalledWith(1, expect.any(HTMLImageElement), 0, 0, 4096, 2048);
+		expect(drawImage).toHaveBeenNthCalledWith(2, expect.any(HTMLCanvasElement), 0, 0, 2458, 1229);
+		expect(dialog.querySelector('img')?.getAttribute('src')).toBe(fits ? 'data:image/jpeg;base64,YWJjZA==' : null);
+		expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith(url);
+	});
+
+	test('blocks capture and submission while decoding an attachment', async () => {
+		const pending = Promise.withResolvers<void>();
+		const { createObjectURL, decode } = mockImageEncoding();
+		decode.mockReturnValueOnce(pending.promise);
+		const requests = vi.spyOn(window, 'fetch').mockClear();
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		getControl<HTMLTextAreaElement>(dialog, 'textarea').value = '画像付きの下書き';
+		const file = new File(['image'], 'photo.jpg', { type: 'image/jpeg' });
+
+		selectImage(dialog, file);
+		selectImage(dialog, file);
+		getControl<HTMLButtonElement>(dialog, '[data-capture="viewport"]').click();
+		submit(dialog);
+		expect(dialog.open).toBe(true);
+		expect(createObjectURL).toHaveBeenCalledOnce();
+		expect(renderCanvas).not.toHaveBeenCalled();
+		expect(requests).not.toHaveBeenCalled();
+
+		pending.resolve();
+		await vi.waitFor(() => expect(dialog.querySelector('button[type="submit"]')).toHaveProperty('disabled', false));
+	});
+
+	test.each([
+		new TypeError('Importing a module script failed.'),
+		new TypeError('Failed to fetch dynamically imported module'),
+		Object.assign(new Error('Loading chunk failed'), { name: 'ChunkLoadError' }),
+	])('offers a reload hint when the screenshot import rejects with %s', async error => {
+		vi.doMock('modern-screenshot', () => Promise.reject(error));
+		try {
+			openIoFeedbackModal();
+			const dialog = getDialog();
+			const captureButton = dialog.querySelector<HTMLButtonElement>('[data-capture="viewport"]');
+			assert(captureButton);
+			captureButton.click();
+			expect(dialog.open).toBe(false);
+			await vi.waitFor(() => expect(dialog.open).toBe(true));
+			expect(dialog.querySelector('[role="status"]')?.textContent).toBe(
+				'スクリーンショットの取得に失敗しました。ページを再読み込みすると改善する場合があります。',
+			);
+			expect(dialog.querySelector('figure')?.hidden).toBe(true);
+			expect(getCaptureStatus()).toBeNull();
+			expect(renderCanvas).not.toHaveBeenCalled();
+		} finally {
+			vi.doMock('modern-screenshot', () => ({ domToCanvas: renderCanvas }));
+		}
+	});
+
+	test.each([
+		{ failure: 'import', dismiss: 'button', keyboard: true },
+		{ failure: 'import', dismiss: 'Escape', keyboard: true },
+		{ failure: 'alert', dismiss: 'backdrop', keyboard: false },
+	])('shows a native receipt after $failure rejects and closes it with $dismiss', async ({ failure, dismiss, keyboard }) => {
+		if (failure === 'import') {
+			vi.doMock('@/os.js', () => Promise.reject(new TypeError('Importing a module script failed.')));
+		} else {
+			alert.mockRejectedValueOnce(new Error('Could not open alert'));
+		}
+		const onUnhandledRejection = vi.fn();
+		window.addEventListener('unhandledrejection', onUnhandledRejection);
+		try {
+			const reportId = 'rep_mif_13';
+			const requests = vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId }));
+			requests.mockClear();
+			const opener = document.createElement('button');
+			document.body.append(opener);
+			opener.addEventListener('click', openIoFeedbackModal);
+			opener.focus();
+			vi.spyOn(opener, 'matches').mockImplementation(selector => selector === ':focus-visible');
+			opener.dispatchEvent(new MouseEvent('click', { detail: 0 }));
+			const focusOpener = vi.spyOn(opener, 'focus');
+			const formDialog = getDialog();
+			const textarea = formDialog.querySelector('textarea');
+			const submitButton = formDialog.querySelector('button[type="submit"]');
+			assert(textarea && submitButton);
+			textarea.value = '送信結果の確認';
+			submitButton.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: keyboard ? 0 : 1 }));
+
+			await vi.waitFor(() => expect(document.querySelector('[aria-labelledby="io-feedback-completion-title"]')).not.toBeNull());
+			const completion = getDialog();
+			expect(formDialog.isConnected).toBe(false);
+			expect(formDialog.open).toBe(false);
+			expect(completion.open).toBe(true);
+			expect(completion.classList.contains('io-feedback-dialog')).toBe(true);
+			expect(completion.hasAttribute('data-feedback-ignore')).toBe(true);
+			expect(completion.querySelector('h2')?.textContent).toBe('フィードバックを送信しました');
+			expect(completion.querySelector('p')?.textContent).toBe(`ご協力ありがとうございます。\n受付 ID: ${reportId}`);
+			expect(requests).toHaveBeenCalledExactlyOnceWith('https://feedback.misskey.io/api/reports', expect.objectContaining({ method: 'POST' }));
+			expect(alert).toHaveBeenCalledTimes(failure === 'import' ? 0 : 1);
+
+			const closeButton = completion.querySelector('button');
+			assert(closeButton);
+			expect(closeButton.textContent).toBe('閉じる');
+			expect(document.activeElement).toBe(closeButton);
+			expect(focusOpener).not.toHaveBeenCalled();
+			if (dismiss === 'Escape') {
+				closeButton.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+			} else if (dismiss === 'backdrop') {
+				vi.spyOn(completion, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 100, 100));
+				completion.dispatchEvent(new MouseEvent('click', { clientX: 20, clientY: 20 }));
+				expect(completion.open).toBe(true);
+				completion.dispatchEvent(new MouseEvent('click', { clientX: 5, clientY: 5 }));
+			} else {
+				closeButton.click();
+			}
+			expect(completion.isConnected).toBe(false);
+			expect(completion.open).toBe(false);
+			if (keyboard) {
+				expect(focusOpener).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+				expect(document.activeElement).toBe(opener);
+			} else {
+				expect(focusOpener).not.toHaveBeenCalled();
+				expect(document.activeElement).not.toBe(opener);
+			}
+			expect(onUnhandledRejection).not.toHaveBeenCalled();
+		} finally {
+			window.removeEventListener('unhandledrejection', onUnhandledRejection);
+			if (failure === 'import') vi.doMock('@/os.js', () => ({ alert }));
+		}
+	});
+
+	test('restores keyboard focus after the standard completion alert closes', async () => {
+		const dismissed = Promise.withResolvers<void>();
+		alert.mockReturnValueOnce(dismissed.promise);
+		vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId: 'rep_keyboard' }));
+		const opener = document.createElement('button');
+		document.body.append(opener);
+		opener.focus();
+		vi.spyOn(opener, 'matches').mockImplementation(selector => selector === ':focus-visible');
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		const textarea = dialog.querySelector('textarea');
+		const submitButton = dialog.querySelector<HTMLButtonElement>('button[type="submit"]');
+		assert(textarea && submitButton);
+		textarea.value = '送信結果の確認';
+		textarea.focus();
+		submitButton.click();
+		await vi.waitFor(() => expect(alert).toHaveBeenCalledOnce());
+		expect(dialog.isConnected).toBe(false);
+		expect(document.activeElement).not.toBe(opener);
+		dismissed.resolve();
+		await vi.waitFor(() => expect(document.activeElement).toBe(opener));
+		expect(document.querySelector('dialog')).toBeNull();
 	});
 
 	test('keeps the draft and attachment on failure and shows the receipt after a successful retry', async () => {
@@ -336,7 +614,7 @@ describe('Misskey.io feedback', () => {
 		openIoFeedbackModal();
 		const dialog = getDialog();
 		const input = dialog.querySelector('textarea')!;
-		const checkbox = dialog.querySelector('input')!;
+		const checkbox = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
 		expect(input.maxLength).toBe(500);
 		expect(checkbox.checked).toBe(true);
 		input.value = '下書き';
@@ -350,7 +628,7 @@ describe('Misskey.io feedback', () => {
 		await vi.waitFor(() => expect(dialog.open).toBe(true));
 		expect(dialog.querySelector('textarea')?.value).toBe('下書き');
 		expect(dialog.querySelector('[data-counter]')?.textContent).toBe('3 / 500');
-		expect(dialog.querySelector('input')?.checked).toBe(false);
+		expect(dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
 		expect(dialog.querySelector('[data-category="feature"]')?.getAttribute('aria-pressed')).toBe('true');
 		expect(dialog.querySelector('figcaption')?.textContent).toContain('タイムライン');
 		expect(dialog.querySelector('img')?.getAttribute('src')).toBe('data:image/webp;base64,YWJjZA==');
@@ -446,7 +724,7 @@ describe('Misskey.io feedback', () => {
 
 			openIoFeedbackModal();
 			const optOutDialog = getDialog();
-			optOutDialog.querySelector('input')!.checked = false;
+			optOutDialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!.checked = false;
 			optOutDialog.querySelector('textarea')!.value = '診断情報なし';
 			submit(optOutDialog);
 			await vi.waitFor(() => expect(alert).toHaveBeenCalledTimes(2));

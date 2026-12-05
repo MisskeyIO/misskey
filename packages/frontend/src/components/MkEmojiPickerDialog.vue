@@ -37,7 +37,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <script lang="ts" setup>
 import * as Misskey from 'misskey-js';
-import { useTemplateRef } from 'vue';
+import { nextTick, useTemplateRef } from 'vue';
 import MkModal from '@/components/MkModal.vue';
 import MkEmojiPicker from '@/components/MkEmojiPicker.vue';
 import { prefer } from '@/preferences.js';
@@ -74,14 +74,11 @@ function chosen(emoji: string) {
 	}
 }
 
-function opening() {
+async function opening() {
 	picker.value?.reset();
+	// Wait for MkModal to apply its focus trap before focusing the picker.
+	await nextTick();
 	picker.value?.focus();
-
-	// 何故かちょっと待たないとフォーカスされない
-	window.setTimeout(() => {
-		picker.value?.focus();
-	}, 10);
 }
 </script>
 

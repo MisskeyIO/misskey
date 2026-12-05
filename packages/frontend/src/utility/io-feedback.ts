@@ -381,8 +381,12 @@ function queryRequired<T extends Element>(container: Element, selector: string):
 	return element;
 }
 
+class ScreenshotModuleLoadError extends Error {}
+
 async function captureScreenshot(rect?: ElementSnapshot['rect']) {
-	const { domToCanvas } = await import('modern-screenshot');
+	const { domToCanvas } = await import('modern-screenshot').catch((cause: unknown) => {
+		throw new ScreenshotModuleLoadError('Could not load the screenshot module', { cause });
+	});
 	await waitForScreenshotPaint();
 	const doc = window.document;
 	const width = window.innerWidth;
@@ -573,13 +577,53 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 	let attachmentCaption = '画面全体のスクリーンショット';
 	let keyboardSubmit = false;
 
-	function closeDialog(keyboard: boolean) {
-		dialog.close();
-		dialog.remove();
+	function restoreOpenerFocus(keyboard: boolean) {
 		if (opener instanceof HTMLElement) {
 			if (keyboard && keyboardOpener && opener.isConnected) opener.focus({ preventScroll: true });
 			else if (doc.activeElement === opener) opener.blur();
 		}
+	}
+
+	function closeDialog(keyboard: boolean, target = dialog) {
+		target.close();
+		target.remove();
+		restoreOpenerFocus(keyboard);
+	}
+
+	function showCompletionDialog(title: string, text: string, restoreFocus: boolean) {
+		const completion = doc.createElement('dialog');
+		completion.className = dialog.className;
+		completion.setAttribute('data-feedback-ignore', '');
+		completion.setAttribute('aria-labelledby', 'io-feedback-completion-title');
+		completion.setAttribute('aria-describedby', 'io-feedback-completion-text');
+		completion.innerHTML = `
+			<h2 id="io-feedback-completion-title"></h2>
+			<p id="io-feedback-completion-text" style="white-space: pre-line; overflow-wrap: anywhere"></p>
+			<footer><button type="button" autofocus>閉じる</button></footer>
+		`;
+		completion.prepend(queryRequired(dialog, 'style'));
+		queryRequired(completion, 'h2').textContent = title;
+		queryRequired(completion, 'p').textContent = text;
+		const button = queryRequired<HTMLButtonElement>(completion, 'button');
+		const dismiss = () => closeDialog(restoreFocus, completion);
+		button.addEventListener('click', dismiss);
+		completion.addEventListener('keydown', event => {
+			if (event.key !== 'Escape') return;
+			blockInput(event);
+			dismiss();
+		});
+		completion.addEventListener('cancel', event => {
+			event.preventDefault();
+			dismiss();
+		});
+		completion.addEventListener('click', event => {
+			if (event.target !== completion) return;
+			const { left, top, right, bottom } = completion.getBoundingClientRect();
+			if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) dismiss();
+		});
+		doc.body.append(completion);
+		completion.showModal();
+		button.focus();
 	}
 
 	function updateCategory() {
@@ -596,7 +640,8 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 		image.hidden = !screenshot;
 		if (screenshot) image.src = screenshot.dataUrl;
 		else image.removeAttribute('src');
-		caption.textContent = selectedElement ? `選択箇所: ${selectedElement.accessibleName}` : attachmentCaption;
+		const label = selectedElement ? `選択箇所: ${selectedElement.accessibleName}` : attachmentCaption;
+		caption.textContent = screenshot ? `${label}（送信前のプレビュー）` : label;
 	}
 
 	async function attachImage(file: File) {
@@ -685,8 +730,10 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 					prepareCapture();
 				}
 				screenshot = await captureScreenshot(selectedElement?.rect);
-			} catch {
-				showStatus('スクリーンショットの取得に失敗しました。');
+			} catch (error) {
+				showStatus(error instanceof ScreenshotModuleLoadError
+					? 'スクリーンショットの取得に失敗しました。ページを再読み込みすると改善する場合があります。'
+					: 'スクリーンショットの取得に失敗しました。');
 			} finally {
 				unlockScreenshot?.();
 				updatePreview();
@@ -775,13 +822,18 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 			fields.disabled = closeButton.disabled = submitButton.disabled = false;
 			submitButton.textContent = '送信する';
 		}
-		closeDialog(restoreFocus);
-		const os = await import('@/os.js');
-		void os.alert({
-			type: 'success',
-			title: 'フィードバックを送信しました',
-			text: `ご協力ありがとうございます。\n受付 ID: ${reportId}`,
-		});
+		closeDialog(false);
+		const title = 'フィードバックを送信しました';
+		const text = `ご協力ありがとうございます。\n受付 ID: ${reportId}`;
+		try {
+			const os = await import('@/os.js');
+			await os.alert({ type: 'success', title, text });
+		} catch {
+			showCompletionDialog(title, text, restoreFocus);
+			return;
+		}
+		// MkDialog resolves before MkModal releases its focus trap.
+		if (restoreFocus && keyboardOpener) queueMicrotask(() => restoreOpenerFocus(true));
 	});
 
 	updateCategory();

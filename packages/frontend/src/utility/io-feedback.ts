@@ -10,6 +10,8 @@ const ignoreSelector = '[data-feedback-ignore]';
 const maxMessageLength = 500;
 const maxScreenshotBytes = 1_500_000;
 const maxAttachmentEdge = 4096;
+const maxCaptureEdge = 2048;
+const screenshotTimeout = 6000;
 const redacted = '[REDACTED_SECRET]';
 const secretKeys = 'i|token|password|passwd|secret|api[-_]?key|(?:access|refresh|session|id)[-_]?token|session|private[-_]?key|client[-_]?secret|authorization|(?:set[-_]?)?cookie';
 const secretKey = new RegExp(`^(?:${secretKeys})$`, 'i');
@@ -383,44 +385,112 @@ function queryRequired<T extends Element>(container: Element, selector: string):
 
 class ScreenshotModuleLoadError extends Error {}
 
+class ScreenshotTimeoutError extends Error {}
+
 async function captureScreenshot(rect?: ElementSnapshot['rect']) {
-	const { domToCanvas } = await import('modern-screenshot').catch((cause: unknown) => {
+	const controller = new AbortController();
+	const { signal } = controller;
+	const error = new ScreenshotTimeoutError('Screenshot timed out');
+	let timer: number | undefined;
+	const deadline = new Promise<never>((_, reject) => {
+		timer = window.setTimeout(() => {
+			controller.abort(error);
+			reject(error);
+		}, screenshotTimeout);
+	});
+	try {
+		return await Promise.race([renderScreenshot(signal, rect), deadline]);
+	} finally {
+		window.clearTimeout(timer);
+	}
+}
+
+async function renderScreenshot(signal: AbortSignal, rect?: ElementSnapshot['rect']) {
+	const { createContext, destroyContext, domToCanvas } = await import('modern-screenshot').catch((cause: unknown) => {
 		throw new ScreenshotModuleLoadError('Could not load the screenshot module', { cause });
 	});
+	signal.throwIfAborted();
 	await waitForScreenshotPaint();
+	signal.throwIfAborted();
+
 	const doc = window.document;
-	const width = window.innerWidth;
-	const height = window.innerHeight;
-	const canvas = await domToCanvas(doc.documentElement, {
+	const width = Math.max(1, window.innerWidth);
+	const height = Math.max(1, window.innerHeight);
+	const { userAgent, maxTouchPoints } = navigator;
+	const ios = /iPhone|iPad|iPod/i.test(userAgent) || (/Macintosh/i.test(userAgent) && maxTouchPoints > 1);
+	const offscreen = new WeakSet<Node>();
+	let clonedElements = 0;
+	// 4.7.0 waits for all original images and videos before applying the clone filter.
+	// Initialize on an empty node so only assets in the filtered clone are embedded.
+	const context = await createContext<HTMLElement>(doc.createElement('div'), {
 		width,
 		height,
-		scale: Math.min(window.devicePixelRatio || 1, 1.5),
+		scale: Math.min(window.devicePixelRatio || 1, ios ? 1 : 1.5, maxCaptureEdge / Math.max(width, height)),
+		maximumCanvasSize: maxCaptureEdge,
+		timeout: 1500,
+		font: ios ? false : {},
 		features: { restoreScrollPosition: true },
 		filter: node => {
+			signal.throwIfAborted();
+			if (node.parentNode && offscreen.has(node.parentNode)) return false;
 			if (node instanceof Element) {
-				if (node.matches(ignoreSelector) || isSecretInput(node)) return false;
+				// Video cloning waits for a seek that may never complete. Canvas and iframe cloning can allocate their own surfaces.
+				if (node.matches(`${ignoreSelector}, head, video, canvas, iframe`) || isSecretInput(node)) return false;
 				if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {
 					return node.value === redactIoFeedbackSecrets(node.value);
+				}
+				if (node instanceof HTMLElement) {
+					const { top, right, bottom, left } = node.getBoundingClientRect();
+					if (bottom <= 0 || top >= height || right <= 0 || left >= width) {
+						const style = window.getComputedStyle(node);
+						if (style.display === 'none') return false;
+						// Keep the outer box of offscreen, paint-contained timeline entries to preserve scroll layout.
+						if (style.getPropertyValue('content-visibility') === 'auto') offscreen.add(node);
+					}
 				}
 			}
 			return !(node instanceof Text) || node.data === redactIoFeedbackSecrets(node.data);
 		},
+		onCloneEachNode: async node => {
+			if (ios && node instanceof HTMLElement) {
+				node.style.removeProperty('backdrop-filter');
+				node.style.removeProperty('-webkit-backdrop-filter');
+			}
+			// The library walks the tree in microtasks. Let the deadline run even on long timelines.
+			if (++clonedElements % 128 === 0) await new Promise(resolve => window.setTimeout(resolve, 0));
+			signal.throwIfAborted();
+		},
 	});
+	context.node = doc.documentElement;
+	context.onEmbedNode = () => {
+		signal.throwIfAborted();
+		// The Safari/Firefox SVG decode workaround redraws the full canvas once per embedded image.
+		context.drawImageCount = Math.min(context.drawImageCount, 2);
+	};
 
-	if (rect) {
-		const ctx = canvas.getContext('2d');
-		if (!ctx) throw new Error('Canvas 2D context unavailable');
-		ctx.scale(canvas.width / width, canvas.height / height);
-		ctx.fillStyle = 'rgba(134, 179, 0, 0.14)';
-		ctx.strokeStyle = '#86b300';
-		ctx.lineWidth = 3;
-		ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
-		ctx.strokeRect(rect.x, rect.y, rect.width, rect.height);
+	let canvas: HTMLCanvasElement | undefined;
+	try {
+		signal.throwIfAborted();
+		canvas = await domToCanvas(context);
+		signal.throwIfAborted();
+		if (rect) {
+			const ctx = canvas.getContext('2d');
+			if (!ctx) throw new Error('Canvas 2D context unavailable');
+			ctx.scale(canvas.width / width, canvas.height / height);
+			ctx.fillStyle = 'rgba(134, 179, 0, 0.14)';
+			ctx.strokeStyle = '#86b300';
+			ctx.lineWidth = 3;
+			ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
+			ctx.strokeRect(rect.x, rect.y, rect.width, rect.height);
+		}
+
+		const screenshot = encodeScreenshot(canvas);
+		if (!screenshot) throw new Error('Screenshot exceeds size limit');
+		return screenshot;
+	} finally {
+		if (canvas) canvas.width = canvas.height = 0;
+		destroyContext(context);
 	}
-
-	const screenshot = encodeScreenshot(canvas);
-	if (!screenshot) throw new Error('Screenshot exceeds size limit');
-	return screenshot;
 }
 
 function encodeScreenshot(canvas: HTMLCanvasElement) {
@@ -713,12 +783,11 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 		button.addEventListener('click', async () => {
 			if (!dialog.open || submitButton.disabled) return;
 			let unlockScreenshot: (() => void) | undefined;
+			let captureElement: ElementSnapshot | undefined;
 
 			function prepareCapture(element?: Element) {
 				unlockScreenshot = lockScreenshot();
-				selectedElement = element ? snapshotElement(element) : undefined;
-				screenshot = undefined;
-				attachmentCaption = '画面全体のスクリーンショット';
+				captureElement = element ? snapshotElement(element) : undefined;
 			}
 
 			dialog.close();
@@ -729,11 +798,16 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 				} else {
 					prepareCapture();
 				}
-				screenshot = await captureScreenshot(selectedElement?.rect);
+				screenshot = await captureScreenshot(captureElement?.rect);
+				selectedElement = captureElement;
+				attachmentCaption = '画面全体のスクリーンショット';
 			} catch (error) {
+				if (!screenshot) selectedElement = captureElement;
 				showStatus(error instanceof ScreenshotModuleLoadError
 					? 'スクリーンショットの取得に失敗しました。ページを再読み込みすると改善する場合があります。'
-					: 'スクリーンショットの取得に失敗しました。');
+					: error instanceof ScreenshotTimeoutError
+						? 'スクリーンショットの撮影が時間内に完了しませんでした。画像を選択して添付できます。'
+						: 'スクリーンショットの取得に失敗しました。');
 			} finally {
 				unlockScreenshot?.();
 				updatePreview();

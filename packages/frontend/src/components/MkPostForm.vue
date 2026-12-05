@@ -940,6 +940,7 @@ async function saveServerDraft(options: {
 	try {
 		if (uploader.items.value.some(x => x.uploaded == null)) {
 			await uploadFiles();
+			if (uploader.items.value.some(x => x.uploaded == null)) return;
 		}
 
 		const data = {

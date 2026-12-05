@@ -100,3 +100,16 @@ test('GETを中断するとfetchへ伝わり、通信中の件数が元に戻る
 	await expect(request).rejects.toMatchObject({ name: 'AbortError' });
 	expect(pendingApiRequestsCount.value).toBe(count);
 });
+
+test('中断後にサーバー情報が届いてもキャッシュを書き戻さない', async () => {
+	const controller = new AbortController();
+	const meta = Promise.withResolvers<{ version: string }>();
+	mocks.post.mockReturnValueOnce(meta.promise);
+	const refreshing = fetchInstance(true, controller.signal);
+
+	controller.abort();
+	meta.resolve({ version: '検査用' });
+	await expect(refreshing).rejects.toMatchObject({ name: 'AbortError' });
+	expect(window.localStorage.getItem('instance')).toBeNull();
+	expect(window.localStorage.getItem('instanceCachedAt')).toBeNull();
+});

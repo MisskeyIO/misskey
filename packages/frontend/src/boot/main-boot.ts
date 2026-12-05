@@ -101,8 +101,8 @@ export async function mainBoot() {
 	}
 
 	if ($i) {
-		store.loaded.then(async () => {
-			if (store.s.accountSetupWizard !== -1) {
+		store.loaded.then(async (loaded) => {
+			if (loaded && store.s.accountSetupWizard !== -1) {
 				await popup(defineAsyncComponent(() => import('@/components/MkUserSetupDialog.vue')), {}, {}, 'closed');
 			}
 		});

@@ -307,10 +307,11 @@ export class PreferencesManager extends EventEmitter<PreferencesManagerEvents> {
 		record[1] = v;
 		_save();
 
-		if (record[2].sync) {
-			// awaitの必要なし
+		if (currentAccount != null && record[2].sync) {
 			// TODO: リクエストを間引く
-			this.io.cloudSet({ key, scope: record[0], value: record[1] });
+			this.io.cloudSet({ key, scope: record[0], value: record[1] }).catch(() => {
+				console.warn('Failed to sync preference:', key);
+			});
 		}
 	}
 
@@ -366,34 +367,35 @@ export class PreferencesManager extends EventEmitter<PreferencesManagerEvents> {
 	}
 
 	private async fetchCloudValues() {
-		const needs = [] as { key: keyof PREF; scope: Scope; }[];
+		if (this.currentAccount == null) return;
+
+		const pending = [] as { key: keyof PREF; record: PrefRecord<keyof PREF>; value: ValueOf<keyof PREF>; }[];
 		for (const _key in PREF_DEF) {
 			const key = _key as keyof PREF;
 			const record = this.getMatchedRecordOf(key);
-			if (record[2].sync) {
-				needs.push({
-					key,
-					scope: record[0],
-				});
-			}
+			if (record[2].sync) pending.push({ key, record, value: record[1] });
+		}
+		if (pending.length === 0) return;
+
+		const cloudValues = await this.io.cloudGetBulk({
+			needs: pending.map(({ key, record }) => ({ key, scope: record[0] })),
+		});
+
+		let changed = false;
+		for (const { key, record, value } of pending) {
+			// 取得を始めてから変更・再読込された設定は、古い応答で戻さない。
+			if (this.getMatchedRecordOf(key) !== record || record[1] !== value || !record[2].sync) continue;
+			if (!Object.hasOwn(cloudValues, key) || cloudValues[key] === undefined) continue;
+			const cloudValue = normalizePreferenceValue(key, cloudValues[key]);
+			if (deepEqual(cloudValue, value)) continue;
+
+			this.rewriteRawState(key, cloudValue);
+			record[1] = cloudValue;
+			changed = true;
+			if (_DEV_) console.log('cloud fetched', key, cloudValue);
 		}
 
-		const cloudValues = await this.io.cloudGetBulk({ needs });
-
-		for (const _key in PREF_DEF) {
-			const key = _key as keyof PREF;
-			const record = this.getMatchedRecordOf(key);
-			if (record[2].sync && Object.hasOwn(cloudValues, key) && cloudValues[key] !== undefined) {
-				const cloudValue = normalizePreferenceValue(key, cloudValues[key]);
-				if (!deepEqual(cloudValue, record[1])) {
-					this.rewriteRawState(key, cloudValue);
-					record[1] = cloudValue;
-					if (_DEV_) console.log('cloud fetched', key, cloudValue);
-				}
-			}
-		}
-
-		this.save();
+		if (changed) this.save();
 		if (_DEV_) console.log('cloud fetch completed');
 	}
 

@@ -11,6 +11,7 @@ import defaultDarkTheme from '@@/themes/d-green-lime.json5';
 import { storeBootloaderErrors } from '@@/js/store-boot-errors';
 import { addGtag, consent as gtagConsent } from 'vue-gtag';
 import type { App } from 'vue';
+import type { Theme } from '@@/js/theme.js';
 import type { GtagConsentParams } from '@/types/gtag';
 import widgets from '@/widgets/index.js';
 import directives from '@/directives/index.js';
@@ -201,10 +202,23 @@ export async function common(createVue: () => Promise<App<Element>>) {
 	});
 	//#endregion
 
+	function themeForColorScheme(darkMode: boolean): Theme {
+		const defaultTheme = darkMode ? defaultDarkTheme : defaultLightTheme;
+		if (isSafeMode) return defaultTheme;
+
+		const key = darkMode ? 'darkTheme' : 'lightTheme';
+		const serverTheme = darkMode ? instance.defaultDarkTheme : instance.defaultLightTheme;
+		return prefer.s[key] ?? (serverTheme != null ? JSON.parse(serverTheme) : defaultTheme);
+	}
+
 	if (!isSafeMode) {
-		// TODO: instance.defaultLightTheme/instance.defaultDarkThemeが不正な形式だった場合のケア
-		if (prefer.s.lightTheme == null && instance.defaultLightTheme != null) prefer.commit('lightTheme', JSON.parse(instance.defaultLightTheme));
-		if (prefer.s.darkTheme == null && instance.defaultDarkTheme != null) prefer.commit('darkTheme', JSON.parse(instance.defaultDarkTheme));
+		// 同期済みの設定はサーバー既定テーマを表示するだけにし、取得前の値を同期先へ書き戻さない。
+		if (prefer.s.lightTheme == null && instance.defaultLightTheme != null && !prefer.isSyncEnabled('lightTheme')) {
+			prefer.commit('lightTheme', themeForColorScheme(false));
+		}
+		if (prefer.s.darkTheme == null && instance.defaultDarkTheme != null && !prefer.isSyncEnabled('darkTheme')) {
+			prefer.commit('darkTheme', themeForColorScheme(true));
+		}
 	}
 
 	// NOTE: この処理は必ずクライアント更新チェック処理より後に来ること(テーマ再構築のため)
@@ -212,29 +226,21 @@ export async function common(createVue: () => Promise<App<Element>>) {
 	// NOTE: この処理は必ずサーバーテーマ適用処理より後に来ること(二重発火を防ぐため)
 	// see: https://github.com/misskey-dev/misskey/issues/16562
 	watch(store.r.darkMode, (darkMode) => {
-		const theme = (() => {
-			if (darkMode) {
-				return isSafeMode ? defaultDarkTheme : (prefer.s.darkTheme ?? defaultDarkTheme);
-			} else {
-				return isSafeMode ? defaultLightTheme : (prefer.s.lightTheme ?? defaultLightTheme);
-			}
-		})();
-
-		themeManager.updateTheme(theme);
+		themeManager.updateTheme(themeForColorScheme(darkMode));
 	}, { immediate: true });
 
 	window.document.documentElement.dataset.colorScheme = store.s.darkMode ? 'dark' : 'light';
 
 	if (!isSafeMode) {
-		watch(prefer.r.darkTheme, (theme) => {
+		watch(prefer.r.darkTheme, () => {
 			if (store.s.darkMode) {
-				themeManager.updateTheme(theme ?? defaultDarkTheme);
+				themeManager.updateTheme(themeForColorScheme(true));
 			}
 		});
 
-		watch(prefer.r.lightTheme, (theme) => {
+		watch(prefer.r.lightTheme, () => {
 			if (!store.s.darkMode) {
-				themeManager.updateTheme(theme ?? defaultLightTheme);
+				themeManager.updateTheme(themeForColorScheme(false));
 			}
 		});
 	}

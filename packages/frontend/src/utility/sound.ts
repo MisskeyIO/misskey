@@ -5,7 +5,6 @@
 
 import type { SoundStore } from '@/preferences/def.js';
 import { prefer } from '@/preferences.js';
-import { PREF_DEF } from '@/preferences/def.js';
 import { $i } from '@/i.js';
 import { RateLimiter } from '@/utility/rate-limiter.js';
 import { getInitialPrefValue } from '@/preferences/manager.js';
@@ -141,40 +140,35 @@ export async function loadAudio(url: string, options?: { useCache?: boolean; }) 
  * @param type スプライトの種類を指定
  */
 export function playMisskeySfx(operationType: OperationType) {
-	const sound = prefer.s[`sound.on.${operationType}`];
-	playMisskeySfxFile(sound).then((succeed) => {
-		if (!succeed && sound.type === '_driveFile_') {
-			// ドライブファイルが存在しない場合はデフォルトのサウンドを再生する
-			const default_ = getInitialPrefValue(`sound.on.${operationType}`);
-			const soundName = default_.type as Exclude<SoundType, '_driveFile_'>;
-			if (_DEV_) console.log(`Failed to play sound: ${sound.fileUrl}, so play default sound: ${soundName}`);
-			playMisskeySfxFileInternal({
-				type: soundName,
-				volume: sound.volume,
-			});
-		}
-	});
+	void playMisskeySfxFile(prefer.s[`sound.on.${operationType}`], operationType);
 }
 
 /**
  * サウンド設定形式で指定された音声を再生する
  * @param soundStore サウンド設定
+ * @param fallbackOperation ドライブの音声を再生できない場合に使う既定音の種類
  */
-export async function playMisskeySfxFile(soundStore: SoundStore): Promise<boolean> {
+export async function playMisskeySfxFile(soundStore: SoundStore, fallbackOperation?: OperationType): Promise<boolean> {
 	// 連続して再生しない
 	if (!canPlay) return false;
 	// ユーザーアクティベーションが必要な場合はそれがない場合は再生しない
 	if ('userActivation' in navigator && !navigator.userActivation.hasBeenActive) return false;
 	// サウンドがない場合は再生しない
-	if (soundStore.type === null || soundStore.type === '_driveFile_' && !soundStore.fileUrl) return false;
+	if (soundStore.type === null) return false;
 
 	canPlay = false;
-	return await playMisskeySfxFileInternal(soundStore).finally(() => {
+	try {
+		const played = await playMisskeySfxFileInternal(soundStore);
+		if (played || soundStore.type !== '_driveFile_' || fallbackOperation == null) return played;
+
+		const fallback = getInitialPrefValue(`sound.on.${fallbackOperation}`);
+		return await playMisskeySfxFileInternal({ ...fallback, volume: soundStore.volume });
+	} finally {
 		// ごく短時間に音が重複しないように
 		window.setTimeout(() => {
 			canPlay = true;
 		}, 25);
-	});
+	}
 }
 
 const rateLimiter = new RateLimiter<string>({ duration: 50, max: 1 });
@@ -183,18 +177,22 @@ async function playMisskeySfxFileInternal(soundStore: SoundStore): Promise<boole
 	if (soundStore.type === null || (soundStore.type === '_driveFile_' && (!$i?.policies.canUseDriveFileInSoundSettings || !soundStore.fileUrl))) {
 		return false;
 	}
-	const masterVolume = prefer.s['sound.masterVolume'];
-	if (isMute() || masterVolume === 0 || soundStore.volume === 0) {
+	if (getSfxVolume(soundStore.volume) === 0) {
 		return true; // ミュート時は成功として扱う
 	}
 	const url = soundStore.type === '_driveFile_' ? soundStore.fileUrl : `/client-assets/sounds/${soundStore.type}.mp3`;
 	const buffer = await loadAudio(url).catch(() => {
 		return undefined;
 	});
-	if (!buffer || !rateLimiter.hit(url)) return false;
-	const volume = soundStore.volume * masterVolume;
+	if (!buffer) return false;
+	const volume = getSfxVolume(soundStore.volume);
+	if (volume === 0 || !rateLimiter.hit(url)) return true;
 	createSourceNode(buffer, { volume }).soundSource.start();
 	return true;
+}
+
+function getSfxVolume(volume: number): number {
+	return isMute() ? 0 : volume * prefer.s['sound.masterVolume'];
 }
 
 export async function playUrl(url: string, opts: {

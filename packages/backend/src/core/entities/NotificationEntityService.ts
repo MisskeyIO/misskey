@@ -153,12 +153,9 @@ export class NotificationEntityService implements OnModuleInit {
 			});
 		} else if (notification.type === 'renote:grouped') {
 			const users = (await Promise.allSettled(notification.userIds.map(userId => {
-				const packedUser = hint?.packedUsers != null ? hint.packedUsers.get(userId) : null;
-				if (packedUser) {
-					return packedUser;
-				}
-
-				return this.userEntityService.pack(userId, { id: meId });
+				return hint?.packedUsers != null
+					? hint.packedUsers.get(userId)
+					: this.userEntityService.pack(userId, { id: meId });
 			})))
 				.filter(result => result.status === 'fulfilled' && isNotNull(result.value))
 				.map(result => (result as PromiseFulfilledResult<Packed<'User'>>).value);
@@ -237,11 +234,9 @@ export class NotificationEntityService implements OnModuleInit {
 	): Promise<T[]> {
 		if (notifications.length === 0) return [];
 
-		let validNotifications = notifications;
+		const { validNotifications: filteredNotifications, notifiers } = await this.#filterValidNotifier(notifications, meId);
 
-		validNotifications = await this.#filterValidNotifier(validNotifications, meId);
-
-		const noteIds = validNotifications.map(x => 'noteId' in x ? x.noteId : null).filter(x => x != null);
+		const noteIds = filteredNotifications.map(x => 'noteId' in x ? x.noteId : null).filter(x => x != null);
 		const notes = noteIds.length > 0 ? await this.notesRepository.find({
 			where: { id: In(noteIds) },
 			relations: {
@@ -259,27 +254,31 @@ export class NotificationEntityService implements OnModuleInit {
 		});
 		const packedNotes = new Map(packedNotesArray.map(p => [p.id, p]));
 
-		validNotifications = validNotifications.filter(x => !('noteId' in x) || packedNotes.has(x.noteId));
+		let validNotifications = filteredNotifications.filter(x => !('noteId' in x) || packedNotes.has(x.noteId));
 
-		const userIds = [];
-		for (const notification of validNotifications) {
-			if ('notifierId' in notification) userIds.push(notification.notifierId);
-			if (notification.type === 'reaction:grouped') userIds.push(...notification.reactions.map(x => x.userId));
-			if (notification.type === 'renote:grouped') userIds.push(...notification.userIds);
-		}
-		const users = userIds.length > 0 ? await this.usersRepository.find({
-			where: { id: In(userIds) },
+		const userIds = new Set(validNotifications.flatMap(notification => {
+			if ('notifierId' in notification) return [notification.notifierId];
+			if (notification.type === 'reaction:grouped') return notification.reactions.map(x => x.userId);
+			if (notification.type === 'renote:grouped') return notification.userIds;
+			return [];
+		}));
+		const missingUserIds = [...userIds].filter(id => !notifiers.has(id));
+		const missingUsers = missingUserIds.length > 0 ? await this.usersRepository.find({
+			where: { id: In(missingUserIds) },
 		}) : [];
-		const packedUsersArray = await this.userEntityService.packMany(users, { id: meId });
+		const users = [...userIds].map(id => notifiers.get(id)).filter(isNotNull);
+		const packedUsersArray = await this.userEntityService.packMany([...users, ...missingUsers], { id: meId });
 		const packedUsers = new Map(packedUsersArray.map(p => [p.id, p]));
 
 		// 既に解決されたフォローリクエストの通知を除外
 		const followRequestNotifications = validNotifications.filter((x): x is FilterUnionByProperty<T, 'type', 'receiveFollowRequest'> => x.type === 'receiveFollowRequest');
 		if (followRequestNotifications.length > 0) {
 			const reqs = await this.followRequestsRepository.find({
-				where: { followerId: In(followRequestNotifications.map(x => x.notifierId)) },
+				select: { followerId: true },
+				where: { followeeId: meId, followerId: In([...new Set(followRequestNotifications.map(x => x.notifierId))]) },
 			});
-			validNotifications = validNotifications.filter(x => (x.type !== 'receiveFollowRequest') || reqs.some(r => r.followerId === x.notifierId));
+			const requestFollowerIds = new Set(reqs.map(r => r.followerId));
+			validNotifications = validNotifications.filter(x => x.type !== 'receiveFollowRequest' || requestFollowerIds.has(x.notifierId));
 		}
 
 		const packPromises = validNotifications.map(x => {
@@ -335,12 +334,12 @@ export class NotificationEntityService implements OnModuleInit {
 		notification: T,
 		userIdsWhoMeMuting: Set<MiUser['id']>,
 		userMutedInstances: Set<string>,
-		notifiers: MiUser[],
+		notifiers: ReadonlyMap<MiUser['id'], MiUser | undefined>,
 	): boolean {
 		if (!('notifierId' in notification)) return true;
 		if (userIdsWhoMeMuting.has(notification.notifierId)) return false;
 
-		const notifier = notifiers.find(x => x.id === notification.notifierId) ?? null;
+		const notifier = notifiers.get(notification.notifierId);
 
 		if (notifier == null) return false;
 		if (notifier.isSuspended) return false;
@@ -356,7 +355,8 @@ export class NotificationEntityService implements OnModuleInit {
 		notification: MiNotification | MiGroupedNotification,
 		meId: MiUser['id'],
 	): Promise<boolean> {
-		return (await this.#filterValidNotifier([notification], meId)).length === 1;
+		const { validNotifications } = await this.#filterValidNotifier([notification], meId);
+		return validNotifications.length === 1;
 	}
 
 	/**
@@ -365,7 +365,7 @@ export class NotificationEntityService implements OnModuleInit {
 	async #filterValidNotifier <T extends MiNotification | MiGroupedNotification> (
 		notifications: T[],
 		meId: MiUser['id'],
-	): Promise<T[]> {
+	): Promise<{ validNotifications: T[]; notifiers: Map<MiUser['id'], MiUser | undefined> }> {
 		const [
 			userIdsWhoMeMuting,
 			userMutedInstances,
@@ -374,15 +374,19 @@ export class NotificationEntityService implements OnModuleInit {
 			this.cacheService.userProfileCache.fetch(meId).then(p => new Set(p.mutedInstances)),
 		])).map(result => result.status === 'fulfilled' ? result.value : new Set<string>());
 
-		const notifierIds = notifications.map(notification => 'notifierId' in notification ? notification.notifierId : null).filter(x => x != null);
-		const notifiers = notifierIds.length > 0 ? await this.usersRepository.find({
+		const notifierIds = [...new Set(notifications.flatMap(notification => 'notifierId' in notification ? [notification.notifierId] : []))];
+		const users = notifierIds.length > 0 ? await this.usersRepository.find({
 			where: { id: In(notifierIds) },
 		}) : [];
+		const notifiers = new Map<MiUser['id'], MiUser | undefined>(notifierIds.map(id => [id, undefined]));
+		for (const user of users) notifiers.set(user.id, user);
 
-		return ((await Promise.allSettled(notifications.map(async (notification) => {
+		const validNotifications = (await Promise.allSettled(notifications.map(async (notification) => {
 			const isValid = this.#validateNotifier(notification, userIdsWhoMeMuting, userMutedInstances, notifiers);
 			return isValid ? notification : null;
 		}))).filter(result => result.status === 'fulfilled' && isNotNull(result.value))
-			.map(result => (result as PromiseFulfilledResult<T>).value));
+			.map(result => (result as PromiseFulfilledResult<T>).value);
+
+		return { validNotifications, notifiers };
 	}
 }

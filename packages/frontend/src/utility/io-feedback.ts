@@ -9,6 +9,7 @@ const endpoint = 'https://feedback.misskey.io/api/reports';
 const ignoreSelector = '[data-feedback-ignore]';
 const maxMessageLength = 500;
 const maxScreenshotBytes = 1_500_000;
+const maxAttachmentEdge = 4096;
 const redacted = '[REDACTED_SECRET]';
 const secretKeys = 'i|token|password|passwd|secret|api[-_]?key|(?:access|refresh|session|id)[-_]?token|session|private[-_]?key|client[-_]?secret|authorization|(?:set[-_]?)?cookie';
 const secretKey = new RegExp(`^(?:${secretKeys})$`, 'i');
@@ -413,6 +414,13 @@ async function captureScreenshot(rect?: ElementSnapshot['rect']) {
 		ctx.strokeRect(rect.x, rect.y, rect.width, rect.height);
 	}
 
+	const screenshot = encodeScreenshot(canvas);
+	if (!screenshot) throw new Error('Screenshot exceeds size limit');
+	return screenshot;
+}
+
+function encodeScreenshot(canvas: HTMLCanvasElement) {
+	const doc = window.document;
 	let image = canvas;
 	for (let attempt = 0; attempt < 3; attempt++) {
 		for (const mimeType of ['image/webp', 'image/jpeg']) {
@@ -427,6 +435,7 @@ async function captureScreenshot(rect?: ElementSnapshot['rect']) {
 			}
 		}
 
+		if (attempt === 2) break;
 		const scaled = doc.createElement('canvas');
 		scaled.width = Math.max(1, Math.round(image.width * 0.6));
 		scaled.height = Math.max(1, Math.round(image.height * 0.6));
@@ -435,7 +444,27 @@ async function captureScreenshot(rect?: ElementSnapshot['rect']) {
 		ctx.drawImage(image, 0, 0, scaled.width, scaled.height);
 		image = scaled;
 	}
-	throw new Error('Screenshot exceeds size limit');
+	return undefined;
+}
+
+async function encodeImageFile(file: File) {
+	const doc = window.document;
+	const url = URL.createObjectURL(file);
+	try {
+		const image = doc.createElement('img');
+		image.src = url;
+		await image.decode();
+		const scale = Math.min(1, maxAttachmentEdge / Math.max(image.naturalWidth, image.naturalHeight));
+		const canvas = doc.createElement('canvas');
+		canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+		canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+		const ctx = canvas.getContext('2d');
+		if (!ctx) throw new Error('Canvas 2D context unavailable');
+		ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+		return encodeScreenshot(canvas);
+	} finally {
+		URL.revokeObjectURL(url);
+	}
 }
 
 export function openIoFeedbackModal(openEvent?: MouseEvent) {
@@ -482,6 +511,7 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 			.io-feedback-dialog label { display: flex; align-items: flex-start; gap: 8px; }
 			.io-feedback-dialog figure { margin: 0 0 12px; padding: 10px; border: 1px solid var(--MI_THEME-divider); border-radius: 9px; }
 			.io-feedback-dialog img { display: block; width: 100%; max-height: 180px; object-fit: contain; }
+			.io-feedback-dialog p[role="status"]:empty { margin: 0; }
 			.io-feedback-dialog [hidden] { display: none; }
 			.io-feedback-dialog figcaption, .io-feedback-dialog footer { display: flex; gap: 8px; align-items: center; }
 			.io-feedback-dialog figcaption { justify-content: space-between; }
@@ -499,8 +529,11 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 					<button type="button" data-capture="element">場所を選択</button>
 					<button type="button" data-capture="viewport">画面全体をスクリーンショット</button>
 				</div>
+				<button type="button" data-select-image aria-describedby="io-feedback-image-help">画像を選択</button>
+				<input type="file" accept="image/*" hidden>
+				<small id="io-feedback-image-help">画像は1枚添付できます。貼り付けや、この画面へのドラッグ＆ドロップでも添付できます。</small>
 				<figure hidden>
-					<img alt="添付スクリーンショットプレビュー">
+					<img alt="添付画像のプレビュー">
 					<figcaption><span></span><button type="button" data-clear>クリア</button></figcaption>
 				</figure>
 				<textarea aria-label="フィードバックの内容" maxlength="${maxMessageLength}" required></textarea>
@@ -512,7 +545,7 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 					</span>
 				</label>
 			</fieldset>
-			<p role="status" hidden></p>
+			<p role="status"></p>
 			<footer>
 				<button type="button" data-close>閉じる</button>
 				<button type="submit">送信する</button>
@@ -523,7 +556,9 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 	const form = queryRequired<HTMLFormElement>(dialog, 'form');
 	const fields = queryRequired<HTMLFieldSetElement>(form, 'fieldset');
 	const textarea = queryRequired<HTMLTextAreaElement>(fields, 'textarea');
-	const checkbox = queryRequired<HTMLInputElement>(fields, 'input');
+	const checkbox = queryRequired<HTMLInputElement>(fields, 'input[type="checkbox"]');
+	const fileInput = queryRequired<HTMLInputElement>(fields, 'input[type="file"]');
+	const selectImageButton = queryRequired<HTMLButtonElement>(fields, '[data-select-image]');
 	const counter = queryRequired(fields, '[data-counter]');
 	const categoryButtons = fields.querySelectorAll('button[data-category]');
 	const preview = queryRequired<HTMLElement>(fields, 'figure');
@@ -535,6 +570,7 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 	let category: 'bug' | 'feature' = 'bug';
 	let selectedElement: ElementSnapshot | undefined;
 	let screenshot: Awaited<ReturnType<typeof captureScreenshot>> | undefined;
+	let attachmentCaption = '画面全体のスクリーンショット';
 	let keyboardSubmit = false;
 
 	function closeDialog(keyboard: boolean) {
@@ -553,7 +589,6 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 
 	function showStatus(text: string) {
 		status.textContent = text;
-		status.hidden = !text;
 	}
 
 	function updatePreview() {
@@ -561,8 +596,67 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 		image.hidden = !screenshot;
 		if (screenshot) image.src = screenshot.dataUrl;
 		else image.removeAttribute('src');
-		caption.textContent = selectedElement ? `選択箇所: ${selectedElement.accessibleName}` : '画面全体のスクリーンショット';
+		caption.textContent = selectedElement ? `選択箇所: ${selectedElement.accessibleName}` : attachmentCaption;
 	}
+
+	async function attachImage(file: File) {
+		if (!dialog.open || submitButton.disabled) return;
+		if (file.type && !file.type.startsWith('image/')) {
+			showStatus('画像ファイルを選択してください。');
+			return;
+		}
+
+		const focused = doc.activeElement;
+		fields.disabled = closeButton.disabled = submitButton.disabled = true;
+		showStatus('画像を読み込み中…');
+		try {
+			const attachment = await encodeImageFile(file);
+			if (!attachment) {
+				showStatus('画像を1.5 MB以下に縮小できませんでした。小さい画像を選択してください。');
+				return;
+			}
+			selectedElement = undefined;
+			screenshot = attachment;
+			attachmentCaption = '添付画像';
+			updatePreview();
+			showStatus('画像を添付しました。');
+		} catch {
+			showStatus('画像を読み込めませんでした。別の画像を選択してください。');
+		} finally {
+			fields.disabled = closeButton.disabled = submitButton.disabled = false;
+			if (focused instanceof HTMLElement && dialog.contains(focused) && (doc.activeElement === doc.body || doc.activeElement === dialog)) {
+				focused.focus({ preventScroll: true });
+			}
+		}
+	}
+
+	selectImageButton.addEventListener('click', () => fileInput.click());
+	fileInput.addEventListener('change', () => {
+		const file = fileInput.files?.[0];
+		fileInput.value = '';
+		if (file) void attachImage(file);
+	});
+	dialog.addEventListener('paste', event => {
+		const clipboard = event.clipboardData;
+		if (!clipboard) return;
+		const imageItem = Array.from(clipboard.items).find(item => item.kind === 'file' && item.type.startsWith('image/'));
+		const file = imageItem?.getAsFile() ?? Array.from(clipboard.files).at(0);
+		if (!file) return;
+		blockInput(event);
+		void attachImage(file);
+	});
+	dialog.addEventListener('dragover', event => {
+		if (!event.dataTransfer?.types.includes('Files')) return;
+		blockInput(event);
+		event.dataTransfer.dropEffect = submitButton.disabled ? 'none' : 'copy';
+	});
+	dialog.addEventListener('drop', event => {
+		const files = Array.from(event.dataTransfer?.files ?? []);
+		const file = files.find(candidate => candidate.type.startsWith('image/')) ?? files.at(0);
+		if (!file) return;
+		blockInput(event);
+		void attachImage(file);
+	});
 
 	for (const button of categoryButtons) {
 		button.addEventListener('click', () => {
@@ -572,12 +666,14 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 	}
 	for (const button of fields.querySelectorAll<HTMLButtonElement>('button[data-capture]')) {
 		button.addEventListener('click', async () => {
+			if (!dialog.open || submitButton.disabled) return;
 			let unlockScreenshot: (() => void) | undefined;
 
 			function prepareCapture(element?: Element) {
 				unlockScreenshot = lockScreenshot();
 				selectedElement = element ? snapshotElement(element) : undefined;
 				screenshot = undefined;
+				attachmentCaption = '画面全体のスクリーンショット';
 			}
 
 			dialog.close();
@@ -599,10 +695,12 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 			}
 		});
 	}
-	queryRequired(fields, 'button[data-clear]').addEventListener('click', () => {
+	queryRequired<HTMLButtonElement>(fields, 'button[data-clear]').addEventListener('click', event => {
 		selectedElement = undefined;
 		screenshot = undefined;
 		updatePreview();
+		showStatus('');
+		if (isKeyboardClick(event)) selectImageButton.focus({ preventScroll: true });
 	});
 	textarea.addEventListener('input', () => { counter.textContent = `${textarea.value.length} / ${maxMessageLength}`; });
 	closeButton.addEventListener('click', event => closeDialog(isKeyboardClick(event)));

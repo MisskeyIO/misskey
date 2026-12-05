@@ -7,6 +7,8 @@ import { $i } from '@/i.js';
 
 const endpoint = 'https://feedback.misskey.io/api/reports';
 const ignoreSelector = '[data-feedback-ignore]';
+const feedbackDialogSelector = '.io-feedback-dialog';
+const feedbackShortcutKey = 'F8';
 const maxMessageLength = 500;
 const maxScreenshotBytes = 1_500_000;
 const maxAttachmentEdge = 4096;
@@ -287,6 +289,12 @@ export function startIoFeedbackPicker(onSelect?: (target: Element) => void): Pro
 			if (!isPickerControl(event.target)) event.stopImmediatePropagation();
 		}, capture);
 		window.addEventListener('pointercancel', () => { pointerType = ''; }, capture);
+		// Compatibility mouse events can also trigger a popup's outside-click handler.
+		for (const type of ['mousedown', 'mouseup']) {
+			window.addEventListener(type, event => {
+				if (!isPickerControl(event.target)) blockInput(event);
+			}, capture);
+		}
 		window.addEventListener('click', event => {
 			if (isPickerControl(event.target)) return;
 			event.preventDefault();
@@ -541,12 +549,24 @@ async function encodeImageFile(file: File) {
 	}
 }
 
-export function openIoFeedbackModal(openEvent?: MouseEvent) {
+export function handleIoFeedbackShortcut(event: KeyboardEvent) {
+	if (event.key !== feedbackShortcutKey || !event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
+		event.defaultPrevented || event.repeat || event.isComposing) return;
+	if (event.composedPath().some(node => node instanceof HTMLElement &&
+		(node.isContentEditable || node.matches('input, textarea, select, [role="textbox"]')))) return;
+	if (window.document.querySelector(feedbackDialogSelector)) return;
+
+	blockInput(event);
+	openIoFeedbackModal(event);
+}
+
+export function openIoFeedbackModal(openEvent?: MouseEvent | KeyboardEvent) {
 	const doc = window.document;
-	if (doc.querySelector('.io-feedback-dialog')) return;
+	if (doc.querySelector(feedbackDialogSelector)) return;
 
 	const opener = openEvent?.currentTarget instanceof HTMLElement ? openEvent.currentTarget : doc.activeElement;
-	const keyboardOpener = opener instanceof HTMLElement && opener.matches(':focus-visible') && (!openEvent || isKeyboardClick(openEvent));
+	const keyboardOpener = opener instanceof HTMLElement && (openEvent instanceof KeyboardEvent ||
+		(opener.matches(':focus-visible') && (!openEvent || isKeyboardClick(openEvent))));
 	if (!keyboardOpener && opener instanceof HTMLElement) opener.blur();
 	const dialog = doc.createElement('dialog');
 	dialog.className = 'io-feedback-dialog';
@@ -603,6 +623,7 @@ export function openIoFeedbackModal(openEvent?: MouseEvent) {
 					<button type="button" data-capture="element">場所を選択</button>
 					<button type="button" data-capture="viewport">画面全体をスクリーンショット</button>
 				</div>
+				<small>メニューや詳細画面を撮影するには、撮りたい画面を開いてから <kbd>Shift</kbd> + <kbd>${feedbackShortcutKey}</kbd> でフィードバックを開けます。</small>
 				<button type="button" data-select-image aria-describedby="io-feedback-image-help">画像を選択</button>
 				<input type="file" accept="image/*" hidden>
 				<small id="io-feedback-image-help">画像は1枚添付できます。貼り付けや、この画面へのドラッグ＆ドロップでも添付できます。</small>

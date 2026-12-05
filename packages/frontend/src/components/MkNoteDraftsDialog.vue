@@ -197,6 +197,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 					</div>
 					<div :class="$style.draftActions" class="_buttons">
 						<MkButton primary small @click="migrateLegacyDraft(entry)"><i class="ti ti-cloud-upload"></i> {{ i18n.ts._drafts.migrate }}</MkButton>
+						<MkButton danger small @click="deleteLegacyDraft(entry)"><i class="ti ti-trash" aria-hidden="true"></i> {{ i18n.ts._drafts.delete }}</MkButton>
 					</div>
 				</div>
 			</div>
@@ -322,6 +323,29 @@ function legacySummary(draft: LegacyNoteDraft): string {
 	return draft.data.cw ?? draft.data.text ?? i18n.ts.nothing;
 }
 
+function removeLegacyDraft(entry: LegacyNoteDraftEntry): boolean {
+	const updated = removeUnchangedLegacyNoteDraft(miLocalStorage.getItem('drafts'), entry.key, entry.fingerprint);
+	if (updated == null) return false;
+
+	miLocalStorage.setItem('drafts', updated);
+	return true;
+}
+
+async function deleteLegacyDraft(entry: LegacyNoteDraftEntry) {
+	const { canceled } = await os.confirm({
+		type: 'warning',
+		text: i18n.ts._drafts.deleteAreYouSure,
+	});
+	if (canceled) return;
+
+	const removed = removeLegacyDraft(entry);
+	loadLegacyDrafts();
+	if (!hasLegacyDrafts.value && tab.value === 'legacy') tab.value = 'drafts';
+	if (!removed) {
+		await os.alert({ type: 'warning', text: i18n.ts.somethingHappened });
+	}
+}
+
 async function migrateLegacyDraft(entry: LegacyNoteDraftEntry) {
 	if ($i == null) return;
 	const account = Misskey.acct.toString($i);
@@ -345,11 +369,8 @@ async function migrateLegacyDraft(entry: LegacyNoteDraftEntry) {
 		return;
 	}
 
-	const updated = removeUnchangedLegacyNoteDraft(miLocalStorage.getItem('drafts'), entry.key, entry.fingerprint);
-	if (updated == null) {
+	if (!removeLegacyDraft(entry)) {
 		await os.alert({ type: 'warning', text: i18n.ts._drafts.legacyChanged });
-	} else {
-		miLocalStorage.setItem('drafts', updated);
 	}
 
 	loadLegacyDrafts();

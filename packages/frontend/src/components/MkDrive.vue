@@ -104,8 +104,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 							v-for="file in item.items" :key="file.id"
 							:data-scroll-anchor="file.id"
 							:file="file"
-							:folder="folder"
 							:isSelected="selectedFiles.some(x => x.id === file.id)"
+							:moveSelectedFiles="isEditMode ? moveFilesBulk : undefined"
 							@click="onFileClick($event, file)"
 							@dragstart="onFileDragstart(file, $event)"
 							@dragend="isDragSource = false"
@@ -127,8 +127,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 					v-for="file in filesPaginator.items.value" :key="file.id"
 					:data-scroll-anchor="file.id"
 					:file="file"
-					:folder="folder"
 					:isSelected="selectedFiles.some(x => x.id === file.id)"
+					:moveSelectedFiles="isEditMode ? moveFilesBulk : undefined"
 					@click="onFileClick($event, file)"
 					@dragstart="onFileDragstart(file, $event)"
 					@dragend="isDragSource = false"
@@ -159,7 +159,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 	<template #footer>
 		<div v-if="isEditMode" :class="$style.footer">
-			<MkButton primary rounded @click="moveFilesBulk()"><i class="ti ti-folder-symlink"></i> {{ i18n.ts.move }}...</MkButton>
+			<MkButton primary rounded :disabled="selectedFiles.length === 0" :wait="movingFiles" @click="moveFilesBulk"><i class="ti ti-folder-symlink"></i> {{ i18n.ts.move }}...</MkButton>
 		</div>
 	</template>
 </MkStickyContainer>
@@ -220,6 +220,7 @@ const draghover = ref(false);
 const isDragSource = ref(false);
 
 const isEditMode = ref(false);
+const movingFiles = ref(false);
 
 const selectedFiles = ref<Misskey.entities.DriveFile[]>([]);
 const selectedFolders = ref<Misskey.entities.DriveFolder[]>([]);
@@ -531,7 +532,7 @@ function onFileClick(ev: PointerEvent, file: Misskey.entities.DriveFile) {
 			}
 		}
 	} else {
-		os.popupMenu(getDriveFileMenu(file, folder.value), (ev.currentTarget ?? ev.target ?? undefined) as HTMLElement | undefined);
+		os.popupMenu(getDriveFileMenu(file), (ev.currentTarget ?? ev.target ?? undefined) as HTMLElement | undefined);
 	}
 }
 
@@ -584,22 +585,35 @@ function cd(target?: Misskey.entities.DriveFolder | Misskey.entities.DriveFolder
 }
 
 async function moveFilesBulk() {
-	if (selectedFiles.value.length === 0) return;
+	if (movingFiles.value || selectedFiles.value.length === 0) return;
 
-	const { canceled, folders } = await selectDriveFolder(folder.value ? folder.value.id : null);
+	const files = [...selectedFiles.value];
+	movingFiles.value = true;
 
-	if (canceled) return;
+	try {
+		const { canceled, folders } = await selectDriveFolder(folder.value?.id ?? null);
+		if (canceled) return;
 
-	await os.apiWithDialog('drive/files/move-bulk', {
-		fileIds: selectedFiles.value.map(f => f.id),
-		folderId: folders[0] ? folders[0].id : null,
-	});
+		await os.promiseDialog(moveFilesToFolder(files, folders[0] ?? null), null, err => os.apiErrorHandler(err, 'drive/files/move-bulk'));
+	} catch {
+		// The folder picker and API dialogs already report errors.
+	} finally {
+		movingFiles.value = false;
+	}
+}
 
-	globalEvents.emit('driveFilesUpdated', selectedFiles.value.map(x => ({
-		...x,
-		folderId: folders[0] ? folders[0].id : null,
-		folder: folders[0] ?? null,
-	})));
+async function moveFilesToFolder(files: Misskey.entities.DriveFile[], destination: Misskey.entities.DriveFolder | null) {
+	const folderId = destination?.id ?? null;
+	// drive/files/move-bulk accepts at most 100 IDs per request.
+	const batchSize = 100;
+	for (let offset = 0; offset < files.length; offset += batchSize) {
+		const batch = files.slice(offset, offset + batchSize);
+		await misskeyApi('drive/files/move-bulk', {
+			fileIds: batch.map(file => file.id),
+			folderId,
+		});
+		globalEvents.emit('driveFilesUpdated', batch.map(file => ({ ...file, folderId, folder: destination })));
+	}
 }
 
 function goRoot() {

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, assert, describe, expect, test, vi } from 'vitest';
 import type { Options } from 'modern-screenshot';
 import { detectIoFeedbackDeviceType, installIoFeedbackCollector, openIoFeedbackModal, redactIoFeedbackSecrets, setIoFeedbackUiMode, startIoFeedbackPicker } from '@/utility/io-feedback.js';
 
@@ -305,8 +305,12 @@ describe('Misskey.io feedback', () => {
 			expect(getCaptureStatus()).toBeNull();
 			for (const event of events) expect(target.dispatchEvent(event())).toBe(true);
 			expect(onInput).toHaveBeenCalledTimes(events.length);
-			if (succeeds) expect(dialog.querySelector('img')?.getAttribute('src')).toBe('data:image/webp;base64,YWJjZA==');
-			else expect(dialog.querySelector('[role="status"]')?.textContent).toContain('スクリーンショットの取得に失敗しました');
+			if (succeeds) {
+				expect(dialog.querySelector('img')?.getAttribute('src')).toBe('data:image/webp;base64,YWJjZA==');
+				expect(dialog.querySelector('figcaption')?.textContent).toContain('送信前のプレビュー');
+			} else {
+				expect(dialog.querySelector('[role="status"]')?.textContent).toBe('スクリーンショットの取得に失敗しました。');
+			}
 		}
 		if (mode === 'element') expect(draw.strokeRect).toHaveBeenCalledExactlyOnceWith(10, 20, 30, 40);
 	});
@@ -434,6 +438,128 @@ describe('Misskey.io feedback', () => {
 
 		pending.resolve();
 		await vi.waitFor(() => expect(dialog.querySelector('button[type="submit"]')).toHaveProperty('disabled', false));
+	});
+
+	test.each([
+		new TypeError('Importing a module script failed.'),
+		new TypeError('Failed to fetch dynamically imported module'),
+		Object.assign(new Error('Loading chunk failed'), { name: 'ChunkLoadError' }),
+	])('offers a reload hint when the screenshot import rejects with %s', async error => {
+		vi.doMock('modern-screenshot', () => Promise.reject(error));
+		try {
+			openIoFeedbackModal();
+			const dialog = getDialog();
+			const captureButton = dialog.querySelector<HTMLButtonElement>('[data-capture="viewport"]');
+			assert(captureButton);
+			captureButton.click();
+			expect(dialog.open).toBe(false);
+			await vi.waitFor(() => expect(dialog.open).toBe(true));
+			expect(dialog.querySelector('[role="status"]')?.textContent).toBe(
+				'スクリーンショットの取得に失敗しました。ページを再読み込みすると改善する場合があります。',
+			);
+			expect(dialog.querySelector('figure')?.hidden).toBe(true);
+			expect(getCaptureStatus()).toBeNull();
+			expect(renderCanvas).not.toHaveBeenCalled();
+		} finally {
+			vi.doMock('modern-screenshot', () => ({ domToCanvas: renderCanvas }));
+		}
+	});
+
+	test.each([
+		{ failure: 'import', dismiss: 'button', keyboard: true },
+		{ failure: 'import', dismiss: 'Escape', keyboard: true },
+		{ failure: 'alert', dismiss: 'backdrop', keyboard: false },
+	])('shows a native receipt after $failure rejects and closes it with $dismiss', async ({ failure, dismiss, keyboard }) => {
+		if (failure === 'import') {
+			vi.doMock('@/os.js', () => Promise.reject(new TypeError('Importing a module script failed.')));
+		} else {
+			alert.mockRejectedValueOnce(new Error('Could not open alert'));
+		}
+		const onUnhandledRejection = vi.fn();
+		window.addEventListener('unhandledrejection', onUnhandledRejection);
+		try {
+			const reportId = 'rep_mif_13';
+			const requests = vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId }));
+			requests.mockClear();
+			const opener = document.createElement('button');
+			document.body.append(opener);
+			opener.addEventListener('click', openIoFeedbackModal);
+			opener.focus();
+			vi.spyOn(opener, 'matches').mockImplementation(selector => selector === ':focus-visible');
+			opener.dispatchEvent(new MouseEvent('click', { detail: 0 }));
+			const focusOpener = vi.spyOn(opener, 'focus');
+			const formDialog = getDialog();
+			const textarea = formDialog.querySelector('textarea');
+			const submitButton = formDialog.querySelector('button[type="submit"]');
+			assert(textarea && submitButton);
+			textarea.value = '送信結果の確認';
+			submitButton.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: keyboard ? 0 : 1 }));
+
+			await vi.waitFor(() => expect(document.querySelector('[aria-labelledby="io-feedback-completion-title"]')).not.toBeNull());
+			const completion = getDialog();
+			expect(formDialog.isConnected).toBe(false);
+			expect(formDialog.open).toBe(false);
+			expect(completion.open).toBe(true);
+			expect(completion.classList.contains('io-feedback-dialog')).toBe(true);
+			expect(completion.hasAttribute('data-feedback-ignore')).toBe(true);
+			expect(completion.querySelector('h2')?.textContent).toBe('フィードバックを送信しました');
+			expect(completion.querySelector('p')?.textContent).toBe(`ご協力ありがとうございます。\n受付 ID: ${reportId}`);
+			expect(requests).toHaveBeenCalledExactlyOnceWith('https://feedback.misskey.io/api/reports', expect.objectContaining({ method: 'POST' }));
+			expect(alert).toHaveBeenCalledTimes(failure === 'import' ? 0 : 1);
+
+			const closeButton = completion.querySelector('button');
+			assert(closeButton);
+			expect(closeButton.textContent).toBe('閉じる');
+			expect(document.activeElement).toBe(closeButton);
+			expect(focusOpener).not.toHaveBeenCalled();
+			if (dismiss === 'Escape') {
+				closeButton.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+			} else if (dismiss === 'backdrop') {
+				vi.spyOn(completion, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 100, 100));
+				completion.dispatchEvent(new MouseEvent('click', { clientX: 20, clientY: 20 }));
+				expect(completion.open).toBe(true);
+				completion.dispatchEvent(new MouseEvent('click', { clientX: 5, clientY: 5 }));
+			} else {
+				closeButton.click();
+			}
+			expect(completion.isConnected).toBe(false);
+			expect(completion.open).toBe(false);
+			if (keyboard) {
+				expect(focusOpener).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+				expect(document.activeElement).toBe(opener);
+			} else {
+				expect(focusOpener).not.toHaveBeenCalled();
+				expect(document.activeElement).not.toBe(opener);
+			}
+			expect(onUnhandledRejection).not.toHaveBeenCalled();
+		} finally {
+			window.removeEventListener('unhandledrejection', onUnhandledRejection);
+			if (failure === 'import') vi.doMock('@/os.js', () => ({ alert }));
+		}
+	});
+
+	test('restores keyboard focus after the standard completion alert closes', async () => {
+		const dismissed = Promise.withResolvers<void>();
+		alert.mockReturnValueOnce(dismissed.promise);
+		vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId: 'rep_keyboard' }));
+		const opener = document.createElement('button');
+		document.body.append(opener);
+		opener.focus();
+		vi.spyOn(opener, 'matches').mockImplementation(selector => selector === ':focus-visible');
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		const textarea = dialog.querySelector('textarea');
+		const submitButton = dialog.querySelector<HTMLButtonElement>('button[type="submit"]');
+		assert(textarea && submitButton);
+		textarea.value = '送信結果の確認';
+		textarea.focus();
+		submitButton.click();
+		await vi.waitFor(() => expect(alert).toHaveBeenCalledOnce());
+		expect(dialog.isConnected).toBe(false);
+		expect(document.activeElement).not.toBe(opener);
+		dismissed.resolve();
+		await vi.waitFor(() => expect(document.activeElement).toBe(opener));
+		expect(document.querySelector('dialog')).toBeNull();
 	});
 
 	test('keeps the draft and attachment on failure and shows the receipt after a successful retry', async () => {

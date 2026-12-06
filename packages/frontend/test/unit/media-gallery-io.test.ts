@@ -84,6 +84,79 @@ function renderMediaList() {
 	return { ...result, list };
 }
 
+function renderLightboxImage() {
+	const result = render(MkLightboxItem, {
+		props: {
+			content: {
+				id: 'image-1',
+				type: 'image',
+				url: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+				filename: 'photo.gif',
+			},
+			activated: true,
+		},
+		global,
+	});
+	const image = result.container.querySelector('img');
+	if (image == null) throw new Error('Expected a lightbox image');
+	return { ...result, image };
+}
+
+function touchPointer(image: HTMLImageElement, type: string, pointerId: number, clientX = 0, clientY = 0) {
+	return fireEvent(image, new PointerEvent(type, { bubbles: true, pointerType: 'touch', pointerId, clientX, clientY }));
+}
+
+test('画像を長押ししても画像がポインターを保持し、ブラウザーのメニューを妨げない', async () => {
+	const { image, emitted } = renderLightboxImage();
+	await touchPointer(image, 'pointerdown', 1);
+	expect(image.hasPointerCapture(1)).toBe(true);
+
+	const contextmenu = new PointerEvent('contextmenu', { bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 1 });
+	await fireEvent(image, contextmenu);
+	expect(contextmenu.defaultPrevented).toBe(false);
+
+	await touchPointer(image, 'pointerup', 1);
+	await fireEvent.click(image);
+	expect(emitted('close')).toBeUndefined();
+});
+
+test('画像上から縦にスワイプするとビューアーを閉じる', async () => {
+	const { image, emitted } = renderLightboxImage();
+	await touchPointer(image, 'pointerdown', 1);
+	await touchPointer(image, 'pointermove', 1, 0, window.innerHeight / 2);
+	await touchPointer(image, 'pointerup', 1, 0, window.innerHeight / 2);
+	expect(emitted('close')).toEqual([[true]]);
+});
+
+test('画像上の二本指でピンチズームできる', async () => {
+	const { image, emitted } = renderLightboxImage();
+	await touchPointer(image, 'pointerdown', 1);
+	await touchPointer(image, 'pointerdown', 2, 50);
+	await touchPointer(image, 'pointermove', 2, 100);
+	await touchPointer(image, 'pointermove', 2, 200);
+	await touchPointer(image, 'pointerup', 2, 200);
+	await touchPointer(image, 'pointerup', 1);
+	expect(image.closest('[style*="scale(1.5)"]')).not.toBeNull();
+	expect(emitted('close')).toBeUndefined();
+});
+
+test('画像をダブルタップするとズームできる', async () => {
+	const { image } = renderLightboxImage();
+	vi.useFakeTimers({ toFake: ['Date'] });
+	try {
+		const touch = new Touch({ identifier: 1, target: image });
+		for (const time of [1000, 1200]) {
+			vi.setSystemTime(time);
+			await touchPointer(image, 'pointerdown', 1);
+			await fireEvent(image, new TouchEvent('touchstart', { bubbles: true, touches: [touch] }));
+			await touchPointer(image, 'pointerup', 1);
+		}
+		expect(image.closest('[style*="scale(2)"]')).not.toBeNull();
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
 test('個別確認をキャンセルした後もキーボード経路で画像を表示しない', async () => {
 	vi.mocked(os.confirm).mockResolvedValue({ canceled: true });
 	const result = renderMediaList();

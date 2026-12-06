@@ -1107,4 +1107,68 @@ describe('Misskey.io feedback', () => {
 			console.error = consoleOriginal;
 		}
 	});
+
+	test('pre-initializes a standards-mode sandbox iframe without srcdoc and cleans it up after capture', async () => {
+		const canvas = document.createElement('canvas');
+		vi.spyOn(canvas, 'toDataURL').mockReturnValue('data:image/webp;base64,YWJjZA==');
+		const sandboxBody = document.createElement('body');
+		const sandboxDoc = {
+			open: vi.fn(),
+			write: vi.fn(),
+			close: vi.fn(),
+			body: sandboxBody,
+			querySelector: vi.fn(() => sandboxBody),
+		};
+		vi.spyOn(HTMLIFrameElement.prototype, 'contentDocument', 'get').mockReturnValue(sandboxDoc as unknown as Document);
+		let seenSandbox: HTMLIFrameElement | undefined;
+		let connectedDuringCapture = false;
+		let hadSrcdocDuringCapture = false;
+		renderCanvas.mockImplementationOnce(async context => {
+			seenSandbox = context.sandbox;
+			connectedDuringCapture = Boolean(seenSandbox?.isConnected);
+			hadSrcdocDuringCapture = Boolean(seenSandbox?.hasAttribute('srcdoc'));
+			return canvas;
+		});
+
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		dialog.querySelector<HTMLButtonElement>('[data-capture="viewport"]')!.click();
+		await vi.waitFor(() => expect(dialog.open).toBe(true));
+
+		expect(seenSandbox).toBeInstanceOf(HTMLIFrameElement);
+		expect(seenSandbox?.hasAttribute('data-feedback-ignore')).toBe(true);
+		expect(connectedDuringCapture).toBe(true);
+		expect(hadSrcdocDuringCapture).toBe(false);
+		expect(sandboxDoc.open).toHaveBeenCalledTimes(1);
+		expect(sandboxDoc.write).toHaveBeenCalledWith(expect.stringContaining('<!DOCTYPE html>'));
+		expect(sandboxDoc.close).toHaveBeenCalledTimes(1);
+		expect(seenSandbox?.isConnected).toBe(false);
+		expect(document.querySelectorAll('iframe')).toHaveLength(0);
+	});
+
+	test('removes the pre-initialized sandbox iframe when capture rejects', async () => {
+		const sandboxBody = document.createElement('body');
+		const sandboxDoc = {
+			open: vi.fn(),
+			write: vi.fn(),
+			close: vi.fn(),
+			body: sandboxBody,
+			querySelector: vi.fn(() => sandboxBody),
+		};
+		vi.spyOn(HTMLIFrameElement.prototype, 'contentDocument', 'get').mockReturnValue(sandboxDoc as unknown as Document);
+		let seenSandbox: HTMLIFrameElement | undefined;
+		renderCanvas.mockImplementationOnce(async context => {
+			seenSandbox = context.sandbox;
+			throw new TypeError('Simulated render failure');
+		});
+
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		dialog.querySelector<HTMLButtonElement>('[data-capture="viewport"]')!.click();
+		await vi.waitFor(() => expect(dialog.open).toBe(true));
+
+		expect(seenSandbox).toBeInstanceOf(HTMLIFrameElement);
+		expect(seenSandbox?.isConnected).toBe(false);
+		expect(document.querySelectorAll('iframe')).toHaveLength(0);
+	});
 });

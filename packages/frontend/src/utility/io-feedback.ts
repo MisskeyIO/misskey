@@ -477,6 +477,34 @@ async function renderScreenshot(signal: AbortSignal, rect?: ElementSnapshot['rec
 	}
 }
 
+function createScreenshotSandbox(doc: Document): HTMLIFrameElement | undefined {
+	const sandbox = doc.createElement('iframe');
+	sandbox.setAttribute('data-feedback-ignore', '');
+	sandbox.width = '0';
+	sandbox.height = '0';
+	sandbox.style.visibility = 'hidden';
+	sandbox.style.position = 'fixed';
+	doc.body.appendChild(sandbox);
+	try {
+		const sandboxDoc = sandbox.contentDocument;
+		if (!sandboxDoc) {
+			sandbox.remove();
+			return undefined;
+		}
+		sandboxDoc.open();
+		sandboxDoc.write('<!DOCTYPE html><meta charset="UTF-8"><title></title><body></body>');
+		sandboxDoc.close();
+		if (sandboxDoc.querySelector('body') == null) {
+			sandbox.remove();
+			return undefined;
+		}
+		return sandbox;
+	} catch {
+		sandbox.remove();
+		return undefined;
+	}
+}
+
 async function renderScreenshotCanvas(
 	{ createContext, destroyContext, domToCanvas }: typeof import('modern-screenshot'),
 	signal: AbortSignal,
@@ -535,6 +563,10 @@ async function renderScreenshotCanvas(
 			signal.throwIfAborted();
 		},
 	});
+	// modern-screenshot 4.7.0 sets sandbox.srcdoc lazily without awaiting load;
+	// yielding in onCloneEachNode lets that async navigation replace document.body with null.
+	const sandbox = createScreenshotSandbox(doc);
+	if (sandbox) context.sandbox = sandbox;
 	context.node = doc.documentElement;
 	context.onEmbedNode = () => {
 		signal.throwIfAborted();
@@ -547,6 +579,7 @@ async function renderScreenshotCanvas(
 		return await domToCanvas(context);
 	} finally {
 		destroyContext(context);
+		sandbox?.remove();
 	}
 }
 

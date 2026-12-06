@@ -361,8 +361,9 @@ const canSaveAsServerDraft = computed((): boolean => {
 	return canPost.value && (textLength.value > 0 || files.value.length > 0 || uploader.items.value.length > 0 || poll.value != null);
 });
 
-const withHashtags = store.model('postFormWithHashtags');
-const hashtags = store.model('postFormHashtags');
+const initialHashtags = props.initialHashtags;
+const withHashtags = initialHashtags == null ? store.model('postFormWithHashtags') : ref(true);
+const hashtags = initialHashtags == null ? store.model('postFormHashtags') : ref(initialHashtags);
 
 watch(text, () => {
 	checkMissingMention();
@@ -940,6 +941,7 @@ async function saveServerDraft(options: {
 	try {
 		if (uploader.items.value.some(x => x.uploaded == null)) {
 			await uploadFiles();
+			if (uploader.items.value.some(x => x.uploaded == null)) return;
 		}
 
 		const data = {
@@ -1396,7 +1398,8 @@ async function restoreFormState() {
 			if (!stored?.user) return;
 			account = stored.user;
 		}
-		Object.assign(formState, state);
+		// タグページから指定されたタグ欄は、書きかけの値で上書きしない。
+		Object.assign(formState, initialHashtags == null ? state : { ...state, withHashtags: withHashtags.value, hashtags: hashtags.value });
 		postAccount.value = account;
 		lastSavedFormState = saved;
 	} catch {

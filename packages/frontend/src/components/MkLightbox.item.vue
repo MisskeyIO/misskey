@@ -74,6 +74,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<template v-if="activated">
 						<img
 							v-if="content.type === 'image'"
+							ref="imageEl"
 							:class="$style.content"
 							:src="content.url"
 							:alt="content.file?.comment ?? undefined"
@@ -213,6 +214,7 @@ const emit = defineEmits<{
 
 const rootEl = useTemplateRef('rootEl');
 const mainEl = useTemplateRef('mainEl');
+const imageEl = useTemplateRef('imageEl');
 const videoEl = useTemplateRef('videoEl');
 const videoControl = useTemplateRef('videoControl');
 
@@ -557,7 +559,10 @@ function resolveClickAction(target: EventTarget | null): 'hidden' | 'video' | nu
 function onPointerdown(ev: PointerEvent) {
 	if (mainEl.value == null) return;
 	pointerEventCache.set(ev.pointerId, ev);
-	mainEl.value.setPointerCapture(ev.pointerId);
+	// Firefox Androidでは長押しのcontextmenuがキャプチャ先に届くため、実画像を対象にする。
+	const image = imageEl.value;
+	const captureTarget = ev.pointerType === 'touch' && image != null && ev.target === image ? image : mainEl.value;
+	captureTarget.setPointerCapture(ev.pointerId);
 
 	isDragging = true;
 	isClick = true;
@@ -671,7 +676,6 @@ function onPointermove(ev: PointerEvent) {
 function onPointerup(ev: PointerEvent) {
 	if (mainEl.value == null) return;
 	pointerEventCache.delete(ev.pointerId);
-	mainEl.value.releasePointerCapture(ev.pointerId);
 	prevTwoTouchPointsDistance = 0;
 	isDragging = false;
 	if (currentPointerId === ev.pointerId) {
@@ -998,6 +1002,11 @@ defineExpose({
 	width: 100%;
 	height: 100%;
 	object-fit: contain;
+
+	&:fullscreen {
+		// 通常表示の中央寄せ用の移動を、全画面表示時は解除する。
+		translate: none;
+	}
 }
 
 .videoSized {

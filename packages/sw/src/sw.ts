@@ -131,11 +131,7 @@ globalThis.addEventListener('fetch', ev => {
 });
 
 globalThis.addEventListener('push', ev => {
-	// クライアント取得
-	ev.waitUntil(globalThis.clients.matchAll({
-		includeUncontrolled: true,
-		type: 'window',
-	}).then(async () => {
+	ev.waitUntil((async () => {
 		const data: PushNotificationDataMap[keyof PushNotificationDataMap] = ev.data?.json();
 
 		switch (data.type) {
@@ -154,8 +150,7 @@ globalThis.addEventListener('push', ev => {
 		}
 
 		await createEmptyNotification();
-		return;
-	}));
+	})());
 });
 
 globalThis.addEventListener('notificationclick', (ev: ServiceWorkerGlobalScopeEventMap['notificationclick']) => {

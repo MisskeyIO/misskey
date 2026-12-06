@@ -110,6 +110,18 @@ function getCompressionSettings(level: 0 | 1 | 2 | 3) {
 	}
 }
 
+function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+	return new Promise((resolve, reject) => {
+		canvas.toBlob((blob) => {
+			if (blob == null) {
+				reject(new Error('Failed to convert canvas to blob'));
+			} else {
+				resolve(blob);
+			}
+		}, 'image/png');
+	});
+}
+
 export function useUploader(options: {
 	folderId?: string | null;
 	multiple?: boolean;
@@ -562,62 +574,59 @@ export function useUploader(options: {
 		return menu;
 	}
 
-	async function uploadOne(item: UploaderItem): Promise<void> {
+	async function uploadOne(item: UploaderItem): Promise<'failed' | void> {
+		if (item.uploading || item.uploaded != null) return;
+
 		item.uploadFailed = false;
 		item.uploading = true;
+		item.progress = null;
 
-		const { filePromise, abort } = uploadFile(item.preprocessedFile ?? item.file, {
-			name: getUploadName(item),
-			folderId: options.folderId === undefined ? prefer.s.uploadFolder : options.folderId,
-			isSensitive: isSensitiveForced() || (item.isSensitive ?? false),
-			caption: item.caption ?? null,
-			onProgress: (progress) => {
-				if (item.progress == null) {
-					item.progress = { max: progress.total, value: progress.loaded };
-				} else {
-					item.progress.value = progress.loaded;
-					item.progress.max = progress.total;
-				}
-			},
-		});
+		try {
+			const { filePromise, abort } = uploadFile(item.preprocessedFile ?? item.file, {
+				name: getUploadName(item),
+				folderId: options.folderId === undefined ? prefer.s.uploadFolder : options.folderId,
+				isSensitive: isSensitiveForced() || (item.isSensitive ?? false),
+				caption: item.caption ?? null,
+				onProgress: (progress) => {
+					if (item.progress == null) {
+						item.progress = { max: progress.total, value: progress.loaded };
+					} else {
+						item.progress.value = progress.loaded;
+						item.progress.max = progress.total;
+					}
+				},
+			});
 
-		item.abort = () => {
-			item.abort = null;
-			abort();
-			item.uploading = false;
-			item.uploadFailed = true;
-		};
-
-		await filePromise.then((file) => {
-			item.uploaded = file;
-			item.abort = null;
-			events.emit('itemUploaded', { item });
-		}).catch(err => {
+			item.abort = abort;
+			item.uploaded = await filePromise;
+		} catch (err) {
 			item.uploadFailed = true;
 			item.progress = null;
-			if (!(err instanceof UploadAbortedError)) {
-				throw err;
-			}
-		}).finally(() => {
+			if (!(err instanceof UploadAbortedError)) return 'failed';
+			return;
+		} finally {
+			item.abort = null;
 			item.uploading = false;
-		});
+		}
+
+		events.emit('itemUploaded', { item });
 	}
 
 	async function upload() { // エラーハンドリングなどを考慮してシーケンシャルにやる
-		items.value = items.value.map(item => ({
-			...item,
-			aborted: false,
-			uploadFailed: false,
-			uploading: false,
-		}));
+		if (items.value.some(item => item.uploading)) return;
 
-		for (const item of items.value.filter(item => item.uploaded == null)) {
+		for (const item of items.value) {
+			item.aborted = false;
+			item.uploadFailed = false;
+		}
+
+		for (const item of items.value.filter(candidate => candidate.uploaded == null)) {
 			// アップロード処理途中で値が変わる場合（途中で全キャンセルされたりなど）もあるので、Array filterではなくここでチェック
 			if (item.aborted) {
 				continue;
 			}
 
-			await uploadOne(item);
+			if (await uploadOne(item) === 'failed') break;
 		}
 	}
 
@@ -668,63 +677,60 @@ export function useUploader(options: {
 	}
 
 	async function preprocessForImage(item: UploaderItem): Promise<void> {
-		const imageBitmap = await window.createImageBitmap(item.file);
-
 		let preprocessedFile: Blob | File = item.file;
 
-		const needsWatermark = item.watermarkLayers != null && IMAGE_EDITING_SUPPORTED_TYPES.includes(preprocessedFile.type) && $i.policies.watermarkAvailable;
-		if (needsWatermark && item.watermarkLayers != null) {
+		const { watermarkLayers, imageFrameParams } = item;
+		if (watermarkLayers != null && IMAGE_EDITING_SUPPORTED_TYPES.includes(preprocessedFile.type) && $i.policies.watermarkAvailable) {
 			const canvas = window.document.createElement('canvas');
 			const WatermarkRenderer = await import('@/utility/watermark/WatermarkRenderer.js').then(x => x.WatermarkRenderer);
-			const renderer = new WatermarkRenderer({
-				canvas: canvas,
-				renderWidth: imageBitmap.width,
-				renderHeight: imageBitmap.height,
-				image: imageBitmap,
-			});
-
-			await renderer.render(item.watermarkLayers);
-
-			preprocessedFile = await new Promise<Blob>((resolve) => {
-				canvas.toBlob((blob) => {
-					if (blob == null) {
-						throw new Error('Failed to convert canvas to blob');
-					}
-					resolve(blob);
-					renderer.destroy();
-				}, 'image/png');
-			});
+			const imageBitmap = await window.createImageBitmap(preprocessedFile);
+			let renderer: InstanceType<typeof WatermarkRenderer> | undefined;
+			try {
+				renderer = new WatermarkRenderer({
+					canvas,
+					renderWidth: imageBitmap.width,
+					renderHeight: imageBitmap.height,
+					image: imageBitmap,
+					preserveDrawingBuffer: true,
+				});
+				await renderer.render(watermarkLayers);
+				preprocessedFile = await canvasToPngBlob(canvas);
+			} finally {
+				renderer?.destroy();
+				imageBitmap.close();
+			}
 		}
 
-		const needsImageFrame = item.imageFrameParams != null && IMAGE_EDITING_SUPPORTED_TYPES.includes(preprocessedFile.type);
-		if (needsImageFrame && item.imageFrameParams != null) {
+		const compressionSettings = getCompressionSettings(item.compressionLevel);
+		const canEdit = IMAGE_EDITING_SUPPORTED_TYPES.includes(preprocessedFile.type);
+		// The frame renderer exports a still PNG even if its input is animated.
+		const needsCompress = compressionSettings != null && canEdit && (imageFrameParams != null || !(await isAnimated(preprocessedFile)));
+
+		if (imageFrameParams != null && canEdit) {
 			const canvas = window.document.createElement('canvas');
 			const ExifReader = await import('exifreader');
 			const exif = await ExifReader.load(await item.file.arrayBuffer());
 			const ImageFrameRenderer = await import('@/utility/image-frame-renderer/ImageFrameRenderer.js').then(x => x.ImageFrameRenderer);
-			const frameRenderer = new ImageFrameRenderer({
-				canvas: canvas,
-				image: await window.createImageBitmap(preprocessedFile),
-				exif,
-				caption: item.caption ?? null,
-				filename: item.name,
-			});
-
-			await frameRenderer.render(item.imageFrameParams);
-
-			preprocessedFile = await new Promise<Blob>((resolve) => {
-				canvas.toBlob((blob) => {
-					if (blob == null) {
-						throw new Error('Failed to convert canvas to blob');
-					}
-					resolve(blob);
-					frameRenderer.destroy();
-				}, 'image/png');
-			});
+			const frameImageBitmap = await window.createImageBitmap(preprocessedFile);
+			let frameRenderer: InstanceType<typeof ImageFrameRenderer> | undefined;
+			try {
+				frameRenderer = new ImageFrameRenderer({
+					canvas,
+					image: frameImageBitmap,
+					exif,
+					caption: item.caption ?? null,
+					filename: item.name,
+					maxWidth: needsCompress ? compressionSettings.maxWidth : undefined,
+					maxHeight: needsCompress ? compressionSettings.maxHeight : undefined,
+					preserveDrawingBuffer: true,
+				});
+				await frameRenderer.render(imageFrameParams);
+				preprocessedFile = await canvasToPngBlob(canvas);
+			} finally {
+				frameRenderer?.destroy();
+				frameImageBitmap.close();
+			}
 		}
-
-		const compressionSettings = getCompressionSettings(item.compressionLevel);
-		const needsCompress = item.compressionLevel !== 0 && compressionSettings && IMAGE_EDITING_SUPPORTED_TYPES.includes(preprocessedFile.type) && !(await isAnimated(preprocessedFile));
 
 		if (needsCompress) {
 			const fallbackMimeType = item.file.type === 'image/png' ? 'image/png' : 'image/jpeg';
@@ -751,8 +757,6 @@ export function useUploader(options: {
 			item.compressedSize = null;
 			item.suffix = '';
 		}
-
-		imageBitmap.close();
 
 		updateItemObjectUrls(item, preprocessedFile);
 		item.preprocessedFile = markRaw(preprocessedFile);

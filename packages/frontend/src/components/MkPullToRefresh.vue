@@ -57,14 +57,8 @@ const emit = defineEmits<{
 	(ev: 'refresh'): void;
 }>();
 
-function getScreenY(event: TouchEvent | MouseEvent | PointerEvent): number {
-	if (('touches' in event) && event.touches[0] && event.touches[0].screenY != null) {
-		return event.touches[0].screenY;
-	} else if ('screenY' in event) {
-		return event.screenY;
-	} else {
-		return 0; // TSを黙らせるため
-	}
+function getScreenY(event: TouchEvent): number {
+	return event.touches.length > 0 ? event.touches[0].screenY : 0;
 }
 
 // ページ上端では下方向のoverscrollを止める
@@ -78,31 +72,6 @@ function unlockDownScroll() {
 	if (scrollEl == null) return;
 	scrollEl.style.touchAction = 'auto';
 	scrollEl.style.overscrollBehavior = 'auto contain';
-}
-
-function moveStartByMouse(event: MouseEvent) {
-	if (event.button !== 1) return;
-	if (isRefreshing.value) return;
-
-	const scrollPos = scrollEl!.scrollTop;
-	if (scrollPos !== 0) {
-		unlockDownScroll();
-		return;
-	}
-
-	lockDownScroll();
-
-	event.preventDefault(); // 中クリックによるスクロール、テキスト選択などを防ぐ
-
-	isPulling.value = true;
-	startScreenY = getScreenY(event);
-	pullDistance.value = 0;
-
-	window.addEventListener('mousemove', moving, { passive: true });
-	window.addEventListener('mouseup', () => {
-		window.removeEventListener('mousemove', moving);
-		onPullRelease();
-	}, { passive: true, once: true });
 }
 
 function moveStartByTouch(event: TouchEvent) {
@@ -188,7 +157,7 @@ function toggleScrollLockOnTouchEnd() {
 	}
 }
 
-function moving(event: MouseEvent | TouchEvent) {
+function moving(event: TouchEvent) {
 	if ((scrollEl?.scrollTop ?? 0) > SCROLL_STOP + pullDistance.value || isHorizontalSwipeSwiping.value) {
 		pullDistance.value = 0;
 		isPulledEnough.value = false;
@@ -226,14 +195,12 @@ onMounted(() => {
 	if (rootEl.value == null) return;
 	scrollEl = getScrollContainer(rootEl.value);
 	lockDownScroll();
-	rootEl.value.addEventListener('mousedown', moveStartByMouse, { passive: false }); // preventDefaultするため
 	rootEl.value.addEventListener('touchstart', moveStartByTouch, { passive: true });
 	rootEl.value.addEventListener('touchend', toggleScrollLockOnTouchEnd, { passive: true });
 });
 
 onUnmounted(() => {
 	unlockDownScroll();
-	if (rootEl.value) rootEl.value.removeEventListener('mousedown', moveStartByMouse);
 	if (rootEl.value) rootEl.value.removeEventListener('touchstart', moveStartByTouch);
 	if (rootEl.value) rootEl.value.removeEventListener('touchend', toggleScrollLockOnTouchEnd);
 });

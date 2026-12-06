@@ -36,8 +36,8 @@ export type UriParseResult = {
 
 @Injectable()
 export class ApDbResolverService implements OnApplicationShutdown {
-	private publicKeyCache: MemoryKVCache<MiUserPublickey | null>;
-	private publicKeyByUserIdCache: MemoryKVCache<MiUserPublickey | null>;
+	private publicKeyCache: MemoryKVCache<MiUserPublickey>;
+	private publicKeyByUserIdCache: MemoryKVCache<MiUserPublickey>;
 
 	constructor(
 		@Inject(DI.config)
@@ -56,8 +56,11 @@ export class ApDbResolverService implements OnApplicationShutdown {
 		private apPersonService: ApPersonService,
 		private utilityService: UtilityService,
 	) {
-		this.publicKeyCache = new MemoryKVCache<MiUserPublickey | null>(1000 * 60 * 60 * 12); // 12h
-		this.publicKeyByUserIdCache = new MemoryKVCache<MiUserPublickey | null>(1000 * 60 * 60 * 12); // 12h
+		const isOnlyServer = process.env.MK_ONLY_SERVER === 'true';
+		const isOnlyStreaming = process.env.MK_ONLY_STREAMING === 'true';
+		const publicKeyCacheLimit = isOnlyStreaming ? 500 : isOnlyServer ? 5_000 : 20_000;
+		this.publicKeyCache = new MemoryKVCache<MiUserPublickey>(1000 * 60 * 60 * 12, publicKeyCacheLimit); // 12h
+		this.publicKeyByUserIdCache = new MemoryKVCache<MiUserPublickey>(1000 * 60 * 60 * 12, publicKeyCacheLimit); // 12h
 	}
 
 	@bindThis
@@ -129,15 +132,10 @@ export class ApDbResolverService implements OnApplicationShutdown {
 		user: MiRemoteUser;
 		key: MiUserPublickey;
 	} | null> {
-		const key = await this.publicKeyCache.fetch(keyId, async () => {
-			const key = await this.userPublickeysRepository.findOneBy({
-				keyId,
-			});
-
-			if (key == null) return null;
-
-			return key;
-		}, key => key != null);
+		const key = await this.publicKeyCache.fetchMaybe(
+			keyId,
+			async () => (await this.userPublickeysRepository.findOneBy({ keyId })) ?? undefined,
+		);
 
 		if (key == null) return null;
 
@@ -162,15 +160,14 @@ export class ApDbResolverService implements OnApplicationShutdown {
 		const user = await this.apPersonService.resolvePerson(uri) as MiRemoteUser;
 		if (user.isDeleted) return null;
 
-		const key = await this.publicKeyByUserIdCache.fetch(
+		const key = await this.publicKeyByUserIdCache.fetchMaybe(
 			user.id,
-			() => this.userPublickeysRepository.findOneBy({ userId: user.id }),
-			v => v != null,
+			async () => (await this.userPublickeysRepository.findOneBy({ userId: user.id })) ?? undefined,
 		);
 
 		return {
 			user,
-			key,
+			key: key ?? null,
 		};
 	}
 
@@ -181,7 +178,7 @@ export class ApDbResolverService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
+	public onApplicationShutdown(_signal?: string | undefined): void {
 		this.dispose();
 	}
 }

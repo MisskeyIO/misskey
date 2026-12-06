@@ -16,6 +16,7 @@ export type ImageCompositorFunction<PS extends ImageCompositorFunctionParams = I
 		u: Record<string, WebGLUniformLocation>;
 		width: number;
 		height: number;
+		bindDataTexture: (location: WebGLUniformLocation, data: Float32Array<ArrayBuffer>) => void;
 		textures: Map<string, { texture: WebGLTexture; width: number; height: number; }>;
 	}) => void;
 };
@@ -40,6 +41,7 @@ export class ImageCompositor<FNS extends Record<string, ImageCompositorFunction<
 	private renderWidth: number;
 	private renderHeight: number;
 	private baseTexture: WebGLTexture;
+	private dataTexture: WebGLTexture | null = null;
 	private shaderCache: Map<string, WebGLProgram> = new Map();
 	private perLayerResultTextures: Map<string, WebGLTexture> = new Map();
 	private perLayerResultFrameBuffers: Map<string, WebGLFramebuffer> = new Map();
@@ -53,6 +55,7 @@ export class ImageCompositor<FNS extends Record<string, ImageCompositorFunction<
 		renderHeight: number;
 		image: ImageData | ImageBitmap | HTMLImageElement | HTMLCanvasElement | null;
 		functions: FNS;
+		preserveDrawingBuffer?: boolean;
 	}) {
 		this.canvas = options.canvas;
 		this.renderWidth = options.renderWidth;
@@ -62,7 +65,7 @@ export class ImageCompositor<FNS extends Record<string, ImageCompositorFunction<
 		this.canvas.height = this.renderHeight;
 
 		const gl = this.canvas.getContext('webgl2', {
-			preserveDrawingBuffer: false,
+			preserveDrawingBuffer: options.preserveDrawingBuffer ?? false,
 			alpha: true,
 			premultipliedAlpha: false,
 		});
@@ -122,13 +125,24 @@ export class ImageCompositor<FNS extends Record<string, ImageCompositorFunction<
 	}
 
 	private extractUniformNamesFromShader(shader: string): string[] {
-		const uniformRegex = /uniform\s+\w+\s+(\w+)\s*;/g;
+		const uniformRegex = /uniform\s+(?:(?:lowp|mediump|highp)\s+)?\w+\s+u_(\w+)\s*;/g;
 		const uniforms: string[] = [];
 		let match;
 		while ((match = uniformRegex.exec(shader)) !== null) {
-			uniforms.push(match[1].replace(/^u_/, ''));
+			uniforms.push(match[1]);
 		}
 		return uniforms;
+	}
+
+	private bindDataTexture(location: WebGLUniformLocation, data: Float32Array<ArrayBuffer>) {
+		const gl = this.gl;
+		gl.activeTexture(gl.TEXTURE1);
+		this.dataTexture ??= createTexture(gl);
+		gl.bindTexture(gl.TEXTURE_2D, this.dataTexture);
+		// Each RGBA32F texel holds four values. NEAREST sampling needs no float filtering extension.
+		gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, data.length / 4, 1, 0, gl.RGBA, gl.FLOAT, data);
+		gl.uniform1i(location, 1);
+		gl.activeTexture(gl.TEXTURE0);
 	}
 
 	private renderLayer(layer: ImageCompositorLayer, preTexture: WebGLTexture, invert = false) {
@@ -172,6 +186,7 @@ export class ImageCompositor<FNS extends Record<string, ImageCompositorFunction<
 			u: Object.fromEntries(fn.uniforms.map(u => [u, gl.getUniformLocation(shaderProgram, 'u_' + u)!])),
 			width: this.renderWidth,
 			height: this.renderHeight,
+			bindDataTexture: (location, data) => this.bindDataTexture(location, data),
 			textures: this.registeredTextures,
 		});
 
@@ -195,8 +210,12 @@ export class ImageCompositor<FNS extends Record<string, ImageCompositorFunction<
 
 		let preTexture = this.baseTexture;
 
-		for (const layer of layers) {
-			const isLast = layer === layers.at(-1);
+		for (const [index, layer] of layers.entries()) {
+			if (index === layers.length - 1) {
+				gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+				this.renderLayer(layer as ImageCompositorLayer, preTexture, true);
+				break;
+			}
 
 			const cachedResultTexture = this.perLayerResultTextures.get(layer.id);
 			const resultTexture = cachedResultTexture ?? createTexture(gl);
@@ -207,19 +226,15 @@ export class ImageCompositor<FNS extends Record<string, ImageCompositorFunction<
 			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, this.renderWidth, this.renderHeight, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
 			gl.bindTexture(gl.TEXTURE_2D, null);
 
-			if (isLast) {
-				gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-			} else {
-				const cachedResultFrameBuffer = this.perLayerResultFrameBuffers.get(layer.id);
-				const resultFrameBuffer = cachedResultFrameBuffer ?? gl.createFramebuffer();
-				if (cachedResultFrameBuffer == null) {
-					this.perLayerResultFrameBuffers.set(layer.id, resultFrameBuffer);
-				}
-				gl.bindFramebuffer(gl.FRAMEBUFFER, resultFrameBuffer);
-				gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, resultTexture, 0);
+			const cachedResultFrameBuffer = this.perLayerResultFrameBuffers.get(layer.id);
+			const resultFrameBuffer = cachedResultFrameBuffer ?? gl.createFramebuffer();
+			if (cachedResultFrameBuffer == null) {
+				this.perLayerResultFrameBuffers.set(layer.id, resultFrameBuffer);
 			}
+			gl.bindFramebuffer(gl.FRAMEBUFFER, resultFrameBuffer);
+			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, resultTexture, 0);
 
-			this.renderLayer(layer as ImageCompositorLayer, preTexture, isLast);
+			this.renderLayer(layer as ImageCompositorLayer, preTexture);
 
 			preTexture = resultTexture;
 		}
@@ -265,6 +280,21 @@ export class ImageCompositor<FNS extends Record<string, ImageCompositorFunction<
 		return this.registeredTextures.keys();
 	}
 
+	public getMaxTextureSize(): number {
+		return this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE);
+	}
+
+	public getMaxRenderSize() {
+		const gl = this.gl;
+		const maxSize = Math.min(this.getMaxTextureSize(), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+		const viewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array;
+		return { width: Math.min(maxSize, viewport[0]), height: Math.min(maxSize, viewport[1]) };
+	}
+
+	public getDrawingBufferSize() {
+		return { width: this.gl.drawingBufferWidth, height: this.gl.drawingBufferHeight };
+	}
+
 	public changeResolution(width: number, height: number) {
 		if (this.renderWidth === width && this.renderHeight === height) return;
 
@@ -274,7 +304,7 @@ export class ImageCompositor<FNS extends Record<string, ImageCompositorFunction<
 			this.canvas.width = this.renderWidth;
 			this.canvas.height = this.renderHeight;
 		}
-		this.gl.viewport(0, 0, this.renderWidth, this.renderHeight);
+		this.gl.viewport(0, 0, this.gl.drawingBufferWidth, this.gl.drawingBufferHeight);
 	}
 
 	/*
@@ -303,6 +333,7 @@ export class ImageCompositor<FNS extends Record<string, ImageCompositorFunction<
 		}
 		this.registeredTextures.clear();
 
+		this.gl.deleteTexture(this.dataTexture);
 		this.gl.deleteTexture(this.baseTexture);
 
 		if (disposeCanvas) {

@@ -61,7 +61,7 @@
 		"@opentelemetry/exporter-trace-otlp-http": "^0.211.0",
 		"@opentelemetry/resources": "^2.2.0",
 		"@opentelemetry/sdk-metrics": "^2.2.0",
-		"@opentelemetry/sdk-node": "^0.211.0",
+		"@opentelemetry/sdk-node": "^0.217.0",
 		"@opentelemetry/semantic-conventions": "^1.38.0",
 		"esbuild": "0.28.1",
 		"execa": "9.6.1",

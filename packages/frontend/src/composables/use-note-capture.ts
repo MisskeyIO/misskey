@@ -189,6 +189,11 @@ export type ReactiveNoteData = {
 
 const noReaction = Symbol();
 
+function normalizeReaction(reaction: string): string {
+	const name = reaction.replace(/^:(\w+):$/, ':$1@.:');
+	return name.includes('\u200d') ? name : name.replace(/\ufe0f/g, '');
+}
+
 export function useNoteCapture(props: {
 	note: Misskey.entities.Note;
 	parentNote: Misskey.entities.Note | null;
@@ -201,8 +206,7 @@ export function useNoteCapture(props: {
 
 	const $note = reactive<ReactiveNoteData>({
 		reactions: Object.entries(note.reactions).reduce((acc, [name, count]) => {
-			// Normalize reactions
-			const normalizedName = name.replace(/^:(\w+):$/, ':$1@.:');
+			const normalizedName = normalizeReaction(name);
 			if (acc[normalizedName] == null) {
 				acc[normalizedName] = count;
 			} else {
@@ -212,7 +216,7 @@ export function useNoteCapture(props: {
 		}, {} as Misskey.entities.Note['reactions']),
 		reactionCount: note.reactionCount,
 		reactionEmojis: note.reactionEmojis,
-		myReaction: note.myReaction,
+		myReaction: note.myReaction == null ? note.myReaction : normalizeReaction(note.myReaction),
 		pollChoices: note.poll?.choices ?? [],
 	});
 
@@ -224,9 +228,23 @@ export function useNoteCapture(props: {
 	const reactionUserMap = new Map<Misskey.entities.User['id'], string | typeof noReaction>();
 	let latestPollVotedKey: string | null = null;
 
+	function decrementReaction(reaction: string): void {
+		const count = $note.reactions[reaction] ?? 0;
+		if (count <= 0) return;
+
+		if (count === 1) {
+			delete $note.reactions[reaction];
+		} else {
+			$note.reactions[reaction] = count - 1;
+		}
+		$note.reactionCount = Math.max(0, $note.reactionCount - 1);
+	}
+
 	function onReacted(ctx: { userId: Misskey.entities.User['id']; reaction: string; emoji?: { name: string; url: string; } | null; }): void {
-		let normalizedName = ctx.reaction.replace(/^:(\w+):$/, ':$1@.:');
-		normalizedName = normalizedName.match('\u200d') ? normalizedName : normalizedName.replace(/\ufe0f/g, '');
+		const normalizedName = normalizeReaction(ctx.reaction);
+		const isMyReaction = ctx.userId === $i?.id;
+		const previousReaction = isMyReaction ? $note.myReaction : null;
+		if (previousReaction === normalizedName) return;
 		if (reactionUserMap.has(ctx.userId) && reactionUserMap.get(ctx.userId) === normalizedName) return;
 		reactionUserMap.set(ctx.userId, normalizedName);
 
@@ -234,31 +252,29 @@ export function useNoteCapture(props: {
 			$note.reactionEmojis[ctx.emoji.name] = ctx.emoji.url;
 		}
 
-		const currentCount = $note.reactions[normalizedName] || 0;
+		// The create API can complete before the stream announces removal of the old reaction.
+		if (previousReaction != null) decrementReaction(previousReaction);
 
-		$note.reactions[normalizedName] = currentCount + 1;
+		$note.reactions[normalizedName] = ($note.reactions[normalizedName] ?? 0) + 1;
 		$note.reactionCount += 1;
 
-		if ($i && (ctx.userId === $i.id)) {
+		if (isMyReaction) {
 			$note.myReaction = normalizedName;
 		}
 	}
 
 	function onUnreacted(ctx: { userId: Misskey.entities.User['id']; reaction: string; emoji?: { name: string; url: string; } | null; }): void {
-		let normalizedName = ctx.reaction.replace(/^:(\w+):$/, ':$1@.:');
-		normalizedName = normalizedName.match('\u200d') ? normalizedName : normalizedName.replace(/\ufe0f/g, '');
+		const normalizedName = normalizeReaction(ctx.reaction);
+		const isMyReaction = ctx.userId === $i?.id;
+		if (isMyReaction && $note.myReaction != null && $note.myReaction !== normalizedName) return;
 
 		// 確実に一度リアクションされて取り消されている場合のみ処理をとめる（APIで初回読み込み→Streamでアップデート等の場合、reactionUserMapに情報がないため）
 		if (reactionUserMap.has(ctx.userId) && reactionUserMap.get(ctx.userId) === noReaction) return;
 		reactionUserMap.set(ctx.userId, noReaction);
 
-		const currentCount = $note.reactions[normalizedName] || 0;
+		decrementReaction(normalizedName);
 
-		$note.reactions[normalizedName] = Math.max(0, currentCount - 1);
-		$note.reactionCount = Math.max(0, $note.reactionCount - 1);
-		if ($note.reactions[normalizedName] === 0) delete $note.reactions[normalizedName];
-
-		if ($i && (ctx.userId === $i.id)) {
+		if (isMyReaction) {
 			$note.myReaction = null;
 		}
 	}

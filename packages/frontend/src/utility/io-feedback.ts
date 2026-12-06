@@ -391,9 +391,31 @@ function queryRequired<T extends Element>(container: Element, selector: string):
 	return element;
 }
 
-class ScreenshotModuleLoadError extends Error {}
+class ScreenshotCaptureError extends Error {}
 
-class ScreenshotTimeoutError extends Error {}
+class ScreenshotModuleLoadError extends ScreenshotCaptureError {
+	override name = 'ScreenshotModuleLoadError';
+}
+
+class ScreenshotTimeoutError extends ScreenshotCaptureError {
+	override name = 'ScreenshotTimeoutError';
+}
+
+function recordScreenshotError(error: unknown) {
+	// Browser errors can include page URLs, selectors, and DOM content. Only record known messages.
+	let name = 'Error';
+	let message = '[REDACTED]';
+	if (error instanceof ScreenshotCaptureError) {
+		name = error.name;
+		message = error.message;
+	} else if (error instanceof Error || error instanceof DOMException) {
+		if (/^(?:SyntaxError|TypeError|SecurityError|InvalidStateError|IndexSizeError|AbortError)$/.test(error.name)) {
+			name = error.name;
+		}
+		if (/\bDOMMatrix\b/.test(error.message)) message = 'DOMMatrix rejected a transform';
+	}
+	recordError('console.error', `feedback.screenshot: ${name}: ${message}`);
+}
 
 async function captureScreenshot(rect?: ElementSnapshot['rect']) {
 	const controller = new AbortController();
@@ -408,22 +430,60 @@ async function captureScreenshot(rect?: ElementSnapshot['rect']) {
 	});
 	try {
 		return await Promise.race([renderScreenshot(signal, rect), deadline]);
+	} catch (error) {
+		recordScreenshotError(error);
+		throw error;
 	} finally {
 		window.clearTimeout(timer);
 	}
 }
 
 async function renderScreenshot(signal: AbortSignal, rect?: ElementSnapshot['rect']) {
-	const { createContext, destroyContext, domToCanvas } = await import('modern-screenshot').catch((cause: unknown) => {
+	const screenshotModule = await import('modern-screenshot').catch((cause: unknown) => {
 		throw new ScreenshotModuleLoadError('Could not load the screenshot module', { cause });
 	});
 	signal.throwIfAborted();
 	await waitForScreenshotPaint();
 	signal.throwIfAborted();
 
-	const doc = window.document;
 	const width = Math.max(1, window.innerWidth);
 	const height = Math.max(1, window.innerHeight);
+	const viewport = { width, height };
+	const canvas = await renderScreenshotCanvas(screenshotModule, signal, viewport, true).catch((error: unknown) => {
+		signal.throwIfAborted();
+		if (!(error instanceof Error || error instanceof DOMException) ||
+			(error.name !== 'SyntaxError' && !/\bDOMMatrix\b/.test(error.message))) throw error;
+		return renderScreenshotCanvas(screenshotModule, signal, viewport, false);
+	});
+
+	try {
+		signal.throwIfAborted();
+		if (rect) {
+			const ctx = canvas.getContext('2d');
+			if (!ctx) throw new ScreenshotCaptureError('Canvas 2D context unavailable');
+			ctx.scale(canvas.width / width, canvas.height / height);
+			ctx.fillStyle = 'rgba(134, 179, 0, 0.14)';
+			ctx.strokeStyle = '#86b300';
+			ctx.lineWidth = 3;
+			ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
+			ctx.strokeRect(rect.x, rect.y, rect.width, rect.height);
+		}
+
+		const screenshot = encodeScreenshot(canvas);
+		if (!screenshot) throw new ScreenshotCaptureError('Screenshot exceeds size limit');
+		return screenshot;
+	} finally {
+		canvas.width = canvas.height = 0;
+	}
+}
+
+async function renderScreenshotCanvas(
+	{ createContext, destroyContext, domToCanvas }: typeof import('modern-screenshot'),
+	signal: AbortSignal,
+	{ width, height }: { width: number; height: number },
+	restoreScrollPosition: boolean,
+) {
+	const doc = window.document;
 	const { userAgent, maxTouchPoints } = navigator;
 	const ios = /iPhone|iPad|iPod/i.test(userAgent) || (/Macintosh/i.test(userAgent) && maxTouchPoints > 1);
 	const offscreen = new WeakSet<Node>();
@@ -437,13 +497,19 @@ async function renderScreenshot(signal: AbortSignal, rect?: ElementSnapshot['rec
 		maximumCanvasSize: maxCaptureEdge,
 		timeout: 1500,
 		font: ios ? false : {},
-		features: { restoreScrollPosition: true },
+		features: { restoreScrollPosition },
 		filter: node => {
 			signal.throwIfAborted();
 			if (node.parentNode && offscreen.has(node.parentNode)) return false;
 			if (node instanceof Element) {
 				// Video cloning waits for a seek that may never complete. Canvas and iframe cloning can allocate their own surfaces.
 				if (node.matches(`${ignoreSelector}, head, video, canvas, iframe`) || isSecretInput(node)) return false;
+				if (node.namespaceURI === 'http://www.w3.org/2000/svg' && node.localName === 'use') {
+					const href = node.getAttribute('href') ?? node.getAttribute('xlink:href');
+					const id = href?.split('#')[1];
+					// embedSvgUse in 4.7.0 interpolates the raw fragment into querySelector.
+					if (id && id !== CSS.escape(id)) return false;
+				}
 				if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {
 					return node.value === redactIoFeedbackSecrets(node.value);
 				}
@@ -476,27 +542,10 @@ async function renderScreenshot(signal: AbortSignal, rect?: ElementSnapshot['rec
 		context.drawImageCount = Math.min(context.drawImageCount, 2);
 	};
 
-	let canvas: HTMLCanvasElement | undefined;
 	try {
 		signal.throwIfAborted();
-		canvas = await domToCanvas(context);
-		signal.throwIfAborted();
-		if (rect) {
-			const ctx = canvas.getContext('2d');
-			if (!ctx) throw new Error('Canvas 2D context unavailable');
-			ctx.scale(canvas.width / width, canvas.height / height);
-			ctx.fillStyle = 'rgba(134, 179, 0, 0.14)';
-			ctx.strokeStyle = '#86b300';
-			ctx.lineWidth = 3;
-			ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
-			ctx.strokeRect(rect.x, rect.y, rect.width, rect.height);
-		}
-
-		const screenshot = encodeScreenshot(canvas);
-		if (!screenshot) throw new Error('Screenshot exceeds size limit');
-		return screenshot;
+		return await domToCanvas(context);
 	} finally {
-		if (canvas) canvas.width = canvas.height = 0;
 		destroyContext(context);
 	}
 }

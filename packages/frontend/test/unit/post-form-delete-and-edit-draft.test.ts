@@ -19,6 +19,8 @@ const state = vi.hoisted(() => ({
 	store: { visibility: 'followers', localOnly: false, showPreview: false, reactionAcceptance: null },
 	user: { id: 'me', username: 'me', policies: { noteDraftLimit: 0, canScheduleNote: false } },
 	allItemsUploaded: true,
+	uploadItems: [] as { uploaded: DriveFile | null }[],
+	upload: vi.fn<() => Promise<void>>(),
 }));
 
 vi.mock('@/preferences.js', () => ({ prefer: { s: state.preferences } }));
@@ -45,8 +47,10 @@ vi.mock('@/utility/autocomplete.js', () => ({ Autocomplete: class { detach() {} 
 vi.mock('@/composables/use-uploader.js', async () => {
 	const { ref } = await import('vue');
 	return { useUploader: () => ({
-		items: ref([]),
+		items: ref(state.uploadItems),
+		upload: state.upload,
 		uploading: ref(false),
+		readyForUpload: ref(true),
 		allItemsUploaded: ref(state.allItemsUploaded),
 		events: { on: vi.fn() },
 		reset: vi.fn(),
@@ -178,6 +182,8 @@ afterEach(() => {
 	vi.mocked(os.popupMenu).mockReset();
 	vi.mocked(misskeyApi).mockReset();
 	state.allItemsUploaded = true;
+	state.uploadItems = [];
+	state.upload.mockReset();
 	miLocalStorage.removeItem(draftKey);
 	miLocalStorage.removeItem(directDraftKey);
 	miLocalStorage.removeItem('hashtags');
@@ -301,6 +307,26 @@ test.each([false, true])('サーバー下書きに保存した内容から編集
 	expect(await redraft.form.canClose()).toBe(!editedWhileSaving);
 	expect(os.confirm).toHaveBeenCalledTimes(editedWhileSaving ? 1 : 0);
 	expect(miLocalStorage.getItem(draftKey)).toBe(existingDraft);
+});
+
+test('添付ファイルのアップロードが失敗した場合はサーバーに下書きを保存しない', async () => {
+	state.uploadItems = [{ uploaded: null }];
+	state.upload.mockResolvedValue(undefined);
+	vi.mocked(os.apiWithDialog).mockResolvedValueOnce({ createdDraft: { id: 'draft-1' } });
+	const redraft = renderPostForm({ channel, initialNote: note });
+	const settingsButton = redraft.container.querySelector<HTMLButtonElement>('button:has(.ti-dots)');
+	if (!settingsButton) throw new Error('Post form settings button not found');
+	await fireEvent.click(settingsButton);
+	const saveItem = vi.mocked(os.popupMenu).mock.lastCall?.[0].find(item =>
+		item != null && 'type' in item && item.type === 'button' && item.text === i18n.ts._drafts.saveToDraft,
+	);
+	if (!saveItem || !('action' in saveItem)) throw new Error('Server draft menu item not found');
+
+	await saveItem.action(new MouseEvent('click'));
+	await nextTick();
+	expect(state.upload).toHaveBeenCalledOnce();
+	expect(os.apiWithDialog).not.toHaveBeenCalled();
+	expect(redraft.textarea.value).toBe(note.text);
 });
 
 test('削除して編集を消去した場合は確認せずに閉じ、既存の書きかけを保持する', async () => {

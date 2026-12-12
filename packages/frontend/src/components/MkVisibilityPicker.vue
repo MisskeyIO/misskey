@@ -9,21 +9,21 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<div :class="[$style.label, $style.item]">
 			{{ i18n.ts.visibility }}
 		</div>
-		<button key="public" :disabled="isSilenced || isReplyVisibilitySpecified" class="_button" :class="[$style.item, { [$style.active]: v === 'public' }]" data-index="1" @click="choose('public')">
+		<button key="public" :disabled="isSilenced || !isAllowed('public')" class="_button" :class="[$style.item, { [$style.active]: v === 'public' }]" data-index="1" @click="choose('public')">
 			<div :class="$style.icon"><i class="ti ti-world"></i></div>
 			<div :class="$style.body">
 				<span :class="$style.itemTitle">{{ i18n.ts._visibility.public }}</span>
 				<span :class="$style.itemDescription">{{ i18n.ts._visibility.publicDescription }}</span>
 			</div>
 		</button>
-		<button key="home" :disabled="isReplyVisibilitySpecified" class="_button" :class="[$style.item, { [$style.active]: v === 'home' }]" data-index="2" @click="choose('home')">
+		<button key="home" :disabled="!isAllowed('home')" class="_button" :class="[$style.item, { [$style.active]: v === 'home' }]" data-index="2" @click="choose('home')">
 			<div :class="$style.icon"><i class="ti ti-home"></i></div>
 			<div :class="$style.body">
 				<span :class="$style.itemTitle">{{ i18n.ts._visibility.home }}</span>
 				<span :class="$style.itemDescription">{{ i18n.ts._visibility.homeDescription }}</span>
 			</div>
 		</button>
-		<button key="followers" :disabled="isReplyVisibilitySpecified" class="_button" :class="[$style.item, { [$style.active]: v === 'followers' }]" data-index="3" @click="choose('followers')">
+		<button key="followers" :disabled="!isAllowed('followers')" class="_button" :class="[$style.item, { [$style.active]: v === 'followers' }]" data-index="3" @click="choose('followers')">
 			<div :class="$style.icon"><i class="ti ti-lock"></i></div>
 			<div :class="$style.body">
 				<span :class="$style.itemTitle">{{ i18n.ts._visibility.followers }}</span>
@@ -43,28 +43,35 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <script lang="ts" setup>
 import { nextTick, useTemplateRef, ref } from 'vue';
-import * as Misskey from 'misskey-js';
+import type { NoteVisibility } from '@/utility/post-form-constraints.js';
 import MkModal from '@/components/MkModal.vue';
 import { i18n } from '@/i18n.js';
+import { visibilityRank } from '@/utility/post-form-constraints.js';
 
 const modal = useTemplateRef('modal');
 
 const props = withDefaults(defineProps<{
-	currentVisibility: typeof Misskey.noteVisibilities[number];
+	currentVisibility: NoteVisibility;
 	isSilenced: boolean;
 	anchorElement?: HTMLElement | null;
-	isReplyVisibilitySpecified?: boolean;
+	// 返信先・引用元に合わせて選べる最も広い公開範囲
+	minVisibility?: NoteVisibility;
 }>(), {
+	minVisibility: 'public',
 });
 
 const emit = defineEmits<{
-	(ev: 'changeVisibility', v: typeof Misskey.noteVisibilities[number]): void;
+	(ev: 'changeVisibility', v: NoteVisibility): void;
 	(ev: 'closed'): void;
 }>();
 
 const v = ref(props.currentVisibility);
 
-function choose(visibility: typeof Misskey.noteVisibilities[number]): void {
+function isAllowed(visibility: NoteVisibility): boolean {
+	return visibilityRank[visibility] >= visibilityRank[props.minVisibility];
+}
+
+function choose(visibility: NoteVisibility): void {
 	v.value = visibility;
 	emit('changeVisibility', visibility);
 	nextTick(() => {

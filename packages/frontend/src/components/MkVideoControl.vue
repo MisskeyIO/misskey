@@ -115,11 +115,14 @@ const elapsedTimeMs = ref(0);
 const durationMs = ref(0);
 const rangePercent = computed({
 	get: () => {
+		if (durationMs.value <= 0) return 0;
 		return (elapsedTimeMs.value / durationMs.value) || 0;
 	},
 	set: (to) => {
-		if (videoEl.value == null) return;
-		videoEl.value.currentTime = to * durationMs.value / 1000;
+		if (videoEl.value == null || durationMs.value <= 0) return;
+		const time = to * durationMs.value / 1000;
+		if (!Number.isFinite(time)) return;
+		videoEl.value.currentTime = time;
 	},
 });
 const volume = ref(.25);
@@ -127,9 +130,14 @@ const speed = ref(1);
 const loop = ref(false); // TODO: ドライブファイルのフラグに置き換える
 const bufferedEnd = ref(0);
 const bufferedDataRatio = computed(() => {
-	if (videoEl.value == null || videoEl.value.duration === 0) return 0;
-	return bufferedEnd.value / videoEl.value.duration;
+	if (durationMs.value <= 0) return 0;
+	return bufferedEnd.value * 1000 / durationMs.value;
 });
+
+// メタデータ未取得時や読み込み失敗時の duration は NaN、ライブ配信では Infinity になる
+function secondsToFiniteMs(seconds: number): number {
+	return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 0;
+}
 
 function togglePlayPause() {
 	if (!isReady.value) return;
@@ -138,9 +146,13 @@ function togglePlayPause() {
 		videoEl.value?.pause();
 		isPlaying.value = false;
 	} else {
-		videoEl.value?.play();
+		const video = videoEl.value;
+		if (video == null) return;
 		isPlaying.value = true;
 		oncePlayed.value = true;
+		video.play().catch(() => {
+			if (videoEl.value === video) isPlaying.value = false;
+		});
 	}
 }
 
@@ -166,8 +178,10 @@ let mediaTickFrameId: number | null = null;
 function init() {
 	if (videoEl.value == null) return;
 
+	const video = videoEl.value;
 	isReady.value = true;
 	abortController = new AbortController();
+	const signal = abortController.signal;
 
 	function updateMediaTick() {
 		if (videoEl.value == null) return;
@@ -178,7 +192,7 @@ function init() {
 			bufferedEnd.value = 0;
 		}
 
-		elapsedTimeMs.value = videoEl.value.currentTime * 1000;
+		elapsedTimeMs.value = secondsToFiniteMs(videoEl.value.currentTime);
 
 		if (videoEl.value.loop !== loop.value) {
 			loop.value = videoEl.value.loop;
@@ -212,18 +226,19 @@ function init() {
 		isPlaying.value = false;
 	}, { signal: abortController.signal });
 
-	durationMs.value = videoEl.value.duration * 1000;
-	videoEl.value.addEventListener('durationchange', () => {
-		durationMs.value = videoEl.value!.duration * 1000;
-	}, { signal: abortController.signal });
+	durationMs.value = secondsToFiniteMs(video.duration);
+	video.addEventListener('durationchange', () => {
+		durationMs.value = secondsToFiniteMs(video.duration);
+	}, { signal });
 
-	videoEl.value.volume = volume.value;
-	const video = videoEl.value;
-	hasAudio(video).then(had => {
-		if (!had && videoEl.value === video) {
-			video.loop = video.muted = true;
-			video.play();
-		}
+	video.volume = volume.value;
+	hasAudio(video, signal).then(had => {
+		// 判定不能 (null) のときは無音動画扱いしない
+		if (had !== false || signal.aborted) return;
+		video.loop = video.muted = true;
+		video.play().catch(() => {
+			if (!signal.aborted) isPlaying.value = false;
+		});
 	});
 }
 
@@ -253,6 +268,8 @@ watch(videoEl, () => {
 }, { immediate: true });
 
 onBeforeUnmount(() => {
+	abortController?.abort();
+	abortController = null;
 	if (mediaTickFrameId != null) {
 		window.cancelAnimationFrame(mediaTickFrameId);
 	}

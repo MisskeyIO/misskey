@@ -10,6 +10,7 @@ const ignoreSelector = '[data-feedback-ignore]';
 const feedbackDialogSelector = '.io-feedback-dialog';
 const feedbackShortcutKey = 'F8';
 const maxMessageLength = 500;
+const maxDomSnippetLength = 8192;
 const maxScreenshotBytes = 1_500_000;
 const maxAttachmentEdge = 4096;
 const maxCaptureEdge = 2048;
@@ -151,6 +152,22 @@ function isSecretInput(node: Element): boolean {
 			secretKey.test(node.name) || secretKey.test(node.id));
 }
 
+function truncateCodeUnits(text: string, maxLength: number): string {
+	if (text.length <= maxLength) return text;
+	const last = text.charCodeAt(maxLength - 1);
+	// Do not leave half of a surrogate pair at the cut.
+	return text.slice(0, last >= 0xd800 && last <= 0xdbff ? maxLength - 1 : maxLength);
+}
+
+function encodeUtf8Base64(text: string): string {
+	const bytes = new TextEncoder().encode(text);
+	let binary = '';
+	for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+		binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+	}
+	return window.btoa(binary);
+}
+
 function snapshotElement(element: Element) {
 	const parts: string[] = [];
 	const doc = window.document;
@@ -194,7 +211,8 @@ function snapshotElement(element: Element) {
 		accessibleName: elementLabel(clone),
 		role: redactIoFeedbackSecrets(element.getAttribute('role') ?? '').slice(0, 64) || undefined,
 		rect: { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) },
-		domSnippet: redactIoFeedbackSecrets(clone.outerHTML).slice(0, 8192),
+		// Cloudflare WAF rejects raw HTML in the request body without CORS headers, so send it as UTF-8 Base64.
+		domSnippetBase64: encodeUtf8Base64(truncateCodeUnits(redactIoFeedbackSecrets(clone.outerHTML), maxDomSnippetLength)),
 	};
 }
 
@@ -531,7 +549,8 @@ async function renderScreenshotCanvas(
 			if (node.parentNode && offscreen.has(node.parentNode)) return false;
 			if (node instanceof Element) {
 				// Video cloning waits for a seek that may never complete. Canvas and iframe cloning can allocate their own surfaces.
-				if (node.matches(`${ignoreSelector}, head, video, canvas, iframe`) || isSecretInput(node)) return false;
+				// Scripts are disabled in the SVG image, so a cloned noscript would render its fallback text and shift the page.
+				if (node.matches(`${ignoreSelector}, head, noscript, template, video, canvas, iframe`) || isSecretInput(node)) return false;
 				if (node.namespaceURI === 'http://www.w3.org/2000/svg' && node.localName === 'use') {
 					const href = node.getAttribute('href') ?? node.getAttribute('xlink:href');
 					const id = href?.split('#')[1];
@@ -786,6 +805,7 @@ export function openIoFeedbackModal(openEvent?: MouseEvent | KeyboardEvent) {
 			dismiss();
 		});
 		completion.addEventListener('cancel', event => {
+			if (event.target !== completion) return;
 			event.preventDefault();
 			dismiss();
 		});
@@ -934,6 +954,8 @@ export function openIoFeedbackModal(openEvent?: MouseEvent | KeyboardEvent) {
 		if (!submitButton.disabled) closeDialog(true);
 	});
 	dialog.addEventListener('cancel', event => {
+		// A file picker dismissal fires a bubbling cancel on the input.
+		if (event.target !== dialog) return;
 		event.preventDefault();
 		if (!submitButton.disabled) closeDialog(false);
 	});

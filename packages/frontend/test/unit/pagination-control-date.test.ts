@@ -45,7 +45,7 @@ async function openDateInput() {
 	return { input, paginator, reload, toggle };
 }
 
-test.each(['Enter', 'focusout'])('applies the complete date on %s after editing the year', async (commitEvent) => {
+test.each(['Enter', 'NumpadEnter', 'focusout'])('applies the complete date on %s after editing the year', async (commitEvent) => {
 	const { input, paginator, reload } = await openDateInput();
 	const initialDate = paginator.initialDate;
 
@@ -56,10 +56,10 @@ test.each(['Enter', 'focusout'])('applies the complete date on %s after editing 
 		expect(reload).not.toHaveBeenCalled();
 	}
 
-	if (commitEvent === 'Enter') {
-		await fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
-	} else {
+	if (commitEvent === 'focusout') {
 		await fireEvent.focusOut(input);
+	} else {
+		await fireEvent.keyDown(input, { key: 'Enter', code: commitEvent });
 	}
 
 	expect(paginator.initialDate).toBe(Date.UTC(2024, 5, 15));
@@ -67,6 +67,23 @@ test.each(['Enter', 'focusout'])('applies the complete date on %s after editing 
 	expect(reload).toHaveBeenCalledOnce();
 
 	await fireEvent.focusOut(input);
+	expect(reload).toHaveBeenCalledOnce();
+});
+
+test.each(['Enter', 'NumpadEnter'])('does not apply the date on %s while the IME is composing', async (code) => {
+	const { input, paginator, reload } = await openDateInput();
+	const initialDate = paginator.initialDate;
+
+	await fireEvent.update(input, '2024-06-15');
+	await fireEvent.keyDown(input, { key: 'Enter', code, isComposing: true });
+	await fireEvent.keyDown(input, { key: 'Process', code, keyCode: 229 });
+
+	expect(paginator.initialDate).toBe(initialDate);
+	expect(reload).not.toHaveBeenCalled();
+
+	await fireEvent.keyDown(input, { key: 'Enter', code });
+
+	expect(paginator.initialDate).toBe(Date.UTC(2024, 5, 15));
 	expect(reload).toHaveBeenCalledOnce();
 });
 

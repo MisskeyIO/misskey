@@ -34,8 +34,15 @@ export interface IStream extends EventEmitter<StreamEvents> {
 	send(typeOrPayload: string | Record<string, unknown> | unknown[], payload?: unknown): void;
 	ping(): void;
 	heartbeat(): void;
+	probe(timeoutMs?: number): Promise<boolean>;
+	reconnect(): void;
 	close(): void;
 }
+
+/**
+ * How long {@link Stream.probe} waits for any frame from the server by default.
+ */
+export const DEFAULT_PROBE_TIMEOUT_MS = 5000;
 
 /**
  * Misskey stream connection
@@ -47,6 +54,9 @@ export class Stream extends EventEmitter<StreamEvents> implements IStream {
 	private sharedConnections: SharedConnection[] = [];
 	private nonSharedConnections: NonSharedConnection[] = [];
 	private idCounter = 0;
+	private pendingProbe: { promise: Promise<boolean>; settle: (alive: boolean) => void } | null = null;
+	/** Whether the server behind the current socket has answered a ping. Older servers ignore pings. */
+	private pongSupported = false;
 
 	constructor(origin: string, user: { token: string; } | null, options?: {
 		WebSocket?: ReconnectingWebSocketOptions['WebSocket'];
@@ -65,6 +75,8 @@ export class Stream extends EventEmitter<StreamEvents> implements IStream {
 		this.onClose = this.onClose.bind(this);
 		this.onMessage = this.onMessage.bind(this);
 		this.send = this.send.bind(this);
+		this.probe = this.probe.bind(this);
+		this.reconnect = this.reconnect.bind(this);
 		this.close = this.close.bind(this);
 
 		// eslint-disable-next-line no-param-reassign
@@ -140,6 +152,9 @@ export class Stream extends EventEmitter<StreamEvents> implements IStream {
 	private onOpen(): void {
 		const isReconnect = this.state === 'reconnecting';
 
+		// The new socket may reach a different server, e.g. during a rolling deployment
+		this.pongSupported = false;
+
 		this.state = 'connected';
 		this.emit('_connected_');
 
@@ -148,12 +163,17 @@ export class Stream extends EventEmitter<StreamEvents> implements IStream {
 			for (const p of this.sharedConnectionPools) p.connect();
 			for (const c of this.nonSharedConnections) c.connect();
 		}
+
+		// Find out whether this server answers, so that probe() can trust its silence later
+		this.ping();
 	}
 
 	/**
 	 * Callback of when close connection
 	 */
 	private onClose(): void {
+		this.pendingProbe?.settle(false);
+
 		if (this.state === 'connected') {
 			this.state = 'reconnecting';
 			this.emit('_disconnected_');
@@ -164,7 +184,15 @@ export class Stream extends EventEmitter<StreamEvents> implements IStream {
 	 * Callback of when received a message from connection
 	 */
 	private onMessage(message: { data: string; }): void {
+		// Any frame proves the socket still delivers data, so a pending probe succeeds.
+		this.pendingProbe?.settle(true);
+
 		const { type, body } = JSON.parse(message.data);
+
+		if (type === 'pong') {
+			this.pongSupported = true;
+			return;
+		}
 
 		if (type === 'channel') {
 			const id = body.id;
@@ -217,9 +245,51 @@ export class Stream extends EventEmitter<StreamEvents> implements IStream {
 	}
 
 	/**
+	 * Checks that the connection still delivers data.
+	 *
+	 * A socket can stay OPEN after the network or the server dropped it (for example after a mobile
+	 * device sleeps or switches networks). This sends a ping and, when no frame arrives within
+	 * `timeoutMs`, replaces the socket with a new one. Concurrent calls share one probe.
+	 *
+	 * The socket is only replaced when its server has answered a ping before, because silence from a
+	 * server without ping support says nothing about the connection.
+	 *
+	 * @returns `true` when the server answered, `false` when the stream was not connected or nothing arrived in time
+	 */
+	public probe(timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS): Promise<boolean> {
+		if (this.pendingProbe) return this.pendingProbe.promise;
+		if (this.state !== 'connected') return Promise.resolve(false);
+
+		let settle!: (alive: boolean) => void;
+		const promise = new Promise<boolean>(resolve => {
+			const timeoutId = setTimeout(() => {
+				settle(false);
+				if (this.pongSupported) this.reconnect();
+			}, timeoutMs);
+
+			settle = (alive) => {
+				clearTimeout(timeoutId);
+				this.pendingProbe = null;
+				resolve(alive);
+			};
+		});
+		this.pendingProbe = { promise, settle };
+		this.ping();
+		return promise;
+	}
+
+	/**
+	 * Drops the current socket and connects again immediately. Channels are reconnected once the new socket opens.
+	 */
+	public reconnect(): void {
+		this.stream.reconnect();
+	}
+
+	/**
 	 * Close this connection
 	 */
 	public close(): void {
+		this.pendingProbe?.settle(false);
 		this.stream.close();
 	}
 }

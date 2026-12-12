@@ -143,12 +143,29 @@ const transitionDuration = computed((() =>
 let releaseFocusTrap: (() => void) | null = null;
 let contentClicking = false;
 
+function releaseTrap() {
+	releaseFocusTrap?.();
+	releaseFocusTrap = null;
+}
+
+function restoreAnchorPointerEvents(anchorElement: HTMLElement | null | undefined) {
+	if (anchorElement) anchorElement.style.pointerEvents = 'auto';
+}
+
+// .root の scroll-padding-top に上部セーフエリア (--MI-safeAreaTop / env(safe-area-inset-top)) を入れてあるので、
+// その計算値を px で読み取る（.root はスクロールコンテナではないため scroll-padding 自体はレイアウトに影響しない）
+function getSafeAreaTop(): number {
+	if (modalRootEl.value == null) return 0;
+	const value = parseFloat(window.getComputedStyle(modalRootEl.value).scrollPaddingTop);
+	return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 function close(opts: { useSendAnimation?: boolean } = {}) {
 	if (opts.useSendAnimation) {
 		useSendAnime.value = true;
 	}
 
-	if (props.anchorElement) props.anchorElement.style.pointerEvents = 'auto';
+	restoreAnchorPointerEvents(props.anchorElement);
 	showing.value = false;
 	emit('close');
 }
@@ -180,6 +197,7 @@ const align = () => {
 	if (content.value == null) return;
 
 	const anchorRect = props.anchorElement.getBoundingClientRect();
+	const safeAreaTop = getSafeAreaTop();
 
 	const width = content.value!.offsetWidth;
 	const height = content.value!.offsetHeight;
@@ -213,7 +231,7 @@ const align = () => {
 		}
 
 		const underSpace = ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN) - top;
-		const upperSpace = (anchorRect.top - MARGIN);
+		const upperSpace = (anchorRect.top - MARGIN - safeAreaTop);
 
 		// 画面から縦にはみ出る場合
 		if (top + height > ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN)) {
@@ -222,7 +240,7 @@ const align = () => {
 					maxHeight.value = underSpace;
 				} else {
 					maxHeight.value = upperSpace;
-					top = (upperSpace + MARGIN) - height;
+					top = anchorRect.top - height;
 				}
 			} else {
 				top = ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN) - height;
@@ -237,7 +255,7 @@ const align = () => {
 		}
 
 		const underSpace = ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN) - (top - window.scrollY);
-		const upperSpace = (anchorRect.top - MARGIN);
+		const upperSpace = (anchorRect.top - MARGIN - safeAreaTop);
 
 		// 画面から縦にはみ出る場合
 		if (top + height - window.scrollY > ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN)) {
@@ -246,7 +264,7 @@ const align = () => {
 					maxHeight.value = underSpace;
 				} else {
 					maxHeight.value = upperSpace;
-					top = window.scrollY + ((upperSpace + MARGIN) - height);
+					top = window.scrollY + anchorRect.top - height;
 				}
 			} else {
 				top = ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN) - height + window.scrollY - 1;
@@ -256,8 +274,8 @@ const align = () => {
 		}
 	}
 
-	if (top < 0) {
-		top = MARGIN;
+	if (top < safeAreaTop) {
+		top = safeAreaTop + MARGIN;
 	}
 
 	if (left < 0) {
@@ -312,9 +330,15 @@ const alignObserver = new ResizeObserver((entries, observer) => {
 });
 
 onMounted(() => {
-	watch(() => props.anchorElement, async () => {
-		if (props.anchorElement) {
-			props.anchorElement.style.pointerEvents = 'none';
+	if (type.value === 'drawer' && maxHeight.value != null) {
+		// ドロワーがステータスバー（上部セーフエリア）に潜り込まないようにする
+		maxHeight.value = Math.min(maxHeight.value, window.innerHeight - getSafeAreaTop() - MARGIN);
+	}
+
+	watch(() => props.anchorElement, async (anchorElement, oldAnchorElement) => {
+		if (oldAnchorElement !== anchorElement) restoreAnchorPointerEvents(oldAnchorElement);
+		if (anchorElement) {
+			anchorElement.style.pointerEvents = 'none';
 		}
 		fixed.value = (type.value === 'drawer') || (getFixedContainer(props.anchorElement) != null);
 
@@ -326,13 +350,14 @@ onMounted(() => {
 	watch([showing, () => props.manualShowing], ([showing, manualShowing]) => {
 		if (manualShowing === true || (manualShowing == null && showing === true)) {
 			if (modalRootEl.value != null) {
+				releaseTrap();
 				const { release } = focusTrap(modalRootEl.value, props.hasInteractionWithOtherFocusTrappedEls);
 
 				releaseFocusTrap = release;
 				modalRootEl.value.focus();
 			}
 		} else {
-			releaseFocusTrap?.();
+			releaseTrap();
 			focusParent(props.returnFocusTo ?? props.anchorElement, true, false);
 		}
 	}, { immediate: true });
@@ -344,6 +369,9 @@ onMounted(() => {
 
 onUnmounted(() => {
 	alignObserver.disconnect();
+	// 閉じるトランジションの完了前にアンマウントされても、ページ全体が inert / pointer-events: none のまま残らないようにする
+	releaseTrap();
+	restoreAnchorPointerEvents(props.anchorElement);
 });
 
 defineExpose({
@@ -457,6 +485,10 @@ defineExpose({
 }
 
 .root {
+	--MI-modalSafeAreaTop: var(--MI-safeAreaTop, env(safe-area-inset-top, 0px));
+	// getSafeAreaTop() から px 値を読み取るためのもの
+	scroll-padding-top: var(--MI-modalSafeAreaTop);
+
 	&.dialog {
 		> .content {
 			position: fixed;
@@ -465,12 +497,12 @@ defineExpose({
 			left: 0;
 			right: 0;
 			margin: auto;
-			padding: 32px;
+			padding: max(32px, var(--MI-modalSafeAreaTop)) 32px 32px 32px;
 			display: flex;
 			overflow: auto;
 
 			@media (max-width: 500px) {
-				padding: 16px;
+				padding: max(16px, var(--MI-modalSafeAreaTop)) 16px 16px 16px;
 			}
 		}
 	}

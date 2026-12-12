@@ -3835,6 +3835,8 @@ _drafts:
   cancelSchedule: "予約解除"
   scheduledPostFailed: "予約投稿に失敗しました。内容を確認して再設定してください。"
   originalScheduledAt: "元の予約日時"
+  editingSavedDraft: "保存済みの下書きを編集中です。保存するとこの下書きを更新し、投稿するとこの下書きは削除されます。"
+  detachFromDraft: "新しいノートとして編集"
 
 qr: "二次元コード"
 _qr:

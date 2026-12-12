@@ -243,7 +243,10 @@ export default function (props: MfmProps, { emit }: { emit: SetupContext<MfmEven
 						break;
 					}
 					case 'position': {
-						if (!prefer.s.advancedMfm) break;
+						if (!prefer.s.advancedMfm) {
+							style = '';
+							break;
+						}
 						const x = safeParseFloat(token.props.args.x) ?? 0;
 						const y = safeParseFloat(token.props.args.y) ?? 0;
 						style = `transform: translateX(${x}em) translateY(${y}em);`;

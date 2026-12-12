@@ -43,5 +43,7 @@ provideReactiveMetadata(pageMetadata);
 .root {
 	position: relative;
 	height: 100dvh;
+	box-sizing: border-box;
+	padding-top: var(--MI-safeAreaTop);
 }
 </style>

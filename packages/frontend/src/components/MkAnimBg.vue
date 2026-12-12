@@ -25,6 +25,14 @@ const props = withDefaults(defineProps<{
 });
 
 let handle: ReturnType<typeof window['requestAnimationFrame']> | null = null;
+let releaseGl: (() => void) | null = null;
+
+function stopRendering() {
+	if (handle != null) {
+		window.cancelAnimationFrame(handle);
+		handle = null;
+	}
+}
 
 onMounted(() => {
 	const canvas = canvasEl.value!;
@@ -41,11 +49,30 @@ onMounted(() => {
 	gl.clearColor(0.0, 0.0, 0.0, 0.0);
 	gl.clear(gl.COLOR_BUFFER_BIT);
 
+	let shaderProgram: WebGLProgram | null = null;
 	const positionBuffer = gl.createBuffer();
+
+	// GPU 側でコンテキストが破棄されたら、失われたコンテキストへの描画を続けない
+	canvas.addEventListener('webglcontextlost', stopRendering);
+
+	releaseGl = () => {
+		canvas.removeEventListener('webglcontextlost', stopRendering);
+		if (gl.isContextLost()) return;
+
+		if (shaderProgram != null) {
+			for (const shader of gl.getAttachedShaders(shaderProgram) ?? []) {
+				gl.detachShader(shaderProgram, shader);
+				gl.deleteShader(shader);
+			}
+			gl.deleteProgram(shaderProgram);
+		}
+		gl.deleteBuffer(positionBuffer);
+		gl.getExtension('WEBGL_lose_context')?.loseContext();
+	};
+
 	gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
 
-	const shaderProgram = initShaderProgram(gl, vertexShaderSource, fragmentShaderSource);
-	if (shaderProgram == null) return;
+	shaderProgram = initShaderProgram(gl, vertexShaderSource, fragmentShaderSource);
 
 	gl.useProgram(shaderProgram);
 	const u_resolution = gl.getUniformLocation(shaderProgram, 'u_resolution');
@@ -103,11 +130,9 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-	if (handle) {
-		window.cancelAnimationFrame(handle);
-	}
-
-	// TODO: WebGLリソースの解放
+	stopRendering();
+	releaseGl?.();
+	releaseGl = null;
 });
 </script>
 

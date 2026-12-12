@@ -123,6 +123,20 @@ describe.each(['directive', 'composable'] as const)('%s tooltip', (mode) => {
 		expect(vi.getTimerCount()).toBe(tooltip.idleTimerCount);
 	});
 
+	test('keeps a hover tooltip open when a container without the anchor scrolls', async () => {
+		const tooltip = await mountTooltip(mode);
+		const sibling = document.createElement('div');
+		document.body.append(sibling);
+		tooltip.enter();
+		sibling.dispatchEvent(new Event('scroll'));
+		vi.advanceTimersByTime(100);
+		expect(tooltip.showing()?.value).toBe(true);
+
+		sibling.dispatchEvent(new Event('scroll'));
+		expect(tooltip.showing()?.value).toBe(true);
+		sibling.remove();
+	});
+
 	test('only registers global listeners while active and aborts them on close and unmount', async () => {
 		const windowListeners = vi.spyOn(window, 'addEventListener');
 		const documentListeners = vi.spyOn(document, 'addEventListener');
@@ -205,13 +219,15 @@ test('the composable cleans up when its template ref disappears', async () => {
 	expect(vi.getTimerCount()).toBe(tooltip.idleTimerCount);
 });
 
-test('the composable supports touch without hover and cancels on touchcancel', async () => {
+test('the composable supports touch without hover and cancels on touchcancel once the anchor scrolled away', async () => {
 	const tooltip = await mountTooltip('composable');
 	tooltip.matches.mockReturnValue(false);
+	const rect = vi.spyOn(tooltip.anchor, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 300, 40, 20));
 	tooltip.anchor.dispatchEvent(new Event('touchstart'));
 	vi.advanceTimersByTime(100);
 	expect(tooltip.showing()?.value).toBe(true);
 
+	rect.mockReturnValue(new DOMRect(100, 200, 40, 20));
 	tooltip.anchor.dispatchEvent(new Event('touchcancel'));
 	tooltip.enter();
 	vi.advanceTimersByTime(100);

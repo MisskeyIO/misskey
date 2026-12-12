@@ -594,20 +594,44 @@ export function success(): Promise<void> {
 	});
 }
 
+// 閉じるトランジション(最大 200ms)の afterLeave が来なかった場合に後始末を強制するまでの猶予
+const WAITING_CLOSE_FALLBACK_MS = 500;
+// 同時に表示中の waiting() の数。すべて閉じるまで body の inert を維持する
+let activeWaitingCount = 0;
+
 export function waiting(options: { text?: string } = {}) {
+	activeWaitingCount++;
 	window.document.body.setAttribute('inert', 'true');
 
 	const showing = ref(true);
 	const isSuccess = ref(false);
+	let closing = false;
+	let released = false;
+	let fallbackTimer: number | null = null;
+
+	function release() {
+		if (released) return;
+		released = true;
+		if (fallbackTimer != null) window.clearTimeout(fallbackTimer);
+		activeWaitingCount--;
+		if (activeWaitingCount === 0) window.document.body.removeAttribute('inert');
+		dispose();
+	}
+
+	function close() {
+		if (closing) return;
+		closing = true;
+		showing.value = false;
+		fallbackTimer = window.setTimeout(release, WAITING_CLOSE_FALLBACK_MS);
+	}
 
 	function done(doneOptions: { success?: boolean } = {}) {
+		if (closing) return;
 		if (doneOptions.success) {
 			isSuccess.value = true;
-			window.setTimeout(() => {
-				showing.value = false;
-			}, 1000);
+			window.setTimeout(close, 1000);
 		} else {
-			showing.value = false;
+			close();
 		}
 	}
 
@@ -617,10 +641,7 @@ export function waiting(options: { text?: string } = {}) {
 		showing: showing,
 		text: options.text,
 	}, {
-		closed: () => {
-			window.document.body.removeAttribute('inert');
-			dispose();
-		},
+		closed: release,
 	});
 
 	return done;

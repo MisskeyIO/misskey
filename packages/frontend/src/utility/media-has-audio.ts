@@ -3,12 +3,52 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-export default async function hasAudio(media: HTMLMediaElement) {
-	const cloned = media.cloneNode() as HTMLMediaElement;
-	cloned.muted = (cloned as typeof cloned & Partial<HTMLVideoElement>).playsInline = true;
-	cloned.play();
-	await new Promise((resolve) => cloned.addEventListener('playing', resolve));
-	const result = !!(cloned as any).audioTracks?.length || (cloned as any).mozHasAudio || !!(cloned as any).webkitAudioDecodedByteCount;
-	cloned.remove();
-	return result;
+type AudioDetectableMedia = HTMLMediaElement & {
+	audioTracks?: ArrayLike<unknown>;
+	mozHasAudio?: boolean;
+	webkitAudioDecodedByteCount?: number;
+};
+
+function detectAudio(media: AudioDetectableMedia): boolean {
+	return !!media.audioTracks?.length || !!media.mozHasAudio || !!media.webkitAudioDecodedByteCount;
+}
+
+function release(media: HTMLMediaElement) {
+	media.pause();
+	media.removeAttribute('src');
+	media.load();
+	media.remove();
+}
+
+/**
+ * メディアに音声トラックがあるかを、ミュートした複製要素を再生して判定する。
+ * 読み込み失敗・再生拒否・中断時は判定不能として null を返す。
+ */
+export default function hasAudio(media: HTMLMediaElement, signal?: AbortSignal): Promise<boolean | null> {
+	if (signal?.aborted) return Promise.resolve(null);
+
+	const cloned = media.cloneNode() as AudioDetectableMedia;
+	cloned.muted = true;
+	if (cloned instanceof HTMLVideoElement) cloned.playsInline = true;
+
+	return new Promise((resolve) => {
+		const listeners = new AbortController();
+		let settled = false;
+
+		const finish = (result: boolean | null) => {
+			if (settled) return;
+			settled = true;
+			listeners.abort();
+			release(cloned);
+			resolve(result);
+		};
+
+		cloned.addEventListener('playing', () => finish(detectAudio(cloned)), { signal: listeners.signal });
+		cloned.addEventListener('error', () => finish(null), { signal: listeners.signal });
+		signal?.addEventListener('abort', () => finish(null), { signal: listeners.signal });
+
+		Promise.resolve()
+			.then(() => cloned.play())
+			.catch(() => finish(null));
+	});
 }

@@ -36,6 +36,8 @@ const FIRE_THRESHOLD = 200;
 const RELEASE_TRANSITION_DURATION = 200;
 const PULL_BRAKE_BASE = 1.5;
 const PULL_BRAKE_FACTOR = 170;
+// High-DPR screens can report a fractional scrollTop (e.g. 0.33) while scrolled to the very top
+const TOP_TOLERANCE = 1;
 
 const isPulling = ref(false);
 const isPulledEnough = ref(false);
@@ -78,7 +80,7 @@ function moveStartByTouch(event: TouchEvent) {
 	if (isRefreshing.value) return;
 
 	const scrollPos = scrollEl!.scrollTop;
-	if (scrollPos !== 0) {
+	if (scrollPos > TOP_TOLERANCE) {
 		unlockDownScroll();
 		return;
 	}
@@ -150,7 +152,7 @@ function onPullRelease() {
 
 function toggleScrollLockOnTouchEnd() {
 	const scrollPos = scrollEl!.scrollTop;
-	if (scrollPos === 0) {
+	if (scrollPos <= TOP_TOLERANCE) {
 		lockDownScroll();
 	} else {
 		unlockDownScroll();

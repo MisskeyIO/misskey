@@ -172,12 +172,10 @@ export class ApRequestService {
 			},
 		});
 
-		const res = await this.httpRequestService.send(url, {
-			method: req.request.method,
+		await this.httpRequestService.sendStatusOnly(url, {
 			headers: req.request.headers,
 			body,
 		});
-		discardResponseBody(res);
 	}
 
 	/**

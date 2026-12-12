@@ -2904,6 +2904,7 @@ _visibility:
 
 _postForm:
   quitInspiteOfThereAreUnuploadedFilesConfirm: "アップロードされていないファイルがありますが、破棄してフォームを閉じますか？"
+  discardDeleteAndEditWithExistingDraftConfirm: "別の書きかけがあるため、このまま閉じると編集中の内容は破棄されます。閉じますか？"
   uploaderTip: "ファイルはまだアップロードされていません。ファイルのメニューから、リネームや画像のクロップ、ウォーターマークの付与、圧縮の有無などを設定できます。ファイルはノート投稿時に自動でアップロードされます。"
   replyPlaceholder: "このノートに返信..."
   quotePlaceholder: "このノートを引用..."
@@ -3834,6 +3835,8 @@ _drafts:
   cancelSchedule: "予約解除"
   scheduledPostFailed: "予約投稿に失敗しました。内容を確認して再設定してください。"
   originalScheduledAt: "元の予約日時"
+  editingSavedDraft: "保存済みの下書きを編集中です。保存するとこの下書きを更新し、投稿するとこの下書きは削除されます。"
+  detachFromDraft: "新しいノートとして編集"
 
 qr: "二次元コード"
 _qr:

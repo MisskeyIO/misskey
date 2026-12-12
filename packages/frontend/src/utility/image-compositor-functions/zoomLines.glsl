@@ -1,5 +1,6 @@
 #version 300 es
-precision mediump float;
+// The included simplex noise permutation can overflow at mediump precision.
+precision highp float;
 
 /*
  * SPDX-FileCopyrightText: syuilo and misskey-project

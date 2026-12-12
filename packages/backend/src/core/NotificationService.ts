@@ -23,6 +23,20 @@ import { UserListService } from '@/core/UserListService.js';
 import { FilterUnionByProperty, groupedNotificationTypes, obsoleteNotificationTypes } from '@/types.js';
 import { trackPromise } from '@/misc/promise-tracker.js';
 
+/**
+ * Redis Stream ID (`<ms>-<seq>`) を数値として比較する。
+ * 文字列比較だと桁数の異なるシーケンス (例: `1-9` と `1-10`) の大小が逆転する。
+ */
+export function compareRedisStreamIds(a: string, b: string): number {
+	const [aTime, aSeq = '0'] = a.split('-');
+	const [bTime, bSeq = '0'] = b.split('-');
+	const timeDiff = BigInt(aTime) - BigInt(bTime);
+	if (timeDiff !== 0n) return timeDiff < 0n ? -1 : 1;
+	const seqDiff = BigInt(aSeq) - BigInt(bSeq);
+	if (seqDiff !== 0n) return seqDiff < 0n ? -1 : 1;
+	return 0;
+}
+
 @Injectable()
 export class NotificationService implements OnApplicationShutdown {
 	#shutdownController = new AbortController();
@@ -62,10 +76,14 @@ export class NotificationService implements OnApplicationShutdown {
 
 		if (latestNotificationId == null) return;
 
-		this.redisClient.set(`latestReadNotification:${userId}`, latestNotificationId);
+		const hasNewerNotification = latestReadNotificationId == null || compareRedisStreamIds(latestReadNotificationId, latestNotificationId) < 0;
 
-		if (force || latestReadNotificationId == null || (latestReadNotificationId < latestNotificationId)) {
-			return this.postReadAllNotifications(userId);
+		if (hasNewerNotification) {
+			await this.redisClient.set(`latestReadNotification:${userId}`, latestNotificationId);
+		}
+
+		if (force || hasNewerNotification) {
+			this.postReadAllNotifications(userId);
 		}
 	}
 
@@ -199,7 +217,7 @@ export class NotificationService implements OnApplicationShutdown {
 		const interval = notification.type === 'test' ? 0 : 2000;
 		setTimeout(interval, 'unread notification', { signal: this.#shutdownController.signal }).then(async () => {
 			const latestReadNotificationId = await this.redisClient.get(`latestReadNotification:${notifieeId}`);
-			if (latestReadNotificationId && (latestReadNotificationId >= redisId)) return;
+			if (latestReadNotificationId && compareRedisStreamIds(latestReadNotificationId, redisId) >= 0) return;
 
 			this.globalEventService.publishMainStream(notifieeId, 'unreadNotification', packed);
 			this.pushNotificationService.pushNotification(notifieeId, 'notification', packed);

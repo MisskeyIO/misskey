@@ -26,7 +26,7 @@ import { RateLimiterService } from './RateLimiterService.js';
 import { ApiLoggerService } from './ApiLoggerService.js';
 import { AuthenticateService, AuthenticationError } from './AuthenticateService.js';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import type { IEndpoint, IEndpointMeta } from './endpoints.js';
+import type { IEndpoint } from './endpoints.js';
 import type { OnApplicationShutdown } from '@nestjs/common';
 
 const accessDenied = <ConstructorParameters<typeof ApiError>[0]>{
@@ -45,6 +45,20 @@ const uploadFileSizeExceeded = <ConstructorParameters<typeof ApiError>[0]>{
 	kind: 'client',
 };
 
+const MAX_USER_IP_HISTORIES = 20_000;
+const MAX_IPS_PER_USER = 32;
+
+type ExecutableEndpoint = IEndpoint & {
+	exec: (
+		params: Record<string, unknown> | undefined,
+		user: MiLocalUser | null | undefined,
+		token: MiAccessToken | null | undefined,
+		file: AttachmentFile | null,
+		ip: FastifyRequest['ip'],
+		headers: FastifyRequest['headers'],
+	) => Promise<unknown>;
+};
+
 type PreparedFile = {
 	file: AttachmentFile;
 	size: number;
@@ -54,7 +68,7 @@ type PreparedFile = {
 export class ApiCallService implements OnApplicationShutdown {
 	private logger: Logger;
 	private userIpHistories: Map<MiUser['id'], Set<string>>;
-	private userIpHistoriesClearIntervalId: NodeJS.Timeout;
+	private userIpHistoriesClearIntervalId: NodeJS.Timeout | undefined;
 
 	constructor(
 		@Inject(DI.config)
@@ -73,7 +87,7 @@ export class ApiCallService implements OnApplicationShutdown {
 
 		this.userIpHistoriesClearIntervalId = setInterval(() => {
 			this.userIpHistories.clear();
-		}, 1000 * 60 * 60);
+		}, 1000 * 60 * 60).unref();
 	}
 
 	#sendApiError(reply: FastifyReply, err: ApiError): void {
@@ -128,7 +142,7 @@ export class ApiCallService implements OnApplicationShutdown {
 		}
 	}
 
-	#onExecError(ep: IEndpoint, data: any, err: Error, userId?: MiUser['id']): void {
+	#onExecError(ep: IEndpoint, data: unknown, err: Error, userId?: MiUser['id']): void {
 		if (err instanceof ApiError || err instanceof AuthenticationError) {
 			throw err;
 		} else if (err instanceof IdentifiableError) {
@@ -200,7 +214,7 @@ export class ApiCallService implements OnApplicationShutdown {
 
 	@bindThis
 	public handleRequest(
-		endpoint: IEndpoint & { exec: any },
+		endpoint: ExecutableEndpoint,
 		request: FastifyRequest<{ Body: Record<string, unknown> | undefined, Querystring: Record<string, unknown> }>,
 		reply: FastifyReply,
 	): Promise<void> {
@@ -239,7 +253,7 @@ export class ApiCallService implements OnApplicationShutdown {
 
 	@bindThis
 	public async handleMultipartRequest(
-		endpoint: IEndpoint & { exec: any },
+		endpoint: ExecutableEndpoint,
 		request: FastifyRequest<{ Body: Record<string, unknown>, Querystring: Record<string, unknown> }>,
 		reply: FastifyReply,
 	): Promise<void> {
@@ -278,9 +292,11 @@ export class ApiCallService implements OnApplicationShutdown {
 			}
 
 			const stats = await fs.promises.stat(path);
+			// Busboy can emit a file part without a filename.
+			const filename = multipartData.filename as string | undefined;
 			const preparedFile: PreparedFile = {
 				file: {
-					name: multipartData.filename ?? null,
+					name: filename ?? null,
 					path,
 				},
 				size: stats.size,
@@ -307,7 +323,7 @@ export class ApiCallService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	private send(reply: FastifyReply, x?: any, y?: ApiError) {
+	private send(reply: FastifyReply, x?: unknown, y?: ApiError) {
 		if (x == null) {
 			reply.code(204);
 			reply.send();
@@ -315,11 +331,11 @@ export class ApiCallService implements OnApplicationShutdown {
 			reply.code(x);
 			reply.send({
 				error: {
-					message: y!.message,
-					code: y!.code,
-					id: y!.id,
-					kind: y!.kind,
-					...(y!.info ? { info: y!.info } : {}),
+					message: y.message,
+					code: y.code,
+					id: y.id,
+					kind: y.kind,
+					...(y.info ? { info: y.info } : {}),
 				},
 			});
 		} else {
@@ -331,33 +347,41 @@ export class ApiCallService implements OnApplicationShutdown {
 	@bindThis
 	private async logIp(request: FastifyRequest, user: MiLocalUser) {
 		const meta = await this.metaService.fetch();
-		if (!meta.enableIpLogging) return;
+		if (!meta.enableIpLogging || this.userIpHistoriesClearIntervalId == null) return;
 		const ip = request.ip;
-		const ips = this.userIpHistories.get(user.id);
-		if (ips == null || !ips.has(ip)) {
-			if (ips == null) {
-				this.userIpHistories.set(user.id, new Set([ip]));
-			} else {
-				ips.add(ip);
-			}
+		let ips = this.userIpHistories.get(user.id);
+		if (ips?.has(ip)) return;
 
-			try {
-				this.userIpsRepository.createQueryBuilder().insert().values({
-					createdAt: new Date(),
-					userId: user.id,
-					ip: ip,
-				}).orIgnore(true).execute();
-			} catch {
+		if (ips == null) {
+			if (this.userIpHistories.size >= MAX_USER_IP_HISTORIES) {
+				const oldest = this.userIpHistories.keys().next();
+				if (!oldest.done) this.userIpHistories.delete(oldest.value);
 			}
+			ips = new Set();
+			this.userIpHistories.set(user.id, ips);
+		} else if (ips.size >= MAX_IPS_PER_USER) {
+			const oldest = ips.values().next();
+			if (!oldest.done) ips.delete(oldest.value);
+		}
+		ips.add(ip);
+
+		try {
+			this.userIpsRepository.createQueryBuilder().insert().values({
+				createdAt: new Date(),
+				userId: user.id,
+				ip: ip,
+			}).orIgnore(true).execute();
+		} catch {
+			// IP logging is best effort.
 		}
 	}
 
 	@bindThis
 	private async call(
-		ep: IEndpoint & { exec: any },
+		ep: ExecutableEndpoint,
 		user: MiLocalUser | null | undefined,
 		token: MiAccessToken | null | undefined,
-		data: any,
+		data: Record<string, unknown> | undefined,
 		preparedFile: PreparedFile | null | undefined,
 		request: FastifyRequest<{ Body: Record<string, unknown> | undefined, Querystring: Record<string, unknown> }>,
 	) {
@@ -383,18 +407,14 @@ export class ApiCallService implements OnApplicationShutdown {
 				limitActor = getIpHash(request.ip);
 			}
 
-			const limit = Object.assign({}, ep.meta.limit);
-
-			if (limit.key == null) {
-				(limit as any).key = ep.name;
-			}
+			const limit = { ...ep.meta.limit, key: ep.meta.limit.key ?? ep.name };
 
 			// TODO: 毎リクエスト計算するのもあれだしキャッシュしたい
 			const factor = user ? (await this.roleService.getUserPolicies(user.id)).rateLimitFactor : 1;
 
 			if (limitActor != null && factor > 0) {
 				// Rate limit
-				const rateLimit = await this.rateLimiterService.limit(limit as IEndpointMeta['limit'] & { key: NonNullable<string> }, limitActor, factor);
+				const rateLimit = await this.rateLimiterService.limit(limit, limitActor, factor);
 				if (rateLimit != null) {
 					throw new ApiError({
 						message: 'Rate limit exceeded. Please try again later.',
@@ -414,7 +434,7 @@ export class ApiCallService implements OnApplicationShutdown {
 					id: '1384574d-a912-4b81-8601-c7b1c4085df1',
 					httpStatusCode: 401,
 				});
-			} else if (user!.isSuspended) {
+			} else if (user.isSuspended) {
 				throw new ApiError({
 					message: 'Your account has been suspended.',
 					code: 'YOUR_ACCOUNT_SUSPENDED',
@@ -435,8 +455,8 @@ export class ApiCallService implements OnApplicationShutdown {
 			}
 		}
 
-		if ((ep.meta.requireModerator || ep.meta.requireAdmin) && (meta.rootUserId !== user!.id)) {
-			const myRoles = await this.roleService.getUserRoles(user!.id);
+		if (user && (ep.meta.requireModerator || ep.meta.requireAdmin) && meta.rootUserId !== user.id) {
+			const myRoles = await this.roleService.getUserRoles(user.id);
 			if (ep.meta.requireModerator && !myRoles.some(r => r.isModerator || r.isAdministrator)) {
 				throw new ApiError({
 					message: 'You are not assigned to a moderator role.',
@@ -455,16 +475,18 @@ export class ApiCallService implements OnApplicationShutdown {
 			}
 		}
 
-		if (ep.meta.requiredRolePolicy != null && (meta.rootUserId !== user!.id)) {
-			const myRoles = await this.roleService.getUserRoles(user!.id);
-			const policies = await this.roleService.getUserPolicies(user!.id);
-			if (!policies[ep.meta.requiredRolePolicy] && !myRoles.some(r => r.isAdministrator)) {
-				throw new ApiError({
-					message: 'You are not assigned to a required role.',
-					code: 'ROLE_PERMISSION_DENIED',
-					kind: 'permission',
-					id: '7f86f06f-7e15-4057-8561-f4b6d4ac755a',
-				});
+		if (ep.meta.requiredRolePolicy != null) {
+			if (user == null) throw new TypeError('Endpoint role policy requires an authenticated user');
+			if (meta.rootUserId !== user.id) {
+				const myRoles = await this.roleService.getUserRoles(user.id);
+				const policies = await this.roleService.getUserPolicies(user.id);
+				if (!policies[ep.meta.requiredRolePolicy] && !myRoles.some(r => r.isAdministrator)) {
+					throw new ApiError({
+						message: 'You are not assigned to a required role.',
+						code: 'ROLE_PERMISSION_DENIED',
+						id: '7f86f06f-7e15-4057-8561-f4b6d4ac755a',
+					});
+				}
 			}
 		}
 
@@ -479,9 +501,10 @@ export class ApiCallService implements OnApplicationShutdown {
 		}
 
 		// Cast non JSON input
-		if ((ep.meta.requireFile || request.method === 'GET') && ep.params.properties) {
-			for (const k of Object.keys(ep.params.properties)) {
-				const param = ep.params.properties![k];
+		if ((ep.meta.requireFile || request.method === 'GET') && ep.params.properties && data != null) {
+			const properties = ep.params.properties;
+			for (const k of Object.keys(properties)) {
+				const param = properties[k];
 				if (['boolean', 'number', 'integer'].includes(param.type ?? '') && typeof data[k] === 'string') {
 					try {
 						data[k] = JSON.parse(data[k]);
@@ -501,7 +524,8 @@ export class ApiCallService implements OnApplicationShutdown {
 
 		let attachmentFile: AttachmentFile | null = null;
 		if (ep.meta.requireFile && preparedFile) {
-			const policies = await this.roleService.getUserPolicies(user!.id);
+			if (user == null) throw new TypeError('File upload requires an authenticated user');
+			const policies = await this.roleService.getUserPolicies(user.id);
 			const userMaxFileSize = policies.maxFileSizeMb * 1024 * 1024;
 
 			if (preparedFile.size > userMaxFileSize) {
@@ -519,10 +543,12 @@ export class ApiCallService implements OnApplicationShutdown {
 	@bindThis
 	public dispose(): void {
 		clearInterval(this.userIpHistoriesClearIntervalId);
+		this.userIpHistoriesClearIntervalId = undefined;
+		this.userIpHistories.clear();
 	}
 
 	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
+	public onApplicationShutdown(_signal?: string): void {
 		this.dispose();
 	}
 }

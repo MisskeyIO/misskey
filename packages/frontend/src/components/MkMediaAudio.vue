@@ -132,7 +132,9 @@ const keymap = {
 		allowRepeat: true,
 		callback: () => {
 			if (hasFocus() && audioEl.value) {
-				audioEl.value.currentTime = Math.min(audioEl.value.currentTime + 5, audioEl.value.duration);
+				const time = audioEl.value.currentTime + 5;
+				// ブラウザ録音のwebm等はdurationがInfinityになるので、長さが分かる場合だけ上限を掛ける
+				audioEl.value.currentTime = durationMs.value > 0 ? Math.min(time, durationMs.value / 1000) : time;
 			}
 		},
 	},
@@ -245,11 +247,13 @@ const analyserGainNode = ref<GainNode | null>(null);
 const analyserNode = ref<AnalyserNode | null>(null);
 const rangePercent = computed({
 	get: () => {
-		return (elapsedTimeMs.value / durationMs.value) || 0;
+		return durationMs.value > 0 ? elapsedTimeMs.value / durationMs.value : 0;
 	},
 	set: (to) => {
-		if (!audioEl.value) return;
-		audioEl.value.currentTime = to * durationMs.value / 1000;
+		if (!audioEl.value || durationMs.value <= 0) return;
+		const time = to * durationMs.value / 1000;
+		if (!Number.isFinite(time)) return;
+		audioEl.value.currentTime = time;
 	},
 });
 const volume = ref(.25);
@@ -257,9 +261,14 @@ const speed = ref(1);
 const loop = ref(false); // TODO: ドライブファイルのフラグに置き換える
 const bufferedEnd = ref(0);
 const bufferedDataRatio = computed(() => {
-	if (!audioEl.value) return 0;
-	return bufferedEnd.value / audioEl.value.duration;
+	if (durationMs.value <= 0) return 0;
+	return bufferedEnd.value * 1000 / durationMs.value;
 });
+
+// メタデータ未取得時や読み込み失敗時の duration は NaN、ライブ配信では Infinity になる
+function secondsToFiniteMs(seconds: number): number {
+	return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 0;
+}
 
 // MediaControl Events
 function togglePlayPause() {
@@ -325,7 +334,7 @@ function init() {
 						bufferedEnd.value = 0;
 					}
 
-					elapsedTimeMs.value = audioEl.value.currentTime * 1000;
+					elapsedTimeMs.value = secondsToFiniteMs(audioEl.value.currentTime);
 
 					if (audioEl.value.loop !== loop.value) {
 						loop.value = audioEl.value.loop;
@@ -352,10 +361,10 @@ function init() {
 				audioVisualizer.value?.pauseAnimation();
 			});
 
-			durationMs.value = audioEl.value.duration * 1000;
+			durationMs.value = secondsToFiniteMs(audioEl.value.duration);
 			audioEl.value.addEventListener('durationchange', () => {
 				if (audioEl.value) {
-					durationMs.value = audioEl.value.duration * 1000;
+					durationMs.value = secondsToFiniteMs(audioEl.value.duration);
 				}
 			});
 			gainNode.value?.gain.setValueAtTime(volume.value, audioContext.value?.currentTime);

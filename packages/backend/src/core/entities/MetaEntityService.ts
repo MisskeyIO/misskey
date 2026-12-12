@@ -12,14 +12,23 @@ import type { AdsRepository } from '@/models/_.js';
 import { MAX_NOTE_TEXT_LENGTH } from '@/const.js';
 import { bindThis } from '@/decorators.js';
 import { SystemAccountService } from '@/core/SystemAccountService.js';
-import { UserEntityService } from '@/core/entities/UserEntityService.js';
+import { getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
+import type { MiAd } from '@/models/Ad.js';
+import type { OnApplicationShutdown } from '@nestjs/common';
+import type { Redis } from 'ioredis';
 import type { Config } from '@/config.js';
 import { DI } from '@/di-symbols.js';
 import { DEFAULT_POLICIES } from '@/core/RoleService.js';
 import { envOption } from '@/env.js';
 
+const META_CACHE_TTL = 5000;
+
 @Injectable()
-export class MetaEntityService {
+export class MetaEntityService implements OnApplicationShutdown {
+	private readonly cacheEnabled = process.env.NODE_ENV !== 'test';
+	private cached: { value: Packed<'MetaLite'>; expiresAt: number } | undefined;
+	private inFlight: Promise<Packed<'MetaLite'>> | undefined;
+
 	constructor(
 		@Inject(DI.config)
 		private config: Config,
@@ -31,27 +40,62 @@ export class MetaEntityService {
 		private adsRepository: AdsRepository,
 
 		private systemAccountService: SystemAccountService,
-		private userEntityService: UserEntityService,
-	) { }
+		@Inject(DI.redisForSub)
+		private redisForSub: Redis,
+	) {
+		if (this.cacheEnabled) {
+			getRedisPubSubMessages(this.redisForSub).on('message', this.onMessage);
+		}
+	}
 
 	@bindThis
 	public async pack(meta?: MiMeta): Promise<Packed<'MetaLite'>> {
-		let instance = meta;
-
-		if (!instance) {
-			instance = this.meta;
+		const now = new Date();
+		// Detailed callers pass an explicit instance and always read current ads.
+		if (meta || !this.cacheEnabled) {
+			return this.packLite(meta ?? this.meta, await this.fetchAds(now, now));
 		}
 
-		const ads = await this.adsRepository.createQueryBuilder('ads')
-			.where('ads.expiresAt > :now', { now: new Date() })
-			.andWhere('ads.startsAt <= :now', { now: new Date() })
+		if (this.cached && now.getTime() < this.cached.expiresAt) return this.cached.value;
+		if (this.inFlight) return this.inFlight;
+		this.cached = undefined;
+
+		const midnight = new Date(now);
+		midnight.setHours(24, 0, 0, 0);
+		let expiresAt = Math.min(now.getTime() + META_CACHE_TTL, midnight.getTime());
+		// Fetch upcoming ads too so a scheduled start can expire the response.
+		const pending = this.fetchAds(now, new Date(expiresAt)).then(ads => {
+			const activeAds = ads.filter(ad => {
+				if (ad.startsAt > now) {
+					expiresAt = Math.min(expiresAt, ad.startsAt.getTime());
+					return false;
+				}
+				expiresAt = Math.min(expiresAt, ad.expiresAt.getTime());
+				return true;
+			});
+			const value = this.packLite(this.meta, activeAds);
+			if (this.inFlight === pending) this.cached = { value, expiresAt };
+			return value;
+		}).finally(() => {
+			if (this.inFlight === pending) this.inFlight = undefined;
+		});
+		this.inFlight = pending;
+		return pending;
+	}
+
+	private fetchAds(now: Date, startsBy: Date): Promise<MiAd[]> {
+		return this.adsRepository.createQueryBuilder('ads')
+			.where('ads.expiresAt > :now', { now })
+			.andWhere('ads.startsAt <= :startsBy', { startsBy })
 			.andWhere(new Brackets(qb => {
 				// 曜日のビットフラグを確認する
-				qb.where('ads.dayOfWeek & :dayOfWeek > 0', { dayOfWeek: 1 << new Date().getDay() })
+				qb.where('ads.dayOfWeek & :dayOfWeek > 0', { dayOfWeek: 1 << now.getDay() })
 					.orWhere('ads.dayOfWeek = 0');
 			}))
 			.getMany();
+	}
 
+	private packLite(instance: MiMeta, ads: MiAd[]): Packed<'MetaLite'> {
 		// クライアントの手間を減らすためあらかじめJSONに変換しておく
 		let defaultLightTheme = null;
 		let defaultDarkTheme = null;
@@ -182,5 +226,20 @@ export class MetaEntityService {
 				miauth: true,
 			},
 		};
+	}
+
+	@bindThis
+	private onMessage(event: RedisPubSubMessage): void {
+		if (event.channel === 'internal' && event.message.type === 'metaUpdated') {
+			this.cached = undefined;
+			this.inFlight = undefined;
+		}
+	}
+
+	public onApplicationShutdown(): void {
+		if (!this.cacheEnabled) return;
+		getRedisPubSubMessages(this.redisForSub).off('message', this.onMessage);
+		this.cached = undefined;
+		this.inFlight = undefined;
 	}
 }

@@ -25,7 +25,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 	>
 		<div
 			:class="[$style.transformer, { [$style.transition]: enableTransition }]"
-			:style="{ transform: `translate(${transform.x}px, ${transform.y}px) scale(${transform.scale})` }"
+			:style="transformerStyle"
 			@transitionend.self="onTransformTransitionFinished"
 			@transitioncancel.self="onTransformTransitionFinished"
 		>
@@ -74,6 +74,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<template v-if="activated">
 						<img
 							v-if="content.type === 'image'"
+							ref="imageEl"
 							:class="$style.content"
 							:src="content.url"
 							:alt="content.file?.comment ?? undefined"
@@ -89,19 +90,23 @@ SPDX-License-Identifier: AGPL-3.0-only
 							:alt="content.file?.comment ?? undefined"
 							draggable="false"
 							:controls="prefer.s.useNativeUiForVideoAudioPlayer"
-							crossorigin="anonymous"
 							playsinline
 							@loadedmetadata="onVideoLoadedMetadata"
+							@error="onVideoError"
 							@click.stop="onVideoClick"
 						></video>
-						<div v-if="content.type === 'video' && !prefer.s.useNativeUiForVideoAudioPlayer && !isVideoPlaying" :class="$style.playIconWrapper">
+						<div v-if="content.type === 'video' && videoLoadFailed" data-testid="lightbox-video-error" :class="$style.videoError">
+							<i class="ti ti-alert-triangle"></i>
+							<span>{{ i18n.ts.somethingHappened }}</span>
+						</div>
+						<div v-else-if="content.type === 'video' && !prefer.s.useNativeUiForVideoAudioPlayer && !isVideoPlaying" :class="$style.playIconWrapper">
 							<div :class="$style.playIcon">
 								<i class="ti ti-player-play"></i>
 							</div>
 						</div>
 					</template>
 
-					<div v-if="activated && (!originalContentLoaded || (content.type === 'video' && isVideoPlaying && !isVideoActuallyPlaying))" :class="$style.loading">
+					<div v-if="activated && !videoLoadFailed && (!originalContentLoaded || (content.type === 'video' && isVideoPlaying && !isVideoActuallyPlaying))" :class="$style.loading">
 						<MkLoading/>
 					</div>
 				</template>
@@ -213,12 +218,14 @@ const emit = defineEmits<{
 
 const rootEl = useTemplateRef('rootEl');
 const mainEl = useTemplateRef('mainEl');
+const imageEl = useTemplateRef('imageEl');
 const videoEl = useTemplateRef('videoEl');
 const videoControl = useTemplateRef('videoControl');
 
 provide(DI.mkLightboxItemVideoEl, videoEl);
 
 const originalContentLoaded = ref(false);
+const videoLoadFailed = ref(false);
 const thumbnailContentLoaded = ref(false);
 const enableTransition = ref(false);
 const infoShowing = ref(false);
@@ -237,11 +244,25 @@ const videoAspectRatio = ref<number | null>(
 
 function onVideoLoadedMetadata() {
 	originalContentLoaded.value = true;
+	videoLoadFailed.value = false;
 
 	// ドライブ上のメタデータが無い場合に限り、動画自体の初期サイズから縦横比を確定させる
 	if (videoAspectRatio.value != null) return;
 	if (videoEl.value == null || videoEl.value.videoWidth === 0 || videoEl.value.videoHeight === 0) return;
 	videoAspectRatio.value = videoEl.value.videoWidth / videoEl.value.videoHeight;
+}
+
+function onVideoError() {
+	videoLoadFailed.value = true;
+}
+
+/**
+ * play()のrejectは、pause()による中断(AbortError)・自動再生ポリシー(NotAllowedError)・
+ * 読み込み失敗(NotSupportedError)で起こり得る。読み込み失敗は@errorで表示するので、ここでは握りつぶして
+ * unhandledrejectionにしない。
+ */
+function playVideo(video: HTMLVideoElement) {
+	video.play().catch(() => {});
 }
 
 const headerSize = 30;
@@ -259,12 +280,25 @@ const padding = deviceKind === 'smartphone' ? {
 	left: 30,
 };
 
+// .transformerの上余白はCSSでセーフエリア分を足すので、描画矩形の計算にも同じ値が要る。
+// var() / env() はJSから直接読めないため、解決後の計算値をpxで読み取る
+function readSafeAreaTop(): number {
+	const probe = window.document.createElement('div');
+	probe.style.paddingTop = 'var(--MI-safeAreaTop, env(safe-area-inset-top, 0px))';
+	window.document.body.appendChild(probe);
+	const value = parseFloat(window.getComputedStyle(probe).paddingTop);
+	probe.remove();
+	return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+const paddingTop = padding.top + readSafeAreaTop();
+
 // maxからはみ出す場合は縮小、maxに満たない場合は拡大する(contain)
 function calcContentRenderingSize(content: Content) {
 	if (content.width == null || content.height == null || content.width === 0 || content.height === 0) return null;
 
 	const maxWidth = window.innerWidth - padding.left - padding.right;
-	const maxHeight = window.innerHeight - padding.top - padding.bottom;
+	const maxHeight = window.innerHeight - paddingTop - padding.bottom;
 
 	const widthRatio = maxWidth / content.width;
 	const heightRatio = maxHeight / content.height;
@@ -279,7 +313,7 @@ function calcContentRenderingSize(content: Content) {
 const contentRenderingSize = calcContentRenderingSize(props.content);
 const getContentRenderingRect = () => contentRenderingSize != null ? {
 	left: (window.innerWidth - contentRenderingSize.width + padding.left - padding.right) / 2,
-	top: (window.innerHeight - contentRenderingSize.height + padding.top - padding.bottom) / 2,
+	top: (window.innerHeight - contentRenderingSize.height + paddingTop - padding.bottom) / 2,
 	width: contentRenderingSize.width,
 	height: contentRenderingSize.height,
 } : null;
@@ -322,6 +356,14 @@ function isValidRect(rect: Rect | null): rect is Rect {
 }
 
 const transform = ref({ x: 0, y: 0, scale: 1 });
+
+// 静止表示中に恒等transformを付けたままにすると不要なコンポジタレイヤーが常駐し、
+// Edgeの動画補正などで<video>が描画されなくなることがあるため、移動・拡大中とアニメーション中だけ付ける
+const transformerStyle = computed(() => {
+	const { x, y, scale } = transform.value;
+	if (x === 0 && y === 0 && scale === 1 && !enableTransition.value) return undefined;
+	return { transform: `translate(${x}px, ${y}px) scale(${scale})` };
+});
 
 // 元のimg要素の位置・サイズ(とobject-fitの設定値)を取得して、そこからneutralの位置にアニメーションするためのscaleとtranslationを計算する
 function getScaleAndTranslationForSourceElement() {
@@ -557,7 +599,10 @@ function resolveClickAction(target: EventTarget | null): 'hidden' | 'video' | nu
 function onPointerdown(ev: PointerEvent) {
 	if (mainEl.value == null) return;
 	pointerEventCache.set(ev.pointerId, ev);
-	mainEl.value.setPointerCapture(ev.pointerId);
+	// Firefox Androidでは長押しのcontextmenuがキャプチャ先に届くため、実画像を対象にする。
+	const image = imageEl.value;
+	const captureTarget = ev.pointerType === 'touch' && image != null && ev.target === image ? image : mainEl.value;
+	captureTarget.setPointerCapture(ev.pointerId);
 
 	isDragging = true;
 	isClick = true;
@@ -671,7 +716,6 @@ function onPointermove(ev: PointerEvent) {
 function onPointerup(ev: PointerEvent) {
 	if (mainEl.value == null) return;
 	pointerEventCache.delete(ev.pointerId);
-	mainEl.value.releasePointerCapture(ev.pointerId);
 	prevTwoTouchPointsDistance = 0;
 	isDragging = false;
 	if (currentPointerId === ev.pointerId) {
@@ -879,7 +923,7 @@ async function onHiddenClick() {
 			hide.value = false;
 			if (props.content.file?.isSensitive) emit('revealSensitive');
 			if (props.content.type === 'video' && videoEl.value != null) {
-				videoEl.value.play();
+				playVideo(videoEl.value);
 			}
 		}
 	}
@@ -890,7 +934,7 @@ function onVideoClick() {
 		if (videoEl.value == null) return;
 
 		if (videoEl.value.paused) {
-			videoEl.value.play();
+			playVideo(videoEl.value);
 		} else {
 			videoEl.value.pause();
 		}
@@ -932,7 +976,7 @@ function openMenu(ev: PointerEvent) {
 
 function onActive() {
 	if (videoEl.value != null) {
-		videoEl.value.play();
+		playVideo(videoEl.value);
 	}
 }
 
@@ -960,6 +1004,9 @@ defineExpose({
 </script>
 
 <style lang="scss" module>
+// viewport-fit=coverのPWA等で、上部コントロールがステータスバーの下に潜らないようにする
+$safeAreaTop: var(--MI-safeAreaTop, env(safe-area-inset-top, 0px));
+
 .root {
 	position: absolute;
 	width: 100%;
@@ -992,9 +1039,9 @@ defineExpose({
 	display: block;
 	user-select: none;
 	position: absolute;
-	top: 50%;
-	left: 50%;
-	translate: -50% -50%;
+	// translateで中央寄せすると、全画面表示時に解除が必要なうえ常時コンポジタレイヤーになるため、.contentと同じ方法で中央寄せする
+	inset: 0;
+	margin: auto;
 	width: 100%;
 	height: 100%;
 	object-fit: contain;
@@ -1005,6 +1052,24 @@ defineExpose({
 	height: auto;
 	background-color: #000;
 	aspect-ratio: v-bind("videoAspectRatio ?? 16 / 9");
+}
+
+.videoError {
+	position: absolute;
+	inset: 0;
+	z-index: 2;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	align-items: center;
+	justify-content: center;
+	color: #fff;
+	text-shadow: 0 0 4px #000;
+	pointer-events: none;
+
+	> i {
+		font-size: 2em;
+	}
 }
 
 .loading {
@@ -1023,7 +1088,7 @@ defineExpose({
 	width: 100%;
 	height: 100%;
 	box-sizing: border-box;
-	padding: v-bind("padding.top + 'px'") v-bind("padding.right + 'px'") v-bind("padding.bottom + 'px'") v-bind("padding.left + 'px'");
+	padding: calc(v-bind("padding.top + 'px'") + $safeAreaTop) v-bind("padding.right + 'px'") v-bind("padding.bottom + 'px'") v-bind("padding.left + 'px'");
 	transform-origin: left top;
 }
 
@@ -1159,12 +1224,14 @@ defineExpose({
 }
 .header {
 	position: absolute;
-	top: v-bind("-headerSize + 'px'");
+	top: calc(-1 * (v-bind("headerSize + 'px'") + $safeAreaTop));
 	left: 0;
 	right: 0;
-	height: v-bind("headerSize + 'px'");
+	height: calc(v-bind("headerSize + 'px'") + $safeAreaTop);
 	opacity: 0;
 	transition: opacity 200ms ease, top 200ms ease;
+	// 帯の空き部分のタップ・スワイプは下の.mainに通す
+	pointer-events: none;
 }
 .header.infoShowing {
 	top: 0px;
@@ -1178,8 +1245,11 @@ defineExpose({
 	max-width: calc(100% - 20px);
 	margin: auto;
 	box-sizing: border-box;
+	// 背景は画面上端まで伸ばし、ボタンだけステータスバー等の下に置く
+	padding-top: $safeAreaTop;
 	border-radius: 0 0 10px 10px;
 	font-size: 85%;
+	pointer-events: auto;
 }
 
 .titleButton {

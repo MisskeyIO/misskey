@@ -22,6 +22,7 @@ import type { MiSystemWebhook } from '@/models/SystemWebhook.js';
 import type { MiMeta } from '@/models/Meta.js';
 import { MiAvatarDecoration, MiChatMessage, MiChatRoom, MiReversiGame, MiRole, MiRoleAssignment } from '@/models/_.js';
 import type { Packed } from '@/misc/json-schema.js';
+import { getInternalPubSubChannel } from '@/misc/redis-pubsub.js';
 import { DI } from '@/di-symbols.js';
 import type { Config } from '@/config.js';
 import { bindThis } from '@/decorators.js';
@@ -357,7 +358,8 @@ export class GlobalEventService {
 			{ type: type, body: null } :
 			{ type: type, body: value };
 
-		this.redisForPub.publish(this.config.host, JSON.stringify({
+		const topic = channel === 'internal' ? getInternalPubSubChannel(this.config.host) : this.config.host;
+		this.redisForPub.publish(topic, JSON.stringify({
 			channel: channel,
 			message: message,
 		}));

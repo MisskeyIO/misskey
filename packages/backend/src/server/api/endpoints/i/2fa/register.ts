@@ -5,8 +5,8 @@
 
 import bcrypt from 'bcryptjs';
 import * as OTPAuth from 'otpauth';
-import * as QRCode from 'qrcode';
 import { Inject, Injectable } from '@nestjs/common';
+import { loadQRCode } from '@/misc/lazy-runtime-libraries.js';
 import type { UserProfilesRepository } from '@/models/_.js';
 import { Endpoint } from '@/server/api/endpoint-base.js';
 import { DI } from '@/di-symbols.js';
@@ -83,6 +83,8 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 
 				await this.userAuthService.twoFactorAuthenticate(profile, token);
 			}
+
+			const QRCode = await loadQRCode();
 
 			// Generate user's secret key
 			const secret = new OTPAuth.Secret();

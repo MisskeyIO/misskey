@@ -17,45 +17,28 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 <script lang="ts">
 import DrawBlurhash from '@/workers/draw-blurhash?worker';
-import TestWebGL2 from '@/workers/test-webgl2?worker';
-import { WorkerMultiDispatch } from '@@/js/worker-multi-dispatch.js';
+import { BLURHASH_DECODE_SIZE, BlurhashDecoder } from '@/utility/draw-blurhash.js';
 
 // テスト環境で Web Worker インスタンスは作成できない
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-expect-error
-const isTest = (import.meta.env.MODE === 'test' || window.isPlaywright);
+const isTest = import.meta.env.MODE === 'test' || ('isPlaywright' in window && window.isPlaywright === true);
 
-const canvasPromise = new Promise<WorkerMultiDispatch | HTMLCanvasElement>(resolve => {
-	if (isTest) {
-		const canvas = window.document.createElement('canvas');
-		canvas.width = 64;
-		canvas.height = 64;
-		resolve(canvas);
-		return;
-	}
+const decoder = new BlurhashDecoder(isTest ? null : () => new DrawBlurhash());
 
-	const testWorker = new TestWebGL2();
-	testWorker.addEventListener('message', event => {
-		if (event.data.result) {
-			const workers = new WorkerMultiDispatch(
-				() => new DrawBlurhash(),
-				Math.min(navigator.hardwareConcurrency - 1, 4),
-			);
-			resolve(workers);
-		} else {
-			const canvas = window.document.createElement('canvas');
-			canvas.width = 64;
-			canvas.height = 64;
-			resolve(canvas);
-		}
-		testWorker.terminate();
-	});
-});
+// 復号したピクセルを置いてから表示用キャンバスへ拡大描画するための共有キャンバス
+let decodedImageContext: CanvasRenderingContext2D | null = null;
 
+function getDecodedImageContext(): CanvasRenderingContext2D | null {
+	if (decodedImageContext != null) return decodedImageContext;
+	const canvas = window.document.createElement('canvas');
+	canvas.width = BLURHASH_DECODE_SIZE;
+	canvas.height = BLURHASH_DECODE_SIZE;
+	decodedImageContext = canvas.getContext('2d');
+	return decodedImageContext;
+}
 </script>
 
 <script lang="ts" setup>
-import { watch, ref, shallowRef, useTemplateRef, onMounted, onUnmounted } from 'vue';
+import { computed, watch, useTemplateRef, onMounted, onUnmounted } from 'vue';
 import { genId } from '@/utility/id.js';
 import { extractAvgColorFromBlurhash } from '@@/js/extract-avg-color-from-blurhash.js';
 
@@ -74,40 +57,30 @@ const props = withDefaults(defineProps<{
 });
 
 const canvas = useTemplateRef('canvas');
-const canvasWidth = ref(64);
-const canvasHeight = ref(64);
 const viewId = genId();
-const bitmapTmp = shallowRef<CanvasImageSource | undefined>();
 
-watch([() => props.width, () => props.height, canvas], () => {
+const aspectRatio = computed(() => {
 	const ratio = props.width / props.height;
-	if (ratio > 1) {
-		canvasWidth.value = Math.round(64 * ratio);
-		canvasHeight.value = 64;
-	} else {
-		canvasWidth.value = 64;
-		canvasHeight.value = Math.round(64 / ratio);
-	}
-}, {
-	immediate: true,
+	return Number.isFinite(ratio) && ratio > 0 ? ratio : 1;
 });
+const canvasWidth = computed(() => Math.round(64 * Math.max(1, aspectRatio.value)));
+const canvasHeight = computed(() => Math.round(64 * Math.max(1, 1 / aspectRatio.value)));
 
-watch(() => props.blurhash, () => {
-	draw();
-});
+watch([() => props.blurhash, () => props.onlyAvgColor, canvasWidth, canvasHeight], draw, { flush: 'post' });
 
-function drawImage(bitmap: CanvasImageSource) {
-	// canvasがない（mountedされていない）場合はTmpに保存しておく
-	if (!canvas.value) {
-		bitmapTmp.value = bitmap;
-		return;
+function drawDecoded(hash: string, pixels: Uint8ClampedArray<ArrayBuffer> | null) {
+	// 復号を待つ間に表示内容が変わっていたら古い結果は描かない
+	if (pixels == null || hash !== props.blurhash || props.onlyAvgColor) return;
+
+	try {
+		const ctx = canvas.value?.getContext('2d');
+		const decodedImage = getDecodedImageContext();
+		if (!ctx || !decodedImage) return;
+		decodedImage.putImageData(new ImageData(pixels, BLURHASH_DECODE_SIZE, BLURHASH_DECODE_SIZE), 0, 0);
+		ctx.drawImage(decodedImage.canvas, 0, 0, canvasWidth.value, canvasHeight.value);
+	} catch (error) {
+		console.error('Error occurred during drawing blurhash', error);
 	}
-
-	// canvasがあれば描画する
-	bitmapTmp.value = undefined;
-	const ctx = canvas.value.getContext('2d');
-	if (!ctx) return;
-	ctx.drawImage(bitmap, 0, 0, canvasWidth.value, canvasHeight.value);
 }
 
 function drawAvg() {
@@ -124,7 +97,7 @@ function drawAvg() {
 	ctx.fillRect(0, 0, canvasWidth.value, canvasHeight.value);
 }
 
-async function draw() {
+function draw() {
 	if (isTest && props.blurhash == null) return;
 
 	drawAvg();
@@ -133,51 +106,12 @@ async function draw() {
 
 	if (props.onlyAvgColor) return;
 
-	const work = await canvasPromise;
-	if (work instanceof WorkerMultiDispatch) {
-		work.postMessage(
-			{
-				id: viewId,
-				hash: props.blurhash,
-			},
-			undefined,
-		);
-	} else {
-		try {
-			const { render } = await import('buraha');
-			render(props.blurhash, work);
-			drawImage(work);
-		} catch (error) {
-			console.error('Error occurred during drawing blurhash', error);
-		}
-	}
+	decoder.decode(viewId, props.blurhash, drawDecoded);
 }
 
-function workerOnMessage(event: MessageEvent) {
-	if (event.data.id !== viewId) return;
-	drawImage(event.data.bitmap as ImageBitmap);
-}
-
-canvasPromise.then(work => {
-	if (work instanceof WorkerMultiDispatch) {
-		work.addListener(workerOnMessage);
-	}
-
-	draw();
-});
-
-onMounted(() => {
-	// drawImageがmountedより先に呼ばれている場合はここで描画する
-	if (bitmapTmp.value) {
-		drawImage(bitmapTmp.value);
-	}
-});
+onMounted(draw);
 
 onUnmounted(() => {
-	canvasPromise.then(work => {
-		if (work instanceof WorkerMultiDispatch) {
-			work.removeListener(workerOnMessage);
-		}
-	});
+	decoder.cancel(viewId);
 });
 </script>

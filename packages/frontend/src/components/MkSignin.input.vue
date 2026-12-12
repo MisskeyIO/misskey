@@ -32,7 +32,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 		<!-- username入力 -->
 		<form class="_gaps_s" @submit.prevent="emit('usernameSubmitted', username)">
-			<MkInput v-model="username" :placeholder="loginWithEmailAddress ? i18n.ts.emailAddress : i18n.ts.username" type="text" :pattern="loginWithEmailAddress ? '^[a-zA-Z0-9_@.]+$' : '^[a-zA-Z0-9_]+$'" :spellcheck="false" :autocomplete="loginWithEmailAddress ? 'email webauthn' : 'username webauthn'" autofocus required data-testid="signin-username">
+			<MkInput v-model="username" :placeholder="loginWithEmailAddress ? i18n.ts.emailAddress : i18n.ts.username" :type="loginWithEmailAddress ? 'email' : 'text'" :pattern="loginWithEmailAddress ? undefined : '^[a-zA-Z0-9_]+$'" :spellcheck="false" :autocomplete="loginWithEmailAddress ? 'email webauthn' : 'username webauthn'" autofocus required data-testid="signin-username">
 				<template #prefix>
 					<i v-if="loginWithEmailAddress" class="ti ti-mail"></i>
 					<span v-else>@</span>

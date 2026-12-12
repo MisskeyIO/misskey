@@ -6,20 +6,11 @@
 /// <reference lib="esnext" />
 /// <reference lib="webworker" />
 
-import { render } from 'buraha';
+import { handleBlurhashDecodeRequest } from '../utility/draw-blurhash.js';
 
-const canvas = new OffscreenCanvas(64, 64);
-
-onmessage = (event) => {
-	// console.log(event.data);
-	if (!('id' in event.data && typeof event.data.id === 'string')) {
-		return;
-	}
-	if (!('hash' in event.data && typeof event.data.hash === 'string')) {
-		return;
-	}
-
-	render(event.data.hash, canvas);
-	const bitmap = canvas.transferToImageBitmap();
-	self.postMessage({ id: event.data.id, bitmap }, [bitmap]);
+// GPU を使わずに復号し、ピクセル列の ArrayBuffer をそのまま転送する
+onmessage = (event: MessageEvent<unknown>) => {
+	const response = handleBlurhashDecodeRequest(event.data);
+	if (response == null) return;
+	self.postMessage(response, response.pixels == null ? [] : [response.pixels.buffer]);
 };

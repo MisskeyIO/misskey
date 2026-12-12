@@ -69,6 +69,11 @@ type AddFileArgs = {
 	remoteBlurhash?: string;
 	/** Mark file as sensitive */
 	sensitive?: boolean | null;
+	/**
+	 * Honor an explicit `sensitive: false` even when the uploader's profile has `alwaysMarkNsfw` (the user's own default).
+	 * Role-enforced NSFW and automatic sensitive detection still apply.
+	 */
+	ignoreAlwaysMarkNsfw?: boolean;
 	/** Extension to force */
 	ext?: string | null;
 
@@ -465,6 +470,7 @@ export class DriveService {
 		uri = null,
 		remoteBlurhash,
 		sensitive = null,
+		ignoreAlwaysMarkNsfw = false,
 		requestIp = null,
 		requestHeaders = null,
 		ext = null,
@@ -619,7 +625,7 @@ export class DriveService {
 		file.maybeSensitive = info.sensitive;
 		file.maybePorn = info.porn;
 		file.isSensitive = user
-			? this.userEntityService.isLocalUser(user) && profile!.alwaysMarkNsfw ? true :
+			? this.userEntityService.isLocalUser(user) && profile!.alwaysMarkNsfw && !ignoreAlwaysMarkNsfw ? true :
 			sensitive ?? false
 			: false;
 

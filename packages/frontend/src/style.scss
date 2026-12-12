@@ -17,6 +17,9 @@
 	--MI-minBottomSpacingMobile: calc(72px + max(12px, env(safe-area-inset-bottom, 0px)));
 	--MI-minBottomSpacing: var(--MI-minBottomSpacingMobile);
 
+	// viewport-fit=cover なので、iOS PWA 等でステータスバーに潜らないよう上端の safe-area を各 UI シェルで消費する
+	--MI-safeAreaTop: env(safe-area-inset-top, 0px);
+
 	@media (max-width: 500px) {
 		--MI-margin: var(--MI-marginHalf);
 	}
@@ -25,7 +28,7 @@
 html {
 	overflow: auto;
 	overflow-wrap: break-word;
-	font-family: 'Hiragino Maru Gothic Pro', "BIZ UDGothic", Roboto, HelveticaNeue, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+	font-family: 'Hiragino Maru Gothic Pro', "BIZ UDGothic", Roboto, HelveticaNeue, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
 	font-size: 14px;
 	line-height: 1.35;
 	text-size-adjust: 100%;
@@ -206,7 +209,9 @@ rt {
 
 ._pageContainer {
 	container-type: size;
-	contain: strict;
+	// Safari 26+ で contain: layout を含めると回転時などにレイアウト/ヒットテストがずれるため layout を除外
+	// https://bugs.webkit.org/show_bug.cgi?id=297186
+	contain: size style paint;
 	overflow: auto;
 	overscroll-behavior: contain;
 }

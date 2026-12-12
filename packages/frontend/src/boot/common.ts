@@ -39,6 +39,7 @@ import { mainRouter } from '@/router.js';
 import { createNiraxGtag } from '@/utility/create-nirax-gtag.js';
 import { getAutoPostingLang, getDefaultViewingLangs } from '@/utility/posting-language.js';
 import { initTelemetry } from '@/telemetry.js';
+import { setupIosPwaViewportFix } from '@/utility/ios-pwa-viewport-fix.js';
 
 export async function common(createVue: () => Promise<App<Element>>) {
 	console.info(`Misskey v${version}`);
@@ -317,6 +318,8 @@ export async function common(createVue: () => Promise<App<Element>>) {
 
 		window.addEventListener('pointerdown', clearSelectionOnPointerDown, { capture: true });
 	}
+
+	setupIosPwaViewportFix();
 
 	//#region Fetch user
 	if ($i && $i.token) {

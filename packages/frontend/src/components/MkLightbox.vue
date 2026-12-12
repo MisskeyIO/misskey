@@ -21,7 +21,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<div
 				ref="itemsEl"
 				:class="[$style.items, { [$style.itemsTransition]: enableSlideTransition }]"
-				:style="{ translate: `${contentsOffset}px 0` }"
+				:style="itemsStyle"
 				@transitionend.self="onSlideTransitionFinished"
 				@transitioncancel.self="onSlideTransitionFinished"
 			>
@@ -49,7 +49,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { ref, watch, nextTick, onBeforeUnmount, onMounted, useTemplateRef } from 'vue';
+import { computed, ref, watch, nextTick, onBeforeUnmount, onMounted, useTemplateRef } from 'vue';
 import XItem from './MkLightbox.item.vue';
 import type { Content } from './MkLightbox.item.vue';
 import type { Keymap } from '@/utility/hotkey.js';
@@ -107,6 +107,12 @@ const screenWidth = ref(window.innerWidth);
 const contentsOffset = ref(currentIndex.value * -window.innerWidth);
 const enableSlideTransition = ref(false);
 let currentScrollLeft = contentsOffset.value;
+
+// 1枚目を静止表示している間は移動量0のtranslateを付けず、不要なコンポジタレイヤーを作らない
+const itemsStyle = computed(() => {
+	if (contentsOffset.value === 0 && !enableSlideTransition.value) return undefined;
+	return { translate: `${contentsOffset.value}px 0` };
+});
 
 function onResize() {
 	screenWidth.value = window.innerWidth;

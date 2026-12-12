@@ -217,7 +217,7 @@ test.describe('After user setup', () => {
 		const messages: Array<{ type?: string; body?: { channel?: string; params?: { minimize?: boolean; }; }; }> = [];
 		page.on('websocket', socket => {
 			socket.on('framesent', ({ payload }) => {
-				if (typeof payload === 'string') messages.push(JSON.parse(payload));
+				if (typeof payload === 'string' && payload.startsWith('{')) messages.push(JSON.parse(payload));
 			});
 		});
 		await page.reload();

@@ -102,24 +102,43 @@ test.describe('投稿フォームの入力保持', () => {
 		await expect(page.getByTestId('post-form-text')).toHaveValue('リセットする本文');
 	});
 
-	test('明示的な下書き保存は開き直しても同じ下書きを更新する', async ({ page }) => {
+	test('下書き保存でフォームを消去し、一覧から復元して保存すると同じ下書きを更新する', async ({ page }) => {
+		const textarea = page.getByTestId('post-form-text');
+		const editingBanner = page.getByTestId('post-form-editing-server-draft');
+		async function saveDraft(endpoint: 'create' | 'update') {
+			await form(page).locator('button:has(> i.ti-dots)').click();
+			const saved = page.waitForResponse(response => new URL(response.url()).pathname === `/api/notes/drafts/${endpoint}`);
+			await page.getByRole('menuitem', { name: /下書きへ保存|Save to draft/ }).click();
+			const body = await (await saved).json();
+			await expect(textarea).toHaveValue('');
+			await expect(editingBanner).toHaveCount(0);
+			// os.apiWithDialog の完了モーダルが閉じてフォームの inert が外れるのを待つ
+			await expect.poll(() => textarea.evaluate(el => el.closest('[inert]') === null)).toBe(true);
+			return endpoint === 'create' ? body.createdDraft : body.updatedDraft;
+		}
+
 		await page.getByTestId('open-post-form').click();
-		await page.getByTestId('post-form-text').fill('サーバーへ保存する本文');
-		await form(page).locator('button:has(> i.ti-dots)').click();
-		const created = page.waitForResponse(response => new URL(response.url()).pathname === '/api/notes/drafts/create');
-		await page.getByRole('menuitem', { name: /下書きへ保存|Save to draft/ }).click();
-		const createdDraft = (await (await created).json()).createdDraft;
+		await textarea.fill('1件目の下書き');
+		const first = await saveDraft('create');
+		await textarea.fill('2件目の下書き');
+		const second = await saveDraft('create');
+		expect(second.id).not.toBe(first.id);
+
 		await closeForm(page);
 		await page.getByTestId('open-post-form').click();
-		await expect(page.getByTestId('post-form-text')).toHaveValue('サーバーへ保存する本文');
-		await page.getByTestId('post-form-text').fill('更新した本文');
-		await form(page).locator('button:has(> i.ti-dots)').click();
-		const updated = page.waitForResponse(response => new URL(response.url()).pathname === '/api/notes/drafts/update');
-		await page.getByRole('menuitem', { name: /下書きへ保存|Save to draft/ }).click();
-		expect((await (await updated).json()).updatedDraft.id).toBe(createdDraft.id);
+		await expect(textarea).toHaveValue('');
+		await form(page).locator('button:has(> i.ti-pencil-minus)').click();
+		await page.getByRole('menuitem', { name: /下書き一覧|Draft list/ }).click();
+		// 一覧は新しい順
+		await page.getByRole('button', { name: /復元|Restore/ }).last().click();
+		await expect(textarea).toHaveValue('1件目の下書き');
+		await expect(editingBanner).toBeVisible();
+		await textarea.fill('更新した本文');
+		expect((await saveDraft('update')).id).toBe(first.id);
+
 		const drafts = await api(BASE_URL, 'notes/drafts/list', { i: admin.token, scheduled: false });
 		expect(drafts.map((draft: { id: string; text: string }) => ({ id: draft.id, text: draft.text })))
-			.toEqual([{ id: createdDraft.id, text: '更新した本文' }]);
+			.toEqual([{ id: second.id, text: '2件目の下書き' }, { id: first.id, text: '更新した本文' }]);
 	});
 
 	test('同じ端末でアカウントを変えても他人の入力を復元しない', async ({ page }) => {

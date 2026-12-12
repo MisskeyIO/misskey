@@ -453,7 +453,7 @@ describe('Misskey.io feedback', () => {
 		expect(context).toMatchObject({ width, height, scale, maximumCanvasSize: 2048, timeout: 1500 });
 		expect(context.font).toEqual(ios ? false : {});
 		expect(context.features).toMatchObject({ restoreScrollPosition: true });
-		for (const tagName of ['video', 'canvas', 'iframe', 'head']) {
+		for (const tagName of ['video', 'canvas', 'iframe', 'head', 'noscript', 'template']) {
 			expect(context.filter?.(document.createElement(tagName))).toBe(false);
 		}
 		expect(context.filter?.(document.createElement('img'))).toBe(true);
@@ -1170,5 +1170,135 @@ describe('Misskey.io feedback', () => {
 		expect(seenSandbox).toBeInstanceOf(HTMLIFrameElement);
 		expect(seenSandbox?.isConnected).toBe(false);
 		expect(document.querySelectorAll('iframe')).toHaveLength(0);
+	});
+
+	test('skips in-viewport noscript and template fallbacks that would render inside the SVG capture', async () => {
+		document.body.insertAdjacentHTML('afterbegin', '<noscript><p>JavaScriptを有効にしてください</p></noscript><template><p>template</p></template>');
+		const noscript = document.querySelector('noscript')!;
+		const template = document.querySelector('template')!;
+		// Chrome keeps noscript display: inline, so the in-viewport box is not removed by the offscreen check.
+		for (const node of [noscript, template]) vi.spyOn(node, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 400, 42));
+		const canvas = document.createElement('canvas');
+		vi.spyOn(canvas, 'toDataURL').mockReturnValue('data:image/webp;base64,YWJjZA==');
+		renderCanvas.mockResolvedValueOnce(canvas);
+
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		getControl<HTMLButtonElement>(dialog, '[data-capture="viewport"]').click();
+		await vi.waitFor(() => expect(dialog.open).toBe(true));
+
+		const filter = renderCanvas.mock.calls[0][0].filter;
+		assert(filter);
+		expect(filter(noscript)).toBe(false);
+		expect(filter(template)).toBe(false);
+		expect(filter(document.createElement('div'))).toBe(true);
+	});
+
+	function decodeUtf8Base64(base64: string) {
+		return new TextDecoder().decode(Uint8Array.from(atob(base64), char => char.charCodeAt(0)));
+	}
+
+	async function submitSelectedElement(target: HTMLElement) {
+		document.body.append(target);
+		Object.defineProperty(document, 'elementsFromPoint', { configurable: true, value: () => [target] });
+		const canvas = document.createElement('canvas');
+		vi.spyOn(canvas, 'getContext').mockReturnValue({ scale: vi.fn(), fillRect: vi.fn(), strokeRect: vi.fn() } as unknown as CanvasRenderingContext2D);
+		vi.spyOn(canvas, 'toDataURL').mockReturnValue('data:image/webp;base64,YWJjZA==');
+		renderCanvas.mockResolvedValueOnce(canvas);
+		const requests = vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId: 'rep_selected' }));
+
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		dialog.querySelector('textarea')!.value = '選択箇所の報告';
+		dialog.querySelector<HTMLButtonElement>('[data-capture="element"]')!.click();
+		point(target, 'click', 'mouse');
+		await vi.waitFor(() => expect(dialog.open).toBe(true));
+		submit(dialog);
+		await vi.waitFor(() => expect(alert).toHaveBeenCalledOnce());
+		return String(requests.mock.lastCall?.[1]?.body);
+	}
+
+	test('sends the selected DOM snippet only as redacted UTF-8 Base64 so raw HTML never reaches the WAF', async () => {
+		const target = document.createElement('div');
+		target.dataset.testid = 'drive-file';
+		target.innerHTML = `
+			<img src="https://media.example/x.webp?token=${account.token}" class="thumb" loading="eager" draggable="false" tabindex="-1" style="-webkit-user-drag: none;">
+			<input type="password" name="password" value="hunter2-password-value">
+			<span>写真 😀 token=${account.token}</span>
+		`;
+
+		const body = await submitSelectedElement(target);
+		expect(body).not.toContain('<img');
+		expect(body).not.toContain('\\u003cimg');
+		expect(body).not.toContain('"domSnippet"');
+		expect(body).not.toContain(account.token);
+		expect(body).not.toContain('hunter2-password-value');
+
+		const selected = JSON.parse(body).diagnostics.selectedElement;
+		expect(selected).not.toHaveProperty('domSnippet');
+		expect(selected).toMatchObject({ selector: '[data-testid="drive-file"]', tagName: 'div' });
+		expect(selected.domSnippetBase64).toMatch(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/);
+		const snippet = decodeUtf8Base64(selected.domSnippetBase64);
+		expect(snippet).toContain('<img src="https://media.example/x.webp?token=[REDACTED_SECRET]" class="thumb" loading="eager"');
+		expect(snippet).toContain('写真 😀 token=[REDACTED_SECRET]');
+		expect(snippet).toContain('<input type="password" name="password">');
+		expect(snippet).not.toContain(account.token);
+		expect(snippet).not.toContain('hunter2-password-value');
+	});
+
+	test.each([
+		{ name: 'a surrogate pair at the cut', fill: (room: number) => 'x'.repeat(room - 1) + '😀'.repeat(10), expected: (room: number) => 'x'.repeat(room - 1) },
+		{ name: 'three-byte characters', fill: (room: number) => 'あ'.repeat(room + 100), expected: (room: number) => 'あ'.repeat(room) },
+	])('truncates the DOM snippet to 8,192 code units before encoding with $name', async ({ fill, expected }) => {
+		const target = document.createElement('div');
+		target.dataset.testid = 'long';
+		const prefix = target.outerHTML.indexOf('</div>');
+		const room = 8192 - prefix;
+		target.textContent = fill(room);
+
+		const body = await submitSelectedElement(target);
+		const { domSnippetBase64 } = JSON.parse(body).diagnostics.selectedElement;
+		expect(domSnippetBase64.length).toBeLessThanOrEqual(32768);
+		expect(domSnippetBase64).not.toMatch(/\s/);
+		const snippet = decodeUtf8Base64(domSnippetBase64);
+		expect(snippet).toBe(`<div data-testid="long">${expected(room)}`);
+		expect(snippet).not.toContain('�');
+	});
+
+	test('keeps the draft open when the image picker is dismissed and still closes on the dialog cancel', () => {
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		const textarea = getControl<HTMLTextAreaElement>(dialog, 'textarea');
+		textarea.value = 'draft message';
+		const fileInput = getControl<HTMLInputElement>(dialog, 'input[type="file"]');
+
+		const pickerCancel = new Event('cancel', { bubbles: true, cancelable: true });
+		fileInput.dispatchEvent(pickerCancel);
+		expect(pickerCancel.defaultPrevented).toBe(false);
+		expect(dialog.open).toBe(true);
+		expect(dialog.isConnected).toBe(true);
+		expect(textarea.value).toBe('draft message');
+
+		dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+		expect(dialog.open).toBe(false);
+		expect(dialog.isConnected).toBe(false);
+	});
+
+	test('keeps the fallback completion dialog open for a bubbling cancel from its contents', async () => {
+		alert.mockRejectedValueOnce(new Error('Could not open alert'));
+		vi.spyOn(window, 'fetch').mockResolvedValue(Response.json({ reportId: 'rep_completion_cancel' }));
+		openIoFeedbackModal();
+		const dialog = getDialog();
+		dialog.querySelector('textarea')!.value = '完了ダイアログ';
+		submit(dialog);
+		await vi.waitFor(() => expect(document.querySelector('[aria-labelledby="io-feedback-completion-title"]')).not.toBeNull());
+		const completion = getDialog();
+
+		completion.querySelector('button')!.dispatchEvent(new Event('cancel', { bubbles: true, cancelable: true }));
+		expect(completion.open).toBe(true);
+		expect(completion.isConnected).toBe(true);
+
+		completion.dispatchEvent(new Event('cancel', { cancelable: true }));
+		expect(completion.isConnected).toBe(false);
 	});
 });

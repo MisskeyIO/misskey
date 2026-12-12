@@ -112,8 +112,8 @@ test.describe('投稿フォームの入力保持', () => {
 			const body = await (await saved).json();
 			await expect(textarea).toHaveValue('');
 			await expect(editingBanner).toHaveCount(0);
-			// os.apiWithDialog の完了モーダルが閉じて inert が外れるのを待つ
-			await expect(page.locator('[inert]')).toHaveCount(0);
+			// os.apiWithDialog の完了モーダルが閉じてフォームの inert が外れるのを待つ
+			await expect.poll(() => textarea.evaluate(el => el.closest('[inert]') === null)).toBe(true);
 			return endpoint === 'create' ? body.createdDraft : body.updatedDraft;
 		}
 

@@ -33,7 +33,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 					<span :class="$style.headerRightButtonText">{{ targetChannel.name }}</span>
 				</button>
 			</template>
-			<button v-if="visibility !== 'specified'" v-tooltip="i18n.ts._visibility.disableFederation" class="_button" :class="[$style.headerRightItem, { [$style.danger]: localOnly }]" :disabled="targetChannel != null || isPrivateDimension" @click="toggleLocalOnly">
+			<button v-if="visibility !== 'specified'" v-tooltip="i18n.ts._visibility.disableFederation" class="_button" :class="[$style.headerRightItem, { [$style.danger]: localOnly }]" :disabled="isForcedLocalOnly" @click="toggleLocalOnly">
 				<span v-if="!localOnly"><i class="ti ti-rocket"></i></span>
 				<span v-else><i class="ti ti-rocket-off"></i></span>
 			</button>
@@ -54,6 +54,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 	</header>
 	<MkInfo v-if="isPrivateDimension" warn style="margin-top: 8px;">
 		<Mfm :text="i18n.tsx._postForm.dimensionPrivateNotice({ dimension })"/>
+	</MkInfo>
+	<MkInfo v-if="serverDraftId != null" :class="$style.editingServerDraft" data-testid="post-form-editing-server-draft">
+		{{ i18n.ts._drafts.editingSavedDraft }} - <button class="_textButton" data-testid="post-form-detach-server-draft" @click="detachServerDraft">{{ i18n.ts._drafts.detachFromDraft }}</button>
 	</MkInfo>
 	<MkNoteSimple v-if="replyTargetNote" :class="$style.targetNote" :note="replyTargetNote"/>
 	<MkNoteSimple v-if="renoteTargetNote" :class="$style.targetNote" :note="renoteTargetNote"/>
@@ -91,7 +94,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<textarea ref="textareaEl" v-model="text" :class="[$style.text]" :disabled="posting || posted" :readonly="textAreaReadOnly" :placeholder="placeholder" data-testid="post-form-text" @keydown="onKeydown" @keyup="onKeyup" @paste="onPaste" @compositionupdate="onCompositionUpdate" @compositionend="onCompositionEnd"></textarea>
 		<div v-if="maxTextLength - textLength < 100" :class="['_acrylic', $style.textCount, { [$style.textOver]: textLength > maxTextLength }]">{{ maxTextLength - textLength }}</div>
 	</div>
-	<input v-show="withHashtags" ref="hashtagsInputEl" v-model="hashtags" class="mk-input-text" :class="$style.hashtags" :placeholder="i18n.ts.hashtags" list="hashtags">
+	<input v-show="withHashtags" ref="hashtagsInputEl" v-model="hashtags" class="mk-input-text" :class="$style.hashtags" :placeholder="i18n.ts.hashtags" list="hashtags" @compositionupdate="onHashtagsCompositionUpdate" @compositionend="onHashtagsCompositionEnd">
 	<MkInfo v-if="(files.length > 0 || uploader.items.value.length > 0) && instance.tosUrl" warn style="margin-top: 8px;" :rounded="false">
 		<Mfm :text="i18n.tsx._postForm.tosAndGuidelinesInfo({ tosUrl: instance.tosUrl })"/>
 	</MkInfo>
@@ -166,7 +169,10 @@ import { claimAchievement } from '@/utility/achievements.js';
 import { mfmFunctionPicker } from '@/utility/mfm-function-picker.js';
 import { langmap } from '@/utility/langmap.js';
 import type { PostingLanguage } from '@/utility/langmap.js';
-import { selectDimension } from '@/utility/dimension.js';
+import { isDimensionEnabled, selectDimension } from '@/utility/dimension.js';
+import { appendHashtagsToText } from '@/utility/post-form-hashtags.js';
+import { clampVisibility, isAnyTargetLocalOnly, narrowestTargetVisibility } from '@/utility/post-form-constraints.js';
+import type { NoteVisibility } from '@/utility/post-form-constraints.js';
 import { selectPostingLanguage } from '@/utility/posting-language.js';
 import { prefer } from '@/preferences.js';
 import { getPluginHandlers } from '@/plugin.js';
@@ -225,7 +231,8 @@ watch(showAddMfmFunction, () => prefer.commit('enableQuickAddMfmFunction', showA
 const cw = ref<string | null>(props.initialCw ?? null);
 const localOnly = ref(props.initialLocalOnly ?? (prefer.s.rememberNoteVisibility ? store.s.localOnly : prefer.s.defaultNoteLocalOnly));
 const dimension = ref<number>(props.initialDimension ?? store.r.tl.value?.dimensionBySrc?.[store.r.tl.value.src] ?? prefer.s.dimension);
-const isPrivateDimension = computed(() => dimension.value >= 1000);
+// 次元が1つしかないサーバーでは次元を選べず、非公開次元にもならない
+const isPrivateDimension = computed(() => isDimensionEnabled.value && dimension.value >= 1000);
 const postingLang = ref<PostingLanguage | null>(null);
 const visibility = ref(props.initialVisibility ?? (prefer.s.rememberNoteVisibility ? store.s.visibility : prefer.s.defaultNoteVisibility));
 const visibleUsers = ref<Misskey.entities.UserDetailed[]>([]);
@@ -249,12 +256,23 @@ const quoteId = ref<string | null>(null);
 const hasNotSpecifiedMentions = ref(false);
 const recentHashtags = computed<string[]>(() => props.mock ? [] : JSON.parse(miLocalStorage.getItem('hashtags') ?? '[]'));
 const imeText = ref('');
+const hashtagsImeText = ref('');
 const showingOptions = ref(false);
 const textAreaReadOnly = ref(false);
 const justEndedComposition = ref(false);
 const renoteTargetNote: ShallowRef<PostFormProps['renote'] | null> = shallowRef(props.renote ?? null);
 const replyTargetNote: ShallowRef<PostFormProps['reply'] | null> = shallowRef(props.reply ?? null);
 const targetChannel = shallowRef(props.channel ?? null);
+
+// 返信先・引用元より広い公開範囲や連合ありで投稿しても、サーバーが黙って狭めるのでフォームでも選ばせない
+const minTargetVisibility = computed<NoteVisibility>(() =>
+	targetChannel.value != null ? 'public' : narrowestTargetVisibility([replyTargetNote.value, renoteTargetNote.value]),
+);
+const isForcedLocalOnly = computed(() =>
+	targetChannel.value != null
+	|| isPrivateDimension.value
+	|| isAnyTargetLocalOnly([replyTargetNote.value, renoteTargetNote.value]),
+);
 
 const serverDraftId = ref<string | null>(null);
 const draftProcessing = ref(false);
@@ -312,8 +330,18 @@ const submitIcon = computed((): string => {
 	return posted.value ? 'ti ti-check' : scheduledAt.value != null ? 'ti ti-calendar-time' : replyTargetNote.value ? 'ti ti-arrow-back-up' : renoteTargetNote.value ? 'ti ti-quote' : 'ti ti-send';
 });
 
-const textLength = computed((): number => {
+const initialHashtags = props.initialHashtags;
+const withHashtags = initialHashtags == null ? store.model('postFormWithHashtags') : ref(true);
+const hashtags = initialHashtags == null ? store.model('postFormHashtags') : ref(initialHashtags);
+
+// 本文欄に何か書かれているか
+const rawTextLength = computed((): number => {
 	return (text.value + imeText.value).length;
+});
+
+// 送信時にハッシュタグ欄を結合した本文の長さ。上限はこちらで判定する
+const textLength = computed((): number => {
+	return appendHashtagsToText(text.value + imeText.value, hashtags.value + hashtagsImeText.value, withHashtags.value).length;
 });
 
 const maxTextLength = computed((): number => {
@@ -335,7 +363,7 @@ const canPost = computed((): boolean => {
 		&& !uploader.uploading.value
 		&& (uploader.items.value.length === 0 || uploader.readyForUpload.value)
 		&& (
-			1 <= textLength.value ||
+			1 <= rawTextLength.value ||
 			1 <= files.value.length ||
 			1 <= uploader.items.value.length ||
 			poll.value != null ||
@@ -358,19 +386,16 @@ const canPost = computed((): boolean => {
 
 // cannot save pure renote as draft
 const canSaveAsServerDraft = computed((): boolean => {
-	return canPost.value && (textLength.value > 0 || files.value.length > 0 || uploader.items.value.length > 0 || poll.value != null);
+	return canPost.value && (rawTextLength.value > 0 || files.value.length > 0 || uploader.items.value.length > 0 || poll.value != null);
 });
-
-const initialHashtags = props.initialHashtags;
-const withHashtags = initialHashtags == null ? store.model('postFormWithHashtags') : ref(true);
-const hashtags = initialHashtags == null ? store.model('postFormHashtags') : ref(initialHashtags);
 
 watch(text, () => {
 	checkMissingMention();
 }, { immediate: true });
 
-watch([isPrivateDimension, localOnly], ([privateDimension, localOnlyValue]) => {
-	if (privateDimension && !localOnlyValue) {
+// 既定値の保存（store.set）はしない
+watch([isForcedLocalOnly, localOnly], ([forced, localOnlyValue]) => {
+	if (forced && !localOnlyValue) {
 		localOnly.value = true;
 	}
 }, { immediate: true });
@@ -431,28 +456,33 @@ if (targetChannel.value) {
 	localOnly.value = true; // TODO: チャンネルが連合するようになった折には消す
 }
 
-// 公開以外へのリプライ時は元の公開範囲を引き継ぐ
-if (replyTargetNote.value && ['home', 'followers', 'specified'].includes(replyTargetNote.value.visibility)) {
-	if (replyTargetNote.value.visibility === 'home' && visibility.value === 'followers') {
-		visibility.value = 'followers';
-	} else if (['home', 'followers'].includes(replyTargetNote.value.visibility) && visibility.value === 'specified') {
-		visibility.value = 'specified';
-	} else {
-		visibility.value = replyTargetNote.value.visibility;
-	}
+// 公開以外へのリプライ・引用時は元の公開範囲以下に狭める。消去や下書きの復元後も保つ。既定値の保存（store.set）はしない
+watch([minTargetVisibility, visibility], ([min, current]) => {
+	const clamped = clampVisibility(current, min);
+	if (clamped !== current) visibility.value = clamped;
+}, { immediate: true });
 
+// 返信先の宛先は消去後にも戻すので、取得した分を控えておく
+const replyRecipients: Misskey.entities.UserDetailed[] = [];
+
+function pushReplyRecipient(user: Misskey.entities.UserDetailed) {
+	replyRecipients.push(user);
+	pushVisibleUser(user);
+}
+
+if (replyTargetNote.value && replyTargetNote.value.visibility !== 'public') {
 	if (visibility.value === 'specified') {
 		if (replyTargetNote.value.visibleUserIds) {
 			misskeyApi('users/show', {
 				userIds: replyTargetNote.value.visibleUserIds.filter(uid => uid !== $i.id && uid !== replyTargetNote.value?.userId),
 			}).then(users => {
-				users.forEach(u => pushVisibleUser(u));
+				users.forEach(u => pushReplyRecipient(u));
 			});
 		}
 
 		if (replyTargetNote.value.userId !== $i.id) {
 			misskeyApi('users/show', { userId: replyTargetNote.value.userId }).then(user => {
-				pushVisibleUser(user);
+				pushReplyRecipient(user);
 			});
 		}
 	}
@@ -562,7 +592,7 @@ async function setVisibility() {
 		currentVisibility: visibility.value,
 		isSilenced: $i.isSilenced,
 		anchorElement: visibilityButton.value ?? undefined,
-		...(replyTargetNote.value ? { isReplyVisibilitySpecified: replyTargetNote.value.visibility === 'specified' } : {}),
+		minVisibility: minTargetVisibility.value,
 	}, {
 		changeVisibility: v => {
 			visibility.value = v;
@@ -579,7 +609,7 @@ async function toggleLocalOnly() {
 		localOnly.value = true; // TODO: チャンネルが連合するようになった折には消す
 		return;
 	}
-	if (isPrivateDimension.value) return;
+	if (isForcedLocalOnly.value) return;
 
 	const neverShowInfo = props.mock || miLocalStorage.getItem('neverShowLocalOnlyInfo') === 'true';
 
@@ -686,11 +716,11 @@ function showOtherSettings() {
 		props: {
 			textLength: textLength,
 		},
-	}, { type: 'divider' }, {
+	}, { type: 'divider' }, ...(isDimensionEnabled.value ? [{
 		icon: 'ti ti-cube',
 		text: i18n.tsx.dimensionWithNumber({ dimension: dimension.value }),
 		action: pickDimension,
-	}, {
+	}] : []), {
 		icon: 'ti ti-language',
 		text: i18n.ts.postingLanguage,
 		caption: postingLangCaption,
@@ -713,7 +743,8 @@ function showOtherSettings() {
 					text: i18n.ts._drafts.cannotCreateDraft,
 				});
 			}
-			saveServerDraft();
+			// 失敗はダイアログで知らせ済み
+			saveServerDraft().catch((err: unknown) => console.error(err));
 		},
 	}, ...($i.policies.canScheduleNote && $i.policies.scheduleNoteLimit > 0 ? [{
 		icon: 'ti ti-calendar-time',
@@ -773,13 +804,22 @@ function clear({ preserveHashtags = false } = {}) {
 	text.value = '';
 	useCw.value = false;
 	cw.value = null;
-	visibility.value = prefer.s.rememberNoteVisibility ? store.s.visibility : prefer.s.defaultNoteVisibility;
+	// 下書きの復元で差し替わっていても、フォームを開いたときの投稿先に戻す
+	renoteTargetNote.value = props.renote ?? null;
+	replyTargetNote.value = props.reply ?? null;
+	targetChannel.value = props.channel ?? null;
+	visibility.value = props.specified != null
+		? 'specified'
+		: (prefer.s.rememberNoteVisibility ? store.s.visibility : prefer.s.defaultNoteVisibility);
 	localOnly.value = prefer.s.rememberNoteVisibility ? store.s.localOnly : prefer.s.defaultNoteLocalOnly;
 	postingLang.value = null;
 	dimension.value = props.initialDimension ?? store.r.tl.value?.dimensionBySrc?.[store.r.tl.value.src] ?? prefer.s.dimension;
 	files.value = [];
 	poll.value = null;
-	visibleUsers.value = [];
+	visibleUsers.value = [...replyRecipients];
+	if (props.specified != null) {
+		pushVisibleUser(props.specified);
+	}
 	if (!preserveHashtags) {
 		hashtags.value = '';
 		withHashtags.value = false;
@@ -813,6 +853,14 @@ function onCompositionUpdate(ev: CompositionEvent) {
 function onCompositionEnd(ev: CompositionEvent) {
 	imeText.value = '';
 	justEndedComposition.value = true;
+}
+
+function onHashtagsCompositionUpdate(ev: CompositionEvent) {
+	hashtagsImeText.value = ev.data;
+}
+
+function onHashtagsCompositionEnd() {
+	hashtagsImeText.value = '';
 }
 
 const pastedFileName = 'yyyy-MM-dd HH-mm-ss [{{number}}]';
@@ -966,21 +1014,48 @@ async function saveServerDraft(options: {
 			noExtractEmojis: noExtractEmojis.value,
 		};
 
-		const submittedFormState = props.initialNote && retainFormState ? snapshotServerDraftFormState() : null;
+		const submittedFormState = snapshotServerDraftFormState();
 		if (serverDraftId.value == null) {
 			const result = await os.apiWithDialog('notes/drafts/create', data);
 			serverDraftId.value = result.createdDraft.id;
 		} else {
-			const result = await os.apiWithDialog('notes/drafts/update', {
-				...data,
-				draftId: serverDraftId.value,
-			});
-			serverDraftId.value = result.updatedDraft.id;
+			serverDraftId.value = await updateServerDraft(serverDraftId.value, data);
 		}
 		lastServerSavedFormState = submittedFormState;
+
+		// 予約投稿は呼び出し元が消去する
+		if (options.isActuallyScheduled) return;
+
+		// 保存した下書きとの紐付けを残すと、次に書いた内容で上書きしたり、投稿時に削除したりしてしまう
+		if (snapshotServerDraftFormState() === submittedFormState) {
+			clear({ preserveHashtags: true });
+		} else {
+			// 保存中に書き足した内容は残す
+			serverDraftId.value = null;
+		}
 	} finally {
 		draftProcessing.value = false;
 	}
+}
+
+function isNoSuchNoteDraftError(err: unknown): boolean {
+	return typeof err === 'object' && err != null && 'id' in err && err.id === '49cd6b9d-848e-41ee-b0b9-adaca711a6b1';
+}
+
+// 別の画面や端末で削除済みの下書きなら、新しい下書きとして保存する
+async function updateServerDraft(draftId: string, data: Omit<Misskey.Endpoints['notes/drafts/update']['req'], 'draftId'>): Promise<string> {
+	let endpoint: 'notes/drafts/update' | 'notes/drafts/create' = 'notes/drafts/update';
+	const saving = misskeyApi('notes/drafts/update', { ...data, draftId }).then(result => result.updatedDraft.id, async (err: unknown) => {
+		if (!isNoSuchNoteDraftError(err)) throw err;
+		endpoint = 'notes/drafts/create';
+		const result = await misskeyApi('notes/drafts/create', data);
+		return result.createdDraft.id;
+	});
+	return os.promiseDialog(saving, null, err => os.apiErrorHandler(err, endpoint));
+}
+
+function detachServerDraft() {
+	serverDraftId.value = null;
 }
 
 function isAnnoying(text: string): boolean {
@@ -1067,8 +1142,9 @@ async function post(ev?: PointerEvent) {
 		}
 	}
 
+	const textWithHashtags = appendHashtagsToText(text.value, hashtags.value, withHashtags.value);
 	let postData = {
-		text: text.value === '' ? null : text.value,
+		text: textWithHashtags === '' ? null : textWithHashtags,
 		// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
 		fileIds: files.value.length > 0 ? files.value.filter(f => f?.id).map(f => f.id) : undefined,
 		replyId: replyTargetNote.value ? replyTargetNote.value.id : undefined,
@@ -1087,21 +1163,6 @@ async function post(ev?: PointerEvent) {
 		noExtractEmojis: noExtractEmojis.value,
 		noCreatedNote: true,
 	};
-
-	if (withHashtags.value && hashtags.value && hashtags.value.trim() !== '') {
-		const hashtags_ = hashtags.value.trim().split(' ').map(x => x.startsWith('#') ? x : '#' + x).join(' ');
-		if (!postData.text) {
-			postData.text = hashtags_;
-		} else {
-			const postTextLines = postData.text.split('\n');
-			if (postTextLines[postTextLines.length - 1].trim() === '') {
-				postTextLines[postTextLines.length - 1] += hashtags_;
-			} else {
-				postTextLines[postTextLines.length - 1] += ' ' + hashtags_;
-			}
-			postData.text = postTextLines.join('\n');
-		}
-	}
 
 	// plugin
 	const notePostInterruptors = getPluginHandlers('note_post_interruptor');
@@ -1525,6 +1586,10 @@ function showDraftMenu(ev: MouseEvent) {
 			restore: async (draft: Misskey.entities.NoteDraft) => {
 				await restoreServerDraft(draft);
 			},
+			deleted: (draftId: string) => {
+				// 削除した下書きを更新しようとして保存できなくなるのを防ぐ
+				if (serverDraftId.value === draftId) serverDraftId.value = null;
+			},
 			cancel: () => {
 
 			},
@@ -1922,6 +1987,10 @@ html[data-color-scheme=light] .preview {
 }
 
 .scheduledAt {
+	margin: 0 20px 16px 20px;
+}
+
+.editingServerDraft {
 	margin: 0 20px 16px 20px;
 }
 

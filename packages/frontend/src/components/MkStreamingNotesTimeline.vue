@@ -80,7 +80,7 @@ import { DI } from '@/di.js';
 import { useGlobalEvent } from '@/events.js';
 import { isSeparatorNeeded, getSeparatorInfo } from '@/utility/timeline-date-separate.js';
 import { retryWithFibonacciBackoff } from '@/utility/retry.js';
-import { Paginator } from '@/utility/paginator.js';
+import { Paginator, SECOND_FETCH_LIMIT } from '@/utility/paginator.js';
 
 const props = withDefaults(defineProps<{
 	src: BasicTimelineType | 'mentions' | 'directs' | 'list' | 'antenna' | 'channel' | 'role';
@@ -226,12 +226,15 @@ onMounted(() => {
 	}
 });
 
+// High-DPR screens can report a fractional scrollTop (e.g. 0.33) while scrolled to the very top
+const TOP_TOLERANCE_PX = 1;
+
 function isTop() {
 	if (scrollContainer == null) return true;
 	if (rootEl.value == null) return true;
 	const scrollTop = scrollContainer.scrollTop;
 	const tlTop = rootEl.value.offsetTop - scrollContainer.offsetTop;
-	return scrollTop <= tlTop;
+	return scrollTop <= tlTop + TOP_TOLERANCE_PX;
 }
 
 let scrollContainer: HTMLElement | null = null;
@@ -259,16 +262,29 @@ onUnmounted(() => {
 
 const visibility = useDocumentVisibility();
 let isPausingUpdate = false;
+let hiddenAt: number | null = null;
+
+// After this long in the background the page may have been frozen and missed notes even though the socket survived
+const CATCH_UP_AFTER_HIDDEN_MS = 1000 * 30;
 
 watch(visibility, () => {
 	if (visibility.value === 'hidden') {
 		isPausingUpdate = true;
+		hiddenAt = Date.now();
+		markCatchUpStart();
 	} else { // 'visible'
 		isPausingUpdate = false;
+		const hiddenFor = hiddenAt == null ? 0 : Date.now() - hiddenAt;
+		hiddenAt = null;
 		if (isTop()) {
 			releaseQueue();
 		}
-		void loadUnloadedNotes();
+		if (catchUpRequested || catchUpFailed || hiddenFor >= CATCH_UP_AFTER_HIDDEN_MS) {
+			requestCatchUp();
+		} else {
+			forgetCatchUpStart();
+			void loadUnloadedNotes();
+		}
 	}
 });
 
@@ -321,7 +337,7 @@ function insertResolvedNote(note: TimelineItem, toQueue = !isTop() || isPausingU
 	if (toQueue) {
 		paginator.enqueue(note);
 	} else {
-		paginator.prepend(note);
+		paginator.insertById(note);
 	}
 }
 
@@ -383,7 +399,19 @@ async function prepend(data: StreamNote) {
 	}
 }
 
+// init()/reload() replaces the list, so notes inserted while it runs would be lost or duplicated
+function waitForReload(): Promise<void> {
+	if (!paginator.fetching.value) return Promise.resolve();
+	return new Promise(resolve => {
+		const stop = watch(paginator.fetching, () => {
+			stop();
+			resolve();
+		});
+	});
+}
+
 async function loadUnloadedNotes() {
+	await waitForReload();
 	if (window.document.hidden || notVisibleNoteData.length === 0) return;
 
 	const items = notVisibleNoteData.splice(0);
@@ -413,6 +441,121 @@ async function loadUnloadedNotes() {
 }
 
 const stream = useStream();
+
+// Notes posted while the socket was down never arrive through it, so fetch them over HTTP.
+// Requests made during a running catch-up run it once more afterwards, because the running one may have
+// started before the channels were subscribed again. While hidden the request waits for the page to be visible.
+let catchUpRunning = false;
+let catchUpRequested = false;
+let catchUpFailed = false;
+// The newest note known before notes could go missing. Live notes can be listed before the missing ones
+// are fetched, so the newest listed note is not a safe starting point.
+let catchUpSinceId: string | null = null;
+let streamWasDisconnected = false;
+
+const CATCH_UP_RETRY = { maxAttempts: 4, initialDelayMs: 1000 };
+
+function markCatchUpStart() {
+	catchUpSinceId ??= paginator.getNewestId() ?? null;
+}
+
+function forgetCatchUpStart() {
+	if (streamWasDisconnected || catchUpRunning || catchUpRequested || catchUpFailed) return;
+	catchUpSinceId = null;
+}
+
+// A reload fetches the newest notes, so nothing before it is left to catch up
+watch(paginator.fetching, (fetching) => {
+	if (!fetching) return;
+	catchUpSinceId = null;
+	catchUpFailed = false;
+}, { flush: 'sync' });
+
+function requestCatchUp() {
+	catchUpRequested = true;
+	if (catchUpRunning || window.document.hidden) return;
+	catchUpRunning = true;
+	void (async () => {
+		try {
+			while (catchUpRequested) {
+				catchUpRequested = false;
+				try {
+					await retryWithFibonacciBackoff(catchUpOnce, CATCH_UP_RETRY);
+					catchUpFailed = false;
+				} catch (error) {
+					console.error('タイムラインの追いつき取得に失敗しました', error);
+					// catchUpSinceId is kept, so the next reconnect or return to the page fetches the same range
+					catchUpFailed = true;
+					await loadUnloadedNotes();
+				}
+			}
+		} finally {
+			catchUpRunning = false;
+			forgetCatchUpStart();
+		}
+	})();
+}
+
+function dropBufferedNotes(covered: Set<StreamNote>) {
+	for (let i = notVisibleNoteData.length - 1; i >= 0; i--) {
+		if (covered.has(notVisibleNoteData[i]!)) notVisibleNoteData.splice(i, 1);
+	}
+}
+
+/** Throws when the missing notes could not be fetched */
+async function catchUpOnce() {
+	await waitForReload();
+
+	// Only the notes buffered before the request are sure to be in its response
+	const covered = new Set(notVisibleNoteData);
+
+	// Nothing to continue from (e.g. the first fetch failed while offline)
+	if (paginator.items.value.length === 0 && paginator.queuedAheadItemsCount.value === 0) {
+		await reloadItems();
+		if (paginator.error.value) throw new Error('reload failed');
+		dropBufferedNotes(covered);
+		return;
+	}
+
+	const sinceId = catchUpSinceId ?? paginator.getNewestId();
+	if (sinceId == null) throw new Error('no note to continue from');
+	catchUpSinceId = sinceId;
+	const toQueue = !isTop();
+	const result = await paginator.fetchNewer({ toQueue, sinceId });
+	if (!result.ok) throw new Error('fetch failed');
+
+	dropBufferedNotes(covered);
+	catchUpSinceId = result.newestId ?? sinceId;
+
+	// A full page means newer notes are still missing above what was fetched
+	if (result.count >= SECOND_FETCH_LIMIT) {
+		if (toQueue) {
+			paginator.enqueue({
+				id: `gap-marker-${Date.now()}`,
+				_shouldInsertGapMarker_: true,
+			} as TimelineItem);
+		} else {
+			await reloadItems();
+		}
+	}
+
+	void loadUnloadedNotes();
+}
+
+function onStreamDisconnected() {
+	streamWasDisconnected = true;
+	markCatchUpStart();
+}
+
+function onStreamConnected() {
+	// The first connection is covered by the initial fetch
+	if (!streamWasDisconnected) return;
+	streamWasDisconnected = false;
+	requestCatchUp();
+}
+
+stream.on('_disconnected_', onStreamDisconnected);
+stream.on('_connected_', onStreamConnected);
 
 const connections = {
 	antenna: null as Misskey.IChannelConnection<Misskey.Channels['antenna']> | null,
@@ -538,16 +681,19 @@ watch(() => props.withSensitive, reloadTimeline);
 
 onUnmounted(() => {
 	disconnectChannel();
+	stream.off('_disconnected_', onStreamDisconnected);
+	stream.off('_connected_', onStreamConnected);
 });
 
-function reloadTimeline() {
-	return new Promise<void>((res) => {
-		adInsertionCounter = 0;
+function reloadItems() {
+	adInsertionCounter = 0;
+	return paginator.reload();
+}
 
-		paginator.reload().then(() => {
-			res();
-		});
-	});
+function reloadTimeline() {
+	// A manual refresh is also a hint that live updates stopped, so make sure the socket is alive
+	void stream.probe();
+	return reloadItems();
 }
 
 defineExpose({

@@ -3700,6 +3700,8 @@ _drafts:
   cancelSchedule: "Cancel schedule"
   scheduledPostFailed: "The scheduled post failed. Review it before scheduling again."
   originalScheduledAt: "Original scheduled time"
+  editingSavedDraft: "You are editing a saved draft. Saving updates this draft, and posting deletes it."
+  detachFromDraft: "Edit as a new note"
 qr: "QR Code"
 _qr:
   showTabTitle: "Display"

@@ -14378,6 +14378,14 @@ export interface Locale extends ILocale {
          * 元の予約日時
          */
         "originalScheduledAt": string;
+        /**
+         * 保存済みの下書きを編集中です。保存するとこの下書きを更新し、投稿するとこの下書きは削除されます。
+         */
+        "editingSavedDraft": string;
+        /**
+         * 新しいノートとして編集
+         */
+        "detachFromDraft": string;
     };
     /**
      * 二次元コード

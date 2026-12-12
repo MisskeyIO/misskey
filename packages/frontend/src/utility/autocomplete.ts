@@ -6,11 +6,49 @@
 import { nextTick, ref, defineAsyncComponent } from 'vue';
 import getCaretCoordinates from 'textarea-caret';
 import { toASCII } from 'punycode.js';
+import { MFM_PARAMS } from '@@/js/const.js';
 import type { Ref } from 'vue';
+import type { MfmTag } from '@@/js/const.js';
 import type { CompleteInfo } from '@/components/MkAutocomplete.vue';
 import { popup } from '@/os.js';
 
 export type SuggestionType = 'user' | 'hashtag' | 'emoji' | 'mfmTag' | 'mfmParam';
+
+// `$[tag.params` の形でキャレット直前まで入力されている状態。
+// パラメータ値に小数点 (`x=0.5`) を含められるよう、タグ名直後の最初の `.` で区切る
+const MFM_PARAM_QUERY_PATTERN = /\$\[([a-zA-Z0-9_]+)\.([^\s$[\]]*)$/;
+
+/**
+ * キャレット直前のテキストが MFM パラメータの入力中であれば、そのタグ名とパラメータ列を返します。
+ */
+export function parseMfmParamQuery(textBeforeCaret: string): CompleteInfo['mfmParam']['query'] | null {
+	const match = MFM_PARAM_QUERY_PATTERN.exec(textBeforeCaret);
+	if (match == null) return null;
+	return { tag: match[1], params: match[2].split(',') };
+}
+
+/**
+ * キャレット直前の MFM パラメータ列を `params` で置き換えたテキストを返します。
+ */
+export function replaceMfmParams(textBeforeCaret: string, params: string): string | null {
+	const match = MFM_PARAM_QUERY_PATTERN.exec(textBeforeCaret);
+	if (match == null) return null;
+	return textBeforeCaret.slice(0, textBeforeCaret.length - match[2].length) + params;
+}
+
+function isKnownMfmTag(tag: string): tag is MfmTag {
+	return Object.hasOwn(MFM_PARAMS, tag);
+}
+
+/**
+ * タグ名と入力中のパラメータから補完候補を返します。未知のタグには空配列を返します。
+ */
+export function getMfmParamSuggestions(tag: string, currentParam: string): string[] {
+	if (!isKnownMfmTag(tag)) return [];
+	const params = MFM_PARAMS[tag];
+	if (currentParam === '') return params;
+	return params.filter(param => param.startsWith(currentParam));
+}
 
 type CompleteProps<T extends keyof CompleteInfo> = {
 	type: T;
@@ -94,7 +132,6 @@ export class Autocomplete {
 		const hashtagIndex = text.lastIndexOf('#');
 		const emojiIndex = text.lastIndexOf(':');
 		const mfmTagIndex = text.lastIndexOf('$');
-		const mfmParamIndex = text.lastIndexOf('.');
 
 		const max = Math.max(
 			mentionIndex,
@@ -107,11 +144,10 @@ export class Autocomplete {
 			return;
 		}
 
-		const afterLastMfmParam = text.split(/\$\[[a-zA-Z]+/).pop();
-
 		const maybeMention = mentionIndex !== -1;
 		const isHashtag = hashtagIndex !== -1;
-		const isMfmParam = mfmParamIndex !== -1 && afterLastMfmParam?.includes('.') && !afterLastMfmParam.includes(' ');
+		const mfmParamQuery = parseMfmParamQuery(text);
+		const isMfmParam = mfmParamQuery != null;
 		const isMfmTag = mfmTagIndex !== -1 && !isMfmParam;
 		const isEmoji = emojiIndex !== -1 && text.split(/:[a-z0-9_+\-]+:/).pop()!.includes(':');
 		// :ok:などを🆗にするたいおぷ
@@ -175,15 +211,9 @@ export class Autocomplete {
 			}
 		}
 
-		if (isMfmParam && !opened && this.onlyType.includes('mfmParam')) {
-			const mfmParam = text.substring(mfmParamIndex + 1);
-			if (!mfmParam.includes(' ')) {
-				this.open('mfmParam', {
-					tag: text.substring(mfmTagIndex + 2, mfmParamIndex),
-					params: mfmParam.split(','),
-				});
-				opened = true;
-			}
+		if (mfmParamQuery != null && !opened && this.onlyType.includes('mfmParam')) {
+			this.open('mfmParam', mfmParamQuery);
+			opened = true;
 		}
 
 		if (!opened) {
@@ -353,16 +383,17 @@ export class Autocomplete {
 			const source = this.text;
 
 			const before = source.substring(0, caret);
-			const trimmedBefore = before.substring(0, before.lastIndexOf('.'));
+			const replacedBefore = replaceMfmParams(before, props.value);
+			if (replacedBefore == null) return;
 			const after = source.substring(caret);
 
 			// 挿入
-			this.text = `${trimmedBefore}.${props.value}${after}`;
+			this.text = replacedBefore + after;
 
 			// キャレットを戻す
 			nextTick(() => {
 				this.textarea.focus();
-				const pos = trimmedBefore.length + (props.value.length + 1);
+				const pos = replacedBefore.length;
 				this.textarea.setSelectionRange(pos, pos);
 			});
 		}

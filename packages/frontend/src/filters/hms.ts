@@ -5,7 +5,7 @@
 
 import { i18n } from '@/i18n.js';
 
-export function hms(ms: number, options?: {
+export function hms(rawMs: number, options?: {
 	textFormat?: 'colon' | 'locale';
 	enableSeconds?: boolean;
 	enableMs?: boolean;
@@ -23,6 +23,9 @@ export function hms(ms: number, options?: {
 		s?: string;
 		ms?: string;
 	} = {};
+
+	// メタデータ未取得時の media.duration (NaN) や Infinity、負値を 0 として扱う
+	const ms = Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 0;
 
 	// ミリ秒を秒に変換
 	let seconds = Math.floor(ms / 1000);

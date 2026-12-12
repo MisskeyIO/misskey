@@ -11,13 +11,53 @@ import { misskeyApi } from '@/utility/misskey-api.js';
 const MAX_ITEMS = 30;
 const MAX_QUEUE_ITEMS = 100;
 const FIRST_FETCH_LIMIT = 15;
-const SECOND_FETCH_LIMIT = 30;
+// fetchOlder/fetchNewer page size
+export const SECOND_FETCH_LIMIT = 30;
 
 export type MisskeyEntity = {
 	id: string;
 	createdAt: string;
 	_shouldInsertAd_?: boolean;
+	// Client-side placeholder for possibly missing items. Its id is not a real entity id.
+	_shouldInsertGapMarker_?: boolean;
 };
+
+function realIds(items: MisskeyEntity[]): string[] {
+	return items.filter(x => !x._shouldInsertGapMarker_).map(x => x.id);
+}
+
+/**
+ * Inserts into a newest-first list at the position the id gives, skipping known ids.
+ * At a gap marker, a streamed item goes above it and a fetched item, which fills the gap, goes below it.
+ */
+function insertNewestFirst<T extends MisskeyEntity>(list: T[], item: T, source: 'streamed' | 'fetched'): void {
+	if (list.some(x => x.id === item.id)) return;
+	const index = source === 'streamed'
+		? list.findLastIndex(x => !x._shouldInsertGapMarker_ && x.id > item.id) + 1
+		: list.findIndex(x => !x._shouldInsertGapMarker_ && x.id < item.id);
+	list.splice(index === -1 ? list.length : index, 0, item);
+}
+
+/** Sorts by id, newest first. A gap marker stays directly above the item it was above. */
+function sortNewestFirst<T extends MisskeyEntity>(list: T[]): T[] {
+	const groups: { id: string; entries: T[] }[] = [];
+	let markers: T[] = [];
+	for (const item of list) {
+		if (item._shouldInsertGapMarker_) {
+			markers.push(item);
+		} else {
+			groups.push({ id: item.id, entries: [...markers, item] });
+			markers = [];
+		}
+	}
+	groups.sort((a, b) => a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+	return [...groups.flatMap(x => x.entries), ...markers];
+}
+
+/** `ok: false` means nothing was fetched (the request failed or was skipped), so the same range is still missing. */
+export type FetchNewerResult =
+	| { ok: true; count: number; newestId: string | null }
+	| { ok: false };
 
 type AbsEndpointType = {
 	req: unknown;
@@ -59,12 +99,16 @@ export interface IPaginator<T = unknown, _T = T & MisskeyEntity> {
 	init(): Promise<void>;
 	reload(): Promise<void>;
 	fetchOlder(): Promise<void>;
-	fetchNewer(options?: { toQueue?: boolean }): Promise<void>;
+	/** `sinceId` defaults to the newest known item. */
+	fetchNewer(options?: { toQueue?: boolean; sinceId?: string }): Promise<FetchNewerResult>;
+	getNewestId(): string | null | undefined;
 	trim(trigger?: boolean): void;
 	unshiftItems(newItems: (_T)[]): void;
 	pushItems(oldItems: (_T)[]): void;
 	prepend(item: _T): void;
 	enqueue(item: _T): void;
+	/** Like {@link prepend}, but places the item by id when newer items are already listed. */
+	insertById(item: _T): void;
 	releaseQueue(): void;
 	removeItem(id: string): void;
 	updateItem(id: string, updater: (item: _T) => _T): void;
@@ -175,22 +219,24 @@ export class Paginator<
 		this.pushItems = this.pushItems.bind(this);
 		this.prepend = this.prepend.bind(this);
 		this.enqueue = this.enqueue.bind(this);
+		this.insertById = this.insertById.bind(this);
 		this.releaseQueue = this.releaseQueue.bind(this);
 		this.removeItem = this.removeItem.bind(this);
 		this.updateItem = this.updateItem.bind(this);
 	}
 
-	private getNewestId(): string | null | undefined {
+	public getNewestId(): string | null | undefined {
 		// 様々な要因により並び順は保証されないのでソートが必要
-		if (this.aheadQueue.length > 0) {
-			return this.aheadQueue.map(x => x.id).sort().at(-1);
-		}
-		return this.items.value.map(x => x.id).sort().at(-1);
+		return [...realIds(this.aheadQueue), ...realIds(this.items.value)].sort().at(-1);
 	}
 
 	private getOldestId(): string | null | undefined {
 		// 様々な要因により並び順は保証されないのでソートが必要
-		return this.items.value.map(x => x.id).sort().at(0);
+		return realIds(this.items.value).sort().at(0);
+	}
+
+	private isKnown(id: string): boolean {
+		return this.items.value.some(x => x.id === id) || this.aheadQueue.some(x => x.id === id);
 	}
 
 	public async init(): Promise<void> {
@@ -322,7 +368,11 @@ export class Paginator<
 
 	public async fetchNewer(options: {
 		toQueue?: boolean;
-	} = {}): Promise<void> {
+		sinceId?: string;
+	} = {}): Promise<FetchNewerResult> {
+		const sinceId = options.sinceId ?? this.getNewestId();
+		// sinceId needs a real item to continue from, and a running fetch would return the same items again
+		if (this.fetching.value || this.fetchingNewer.value || sinceId == null) return { ok: false };
 		const generation = this.generation;
 		this.fetchingNewer.value = true;
 
@@ -334,25 +384,28 @@ export class Paginator<
 			...(this.offsetMode ? {
 				offset: this.items.value.length,
 			} : {
-				sinceId: this.getNewestId(),
+				sinceId,
 			}),
 		};
 
 		const apiRes = (await misskeyApi<T[]>(this.endpoint, data).catch(_ => {
 			return null;
 		})) as T[] | null;
-		if (generation !== this.generation) return;
+		if (generation !== this.generation) return { ok: false };
 
 		this.fetchingNewer.value = false;
 
 		if (apiRes == null || apiRes.length === 0) {
 			this.canFetchNewer.value = false;
 			// 余計なre-renderを防止するためここで終了
-			return;
+			return apiRes == null ? { ok: false } : { ok: true, count: 0, newestId: null };
 		}
 
 		if (options.toQueue) {
-			this.aheadQueue.unshift(...apiRes.toReversed());
+			// ストリーミングで先に届いたものと重複・前後しうる
+			for (const item of apiRes) {
+				if (!this.isKnown(item.id)) insertNewestFirst(this.aheadQueue, item, 'fetched');
+			}
 			if (this.aheadQueue.length > MAX_QUEUE_ITEMS) {
 				this.aheadQueue = this.aheadQueue.slice(0, MAX_QUEUE_ITEMS);
 			}
@@ -360,8 +413,12 @@ export class Paginator<
 		} else {
 			if (this.order.value === 'oldest') {
 				this.pushItems(apiRes);
-			} else {
+			} else if (this.offsetMode) {
 				this.unshiftItems(apiRes.toReversed(), false);
+			} else {
+				// 取得中にストリーミングでより新しいものが届いていても順序を保つ
+				for (const item of apiRes) insertNewestFirst(this.items.value, item, 'fetched');
+				if (this.useShallowRef) triggerRef(this.items);
 			}
 		}
 
@@ -374,6 +431,8 @@ export class Paginator<
 		}
 		// canFetchDetectionが'safe'の場合・apiRes.length === 0 の場合は apiRes.length === 0 の場合に canFetchNewer.value = false になるが、
 		// 余計な re-render を防ぐために上部で処理している。そのため、ここでは何もしない
+
+		return { ok: true, count: apiRes.length, newestId: realIds(apiRes).sort().at(-1) ?? null };
 	}
 
 	public trim(trigger = true): void {
@@ -384,7 +443,13 @@ export class Paginator<
 
 	public unshiftItems(newItems: T[], trim = true): void {
 		if (newItems.length === 0) return; // これやらないと余計なre-renderが走る
-		this.items.value.unshift(...newItems.filter(x => !this.items.value.some(y => y.id === x.id))); // ストリーミングやポーリングのタイミングによっては重複することがあるため
+		// ストリーミングやポーリングのタイミングによっては重複することがあるため
+		const seen = new Set(this.items.value.map(x => x.id));
+		this.items.value.unshift(...newItems.filter(x => {
+			if (seen.has(x.id)) return false;
+			seen.add(x.id);
+			return true;
+		}));
 		if (trim) this.trim(true);
 		if (this.useShallowRef) triggerRef(this.items);
 	}
@@ -402,8 +467,19 @@ export class Paginator<
 		if (this.useShallowRef) triggerRef(this.items);
 	}
 
+	public insertById(item: T): void {
+		insertNewestFirst(this.items.value, item, 'streamed');
+		this.trim(false);
+		if (this.useShallowRef) triggerRef(this.items);
+	}
+
 	public enqueue(item: T): void {
-		this.aheadQueue.unshift(item);
+		if (this.isKnown(item.id)) return;
+		if (item._shouldInsertGapMarker_) {
+			this.aheadQueue.unshift(item);
+		} else {
+			insertNewestFirst(this.aheadQueue, item, 'streamed');
+		}
 		if (this.aheadQueue.length > MAX_QUEUE_ITEMS) {
 			this.aheadQueue.pop();
 		}
@@ -412,7 +488,10 @@ export class Paginator<
 
 	public releaseQueue(): void {
 		if (this.aheadQueue.length === 0) return; // これやらないと余計なre-renderが走る
-		this.unshiftItems(this.aheadQueue);
+		const listedIds = new Set(this.items.value.map(x => x.id));
+		// 表示中の方が新しい場合があるので、連結するだけでは順序が崩れる
+		this.items.value = sortNewestFirst([...this.aheadQueue.filter(x => !listedIds.has(x.id)), ...this.items.value]);
+		this.trim(true);
 		this.aheadQueue = [];
 		this.queuedAheadItemsCount.value = 0;
 	}

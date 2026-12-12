@@ -129,8 +129,11 @@ $widgets-hide-threshold: 1090px;
 
 .root {
 	height: 100dvh;
+	box-sizing: border-box;
+	padding-top: var(--MI-safeAreaTop);
 	overflow: clip;
-	contain: strict;
+	// contain: strict は layout を含み Safari 26+ でバグるため除外 (https://bugs.webkit.org/show_bug.cgi?id=297186)
+	contain: size style paint;
 	display: flex;
 	flex-direction: column;
 	background: var(--MI_THEME-navBg);

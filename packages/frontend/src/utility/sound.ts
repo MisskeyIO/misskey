@@ -12,6 +12,33 @@ import { getInitialPrefValue } from '@/preferences/manager.js';
 let ctx: AudioContext;
 const cache = new Map<string, AudioBuffer>();
 let canPlay = true;
+const playingSources = new Set<AudioBufferSourceNode>();
+
+// suspend/resume が失敗するのはページ離脱時に close された後だけなので、結果は待たない
+function suspendAudio() {
+	if (ctx.state === 'running') void ctx.suspend().catch(() => {});
+}
+
+function resumeAudio() {
+	if (ctx.state === 'suspended') void ctx.resume().catch(() => {});
+}
+
+// バックグラウンドの間はオーディオデバイスを手放す (MIF-161)
+function onVisibilityChange() {
+	if (window.document.visibilityState === 'hidden') {
+		suspendAudio();
+	} else {
+		resumeAudio();
+	}
+}
+
+// バックグラウンドで鳴らした音が鳴り終わったら、また手放す
+function onSourceEnded(source: AudioBufferSourceNode) {
+	playingSources.delete(source);
+	if (window.document.visibilityState === 'hidden' && playingSources.size === 0) {
+		suspendAudio();
+	}
+}
 
 function isValidUrl(url: string): boolean {
 	try {
@@ -110,6 +137,7 @@ export async function loadAudio(url: string, options?: { useCache?: boolean; }) 
 		window.addEventListener('beforeunload', () => {
 			ctx.close();
 		});
+		window.document.addEventListener('visibilitychange', onVisibilityChange);
 	}
 	if (options?.useCache ?? true) {
 		if (cache.has(url)) {
@@ -231,6 +259,15 @@ export function createSourceNode(buffer: AudioBuffer, opts: {
 		.connect(panNode)
 		.connect(gainNode)
 		.connect(ctx.destination);
+
+	playingSources.add(soundSource);
+	// 呼び出し側が onended を代入しても終了を検知できるように、リスナーとして登録する
+	if (typeof soundSource.addEventListener === 'function') {
+		soundSource.addEventListener('ended', () => onSourceEnded(soundSource), { once: true });
+	} else {
+		soundSource.onended = () => onSourceEnded(soundSource);
+	}
+	resumeAudio();
 
 	return { soundSource, panNode, gainNode };
 }

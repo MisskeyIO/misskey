@@ -110,9 +110,23 @@ SPDX-License-Identifier: AGPL-3.0-only
 									</div>
 								</div>
 								<div :class="$style.draftContent">
-									<Mfm :text="(draft.cw ?? draft.text ?? '').trim()" :author="draft.user"/>
-									<span v-if="draft.files?.length"> ({{ i18n.tsx.withNFiles({ n: draft.files.length }) }})</span>
-									<span v-if="draft.poll"> ({{ i18n.ts.poll }})</span>
+									<p v-if="draft.cw != null" :class="$style.draftCw">
+										<Mfm :text="draft.cw.trim()" :author="draft.user" :nyaize="'respect'" style="margin-right: 8px;"/>
+										<MkCwButton
+											:modelValue="expandedDraftIds.has(draft.id)"
+											:text="draft.text"
+											style="margin: 4px 0;"
+											@update:modelValue="setExpanded(expandedDraftIds, draft.id, $event)"
+										/>
+									</p>
+									<div v-if="draft.text && (draft.cw == null || expandedDraftIds.has(draft.id))">
+										<Mfm :text="draft.text.trim()" :author="draft.user" :nyaize="'respect'"/>
+									</div>
+									<div v-if="draft.hashtag?.trim()">{{ appendHashtagsToText('', draft.hashtag, true) }}</div>
+									<div v-if="draft.files?.length || draft.poll" :class="$style.draftAttachments">
+										<span v-if="draft.files?.length">({{ i18n.tsx.withNFiles({ n: draft.files.length }) }})</span>
+										<span v-if="draft.poll">({{ i18n.ts.poll }})</span>
+									</div>
 								</div>
 								<div :class="$style.draftFooter">
 									<div :class="$style.draftVisibility">
@@ -185,7 +199,20 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<div class="_gaps_s">
 				<div v-for="entry in legacyEntries" :key="entry.key" v-panel :class="$style.draft">
 					<div :class="$style.draftBody" class="_gaps_s">
-						<div :class="$style.draftContent"><Mfm :text="legacySummary(entry.draft)"/></div>
+						<div :class="$style.draftContent">
+							<p v-if="entry.draft.data.useCw && entry.draft.data.cw != null" :class="$style.draftCw">
+								<Mfm :text="entry.draft.data.cw.trim()" :author="$i ?? undefined" :nyaize="'respect'" style="margin-right: 8px;"/>
+								<MkCwButton
+									:modelValue="expandedLegacyKeys.has(entry.key)"
+									:text="entry.draft.data.text"
+									style="margin: 4px 0;"
+									@update:modelValue="setExpanded(expandedLegacyKeys, entry.key, $event)"
+								/>
+							</p>
+							<div v-if="!entry.draft.data.useCw || entry.draft.data.cw == null || expandedLegacyKeys.has(entry.key)">
+								<Mfm :text="(entry.draft.data.text ?? i18n.ts.nothing).trim()" :author="$i ?? undefined" :nyaize="'respect'"/>
+							</div>
+						</div>
 						<div :class="$style.draftFooter">
 							<div :class="$style.draftVisibility">
 								<span v-if="entry.draft.channel"><i class="ti ti-device-tv"></i> {{ entry.draft.channel.name }}</span>
@@ -209,7 +236,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { computed, ref, shallowRef, markRaw } from 'vue';
 import * as Misskey from 'misskey-js';
-import type { LegacyNoteDraft, LegacyNoteDraftEntry } from '@/utility/note-draft-migration.js';
+import type { LegacyNoteDraftEntry } from '@/utility/note-draft-migration.js';
 import MkButton from '@/components/MkButton.vue';
 import MkPagination from '@/components/MkPagination.vue';
 import MkModalWindow from '@/components/MkModalWindow.vue';
@@ -218,11 +245,13 @@ import * as os from '@/os.js';
 import { $i } from '@/i.js';
 import { miLocalStorage } from '@/local-storage.js';
 import { langmap } from '@/utility/langmap.js';
+import { appendHashtagsToText } from '@/utility/post-form-hashtags.js';
 import { legacyNoteDraftToRequest, parseLegacyNoteDrafts, removeUnchangedLegacyNoteDraft } from '@/utility/note-draft-migration.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { Paginator } from '@/utility/paginator.js';
 import MkTabs from '@/components/MkTabs.vue';
 import MkInfo from '@/components/MkInfo.vue';
+import MkCwButton from '@/components/MkCwButton.vue';
 
 const props = defineProps<{
 	scheduled?: boolean;
@@ -230,11 +259,23 @@ const props = defineProps<{
 
 const emit = defineEmits<{
 	(ev: 'restore', draft: Misskey.entities.NoteDraft): void;
+	(ev: 'deleted', id: string): void;
 	(ev: 'cancel'): void;
 	(ev: 'closed'): void;
 }>();
 
 const tab = ref<'drafts' | 'scheduled' | 'legacy'>(props.scheduled ? 'scheduled' : 'drafts');
+
+const expandedDraftIds = ref(new Set<string>());
+const expandedLegacyKeys = ref(new Set<string>());
+
+function setExpanded(expandedKeys: Set<string>, key: string, expanded: boolean) {
+	if (expanded) {
+		expandedKeys.add(key);
+	} else {
+		expandedKeys.delete(key);
+	}
+}
 
 const legacyEntries = ref<LegacyNoteDraftEntry[]>([]);
 const legacyInvalidCount = ref(0);
@@ -299,6 +340,7 @@ async function deleteDraft(draft: Misskey.entities.NoteDraft) {
 		return;
 	}
 
+	emit('deleted', draft.id);
 	(tab.value === 'scheduled' ? scheduledPaginator : draftsPaginator).reload();
 	await reloadDraftCount();
 }
@@ -317,10 +359,6 @@ function getLangTitle(lang: string): string {
 		? i18n.ts.other
 		: Object.hasOwn(langmap, lang) ? langmap[lang as keyof typeof langmap].nativeName : lang;
 	return `${i18n.ts.postingLanguage}: ${label}`;
-}
-
-function legacySummary(draft: LegacyNoteDraft): string {
-	return draft.data.cw ?? draft.data.text ?? i18n.ts.nothing;
 }
 
 function removeLegacyDraft(entry: LegacyNoteDraftEntry): boolean {
@@ -383,6 +421,7 @@ async function migrateLegacyDraft(entry: LegacyNoteDraftEntry) {
 
 <style lang="scss" module>
 .draft {
+	overflow: clip;
 	padding: 16px;
 	gap: 16px;
 	border-radius: 10px;
@@ -406,12 +445,19 @@ async function migrateLegacyDraft(entry: LegacyNoteDraftEntry) {
 }
 
 .draftContent {
-	display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-	line-clamp: 2;
-  overflow: hidden;
-	font-size: 0.9em;
+	overflow-wrap: break-word;
+	font-size: 0.95em;
+}
+
+.draftCw {
+	margin: 0;
+}
+
+.draftAttachments {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+	opacity: 0.7;
 }
 
 .draftFooter {

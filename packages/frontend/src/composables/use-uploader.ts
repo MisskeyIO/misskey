@@ -142,8 +142,14 @@ export function useUploader(options: {
 
 	const items = ref<UploaderItem[]>([]);
 
-	function isSensitiveForced(): boolean {
-		return $i.alwaysMarkNsfw === true || $i.policies.alwaysMarkNsfw === true;
+	// ロールポリシーによる強制はユーザーが解除できない。
+	function isSensitiveForcedByRole(): boolean {
+		return $i.policies.alwaysMarkNsfw === true;
+	}
+
+	// ユーザー設定「デフォルトでメディアをセンシティブ設定にする」は初期値にするだけで、ファイルごとに解除できる。
+	function isSensitiveByDefault(): boolean {
+		return $i.alwaysMarkNsfw === true || isSensitiveForcedByRole();
 	}
 
 	function initializeFile(file: File) {
@@ -168,7 +174,7 @@ export function useUploader(options: {
 			watermarkPreset,
 			watermarkLayers: watermarkPreset?.layers ?? null,
 			imageFrameParams: null,
-			isSensitive: isSensitiveForced(),
+			isSensitive: isSensitiveByDefault(),
 			file: markRaw(file),
 			objectUrl,
 		});
@@ -232,11 +238,11 @@ export function useUploader(options: {
 				type: 'switch',
 				text: i18n.ts.sensitive,
 				icon: 'ti ti-eye-exclamation',
-				disabled: isSensitiveForced(),
+				disabled: isSensitiveForcedByRole(),
 				ref: computed({
-					get: () => isSensitiveForced() || (item.isSensitive ?? false),
+					get: () => isSensitiveForcedByRole() || (item.isSensitive ?? false),
 					set: (value) => {
-						if (isSensitiveForced()) return;
+						if (isSensitiveForcedByRole()) return;
 						item.isSensitive = value;
 					},
 				}),
@@ -581,11 +587,15 @@ export function useUploader(options: {
 		item.uploading = true;
 		item.progress = null;
 
+		const isSensitive = isSensitiveForcedByRole() || (item.isSensitive ?? false);
+
 		try {
 			const { filePromise, abort } = uploadFile(item.preprocessedFile ?? item.file, {
 				name: getUploadName(item),
 				folderId: options.folderId === undefined ? prefer.s.uploadFolder : options.folderId,
-				isSensitive: isSensitiveForced() || (item.isSensitive ?? false),
+				isSensitive,
+				// サーバーはユーザー設定 alwaysMarkNsfw で isSensitive: false を上書きするため、明示的に解除したことを伝える
+				ignoreAlwaysMarkNsfw: !isSensitive && $i.alwaysMarkNsfw === true,
 				caption: item.caption ?? null,
 				onProgress: (progress) => {
 					if (item.progress == null) {
@@ -680,7 +690,14 @@ export function useUploader(options: {
 		let preprocessedFile: Blob | File = item.file;
 
 		const { watermarkLayers, imageFrameParams } = item;
-		if (watermarkLayers != null && IMAGE_EDITING_SUPPORTED_TYPES.includes(preprocessedFile.type) && $i.policies.watermarkAvailable) {
+		const compressionSettings = getCompressionSettings(item.compressionLevel);
+		const canEdit = IMAGE_EDITING_SUPPORTED_TYPES.includes(preprocessedFile.type);
+		const appliesWatermark = watermarkLayers != null && canEdit && $i.policies.watermarkAvailable;
+		// The watermark and frame renderers export a still PNG even if their input is animated.
+		const rendersStill = appliesWatermark || imageFrameParams != null;
+		const needsCompress = compressionSettings != null && canEdit && (rendersStill || !(await isAnimated(preprocessedFile)));
+
+		if (appliesWatermark) {
 			const canvas = window.document.createElement('canvas');
 			const WatermarkRenderer = await import('@/utility/watermark/WatermarkRenderer.js').then(x => x.WatermarkRenderer);
 			const imageBitmap = await window.createImageBitmap(preprocessedFile);
@@ -691,8 +708,12 @@ export function useUploader(options: {
 					renderWidth: imageBitmap.width,
 					renderHeight: imageBitmap.height,
 					image: imageBitmap,
+					maxWidth: needsCompress ? compressionSettings.maxWidth : undefined,
+					maxHeight: needsCompress ? compressionSettings.maxHeight : undefined,
 					preserveDrawingBuffer: true,
 				});
+				// The renderer has uploaded its own copy, so don't hold the full-resolution bitmap while rendering and encoding.
+				imageBitmap.close();
 				await renderer.render(watermarkLayers);
 				preprocessedFile = await canvasToPngBlob(canvas);
 			} finally {
@@ -700,11 +721,6 @@ export function useUploader(options: {
 				imageBitmap.close();
 			}
 		}
-
-		const compressionSettings = getCompressionSettings(item.compressionLevel);
-		const canEdit = IMAGE_EDITING_SUPPORTED_TYPES.includes(preprocessedFile.type);
-		// The frame renderer exports a still PNG even if its input is animated.
-		const needsCompress = compressionSettings != null && canEdit && (imageFrameParams != null || !(await isAnimated(preprocessedFile)));
 
 		if (imageFrameParams != null && canEdit) {
 			const canvas = window.document.createElement('canvas');
@@ -724,6 +740,7 @@ export function useUploader(options: {
 					maxHeight: needsCompress ? compressionSettings.maxHeight : undefined,
 					preserveDrawingBuffer: true,
 				});
+				frameImageBitmap.close();
 				await frameRenderer.render(imageFrameParams);
 				preprocessedFile = await canvasToPngBlob(canvas);
 			} finally {

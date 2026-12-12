@@ -106,6 +106,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 							:file="file"
 							:isSelected="selectedFiles.some(x => x.id === file.id)"
 							:moveSelectedFiles="isEditMode ? moveFilesBulk : undefined"
+							:renameSelectedFiles="isEditMode ? () => renameFilesBulk(file) : undefined"
 							@click="onFileClick($event, file)"
 							@dragstart="onFileDragstart(file, $event)"
 							@dragend="isDragSource = false"
@@ -129,6 +130,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 					:file="file"
 					:isSelected="selectedFiles.some(x => x.id === file.id)"
 					:moveSelectedFiles="isEditMode ? moveFilesBulk : undefined"
+					:renameSelectedFiles="isEditMode ? () => renameFilesBulk(file) : undefined"
 					@click="onFileClick($event, file)"
 					@dragstart="onFileDragstart(file, $event)"
 					@dragend="isDragSource = false"
@@ -159,7 +161,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 	<template #footer>
 		<div v-if="isEditMode" :class="$style.footer">
-			<MkButton primary rounded :disabled="selectedFiles.length === 0" :wait="movingFiles" @click="moveFilesBulk"><i class="ti ti-folder-symlink"></i> {{ i18n.ts.move }}...</MkButton>
+			<MkButton primary rounded :disabled="selectedFiles.length === 0 || renamingFiles" :wait="movingFiles" @click="moveFilesBulk"><i class="ti ti-folder-symlink"></i> {{ i18n.ts.move }}...</MkButton>
+			<MkButton rounded :disabled="selectedFiles.length === 0 || movingFiles" :wait="renamingFiles" @click="renameFilesBulk()"><i class="ti ti-forms"></i> {{ i18n.ts.rename }}...</MkButton>
 		</div>
 	</template>
 </MkStickyContainer>
@@ -221,6 +224,7 @@ const isDragSource = ref(false);
 
 const isEditMode = ref(false);
 const movingFiles = ref(false);
+const renamingFiles = ref(false);
 
 const selectedFiles = ref<Misskey.entities.DriveFile[]>([]);
 const selectedFolders = ref<Misskey.entities.DriveFolder[]>([]);
@@ -585,7 +589,7 @@ function cd(target?: Misskey.entities.DriveFolder | Misskey.entities.DriveFolder
 }
 
 async function moveFilesBulk() {
-	if (movingFiles.value || selectedFiles.value.length === 0) return;
+	if (movingFiles.value || renamingFiles.value || selectedFiles.value.length === 0) return;
 
 	const files = [...selectedFiles.value];
 	movingFiles.value = true;
@@ -613,6 +617,41 @@ async function moveFilesToFolder(files: Misskey.entities.DriveFile[], destinatio
 			folderId,
 		});
 		globalEvents.emit('driveFilesUpdated', batch.map(file => ({ ...file, folderId, folder: destination })));
+	}
+}
+
+async function renameFilesBulk(defaultFile?: Misskey.entities.DriveFile) {
+	if (movingFiles.value || renamingFiles.value || selectedFiles.value.length === 0) return;
+
+	const files = [...selectedFiles.value];
+	renamingFiles.value = true;
+
+	try {
+		const { canceled, result: name } = await os.inputText({
+			title: `${i18n.ts.renameFile} (${files.length})`,
+			placeholder: i18n.ts.inputNewFileName,
+			default: defaultFile?.name ?? files[0].name,
+		});
+		if (canceled) return;
+
+		await os.promiseDialog(renameFiles(files, name), null, err => os.apiErrorHandler(err, 'drive/files/update'));
+	} catch {
+		// promiseDialog has already reported the failed request through apiErrorHandler.
+	} finally {
+		renamingFiles.value = false;
+	}
+}
+
+// 1件ずつ更新し、不正なファイル名などで失敗した時点で止める。
+// 更新できたファイルは選択から外し、失敗・未処理のファイルだけを再試行用に選択したまま残す。
+async function renameFiles(files: Misskey.entities.DriveFile[], name: string) {
+	for (const file of files) {
+		const updated = await misskeyApi('drive/files/update', {
+			fileId: file.id,
+			name,
+		});
+		globalEvents.emit('driveFilesUpdated', [updated]);
+		selectedFiles.value = selectedFiles.value.filter(f => f.id !== updated.id);
 	}
 }
 
@@ -741,9 +780,14 @@ useGlobalEvent('driveFilesUpdated', (files) => {
 		}
 	}
 
-	const isMoved = (selected: Misskey.entities.DriveFile) => files.some(f => f.id === selected.id && f.folderId !== selected.folderId);
-	if (selectedFiles.value.some(isMoved)) {
-		selectedFiles.value = selectedFiles.value.filter(x => !isMoved(x));
+	const updatedFiles = new Map(files.map(f => [f.id, f]));
+	if (selectedFiles.value.some(f => updatedFiles.has(f.id))) {
+		// 別フォルダへ移動したファイルは選択から外し、それ以外は最新の内容（名前など）に差し替える
+		selectedFiles.value = selectedFiles.value.flatMap(selected => {
+			const updated = updatedFiles.get(selected.id);
+			if (updated == null) return [selected];
+			return updated.folderId === selected.folderId ? [updated] : [];
+		});
 	}
 });
 
@@ -914,6 +958,9 @@ onBeforeUnmount(() => {
 }
 
 .footer {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
 	padding: 8px 16px;
 	font-size: 90%;
 	-webkit-backdrop-filter: var(--MI-blur, blur(8px));

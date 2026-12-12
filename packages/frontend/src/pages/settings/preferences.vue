@@ -167,9 +167,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 								</MkPreferenceContainer>
 							</SearchMarker>
 
-							<SearchMarker :keywords="['dimension']">
+							<SearchMarker v-if="isDimensionEnabled" :keywords="['dimension']">
 								<MkPreferenceContainer k="dimension">
-									<MkInput v-model="dimension" type="number" :min="0" :max="instance.dimensions" :step="1" manualSave>
+									<MkInput v-model="dimension" type="number" :min="0" :max="maxDimension" :step="1" manualSave>
 										<template #label><SearchLabel>{{ i18n.ts.dimension }}</SearchLabel></template>
 										<template #caption>{{ i18n.ts.dimensionDescription }}</template>
 									</MkInput>
@@ -954,6 +954,7 @@ import MkFeatureBanner from '@/components/MkFeatureBanner.vue';
 import { globalEvents } from '@/events.js';
 import { claimAchievement } from '@/utility/achievements.js';
 import { instance } from '@/instance.js';
+import { isDimensionEnabled, maxDimension } from '@/utility/dimension.js';
 import { ensureSignin } from '@/i.js';
 import { configureSensitiveContentConsent, sensitiveContentConsent } from '@/utility/sensitive-content-consent.js';
 import MkTagItem from '@/components/MkTagItem.vue';

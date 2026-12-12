@@ -62,6 +62,9 @@ function encodeMessage(payload: JsonObject): EncodedMessage {
 	return { json, bytes: Buffer.byteLength(json) };
 }
 
+// Clients probe for half-open sockets with a raw "ping" (or {"type":"ping"}) and treat this reply as proof of liveness.
+const PONG_MESSAGE = encodeMessage({ type: 'pong' });
+
 function encodeSharedChannelBody(body: JsonValue | undefined): EncodedMessage {
 	if (body != null && typeof body === 'object') {
 		const cached = sharedChannelBodies.get(body);
@@ -191,17 +194,28 @@ export default class Connection {
 	 */
 	@bindThis
 	private async onWsConnectionMessage(data: WebSocket.RawData) {
-		let obj: JsonObject;
+		const text = data.toString();
+
+		// Plain-text frames are not JSON: "ping" asks for a pong, while the legacy heartbeat "h" needs no reply.
+		if (text === 'ping') {
+			this.sendPong();
+			return;
+		}
+
+		let obj: JsonValue;
 
 		try {
-			obj = JSON.parse(data.toString());
+			obj = JSON.parse(text);
 		} catch (_) {
 			return;
 		}
 
+		if (!isJsonObject(obj)) return;
+
 		const { type, body } = obj;
 
 		switch (type) {
+			case 'ping': this.sendPong(); break;
 			case 'readNotification': this.onReadNotification(); break;
 			case 'subNote': this.onSubscribeNote(body); break;
 			case 's': this.onSubscribeNote(body); break; // alias
@@ -213,6 +227,10 @@ export default class Connection {
 			case 'channel': this.onChannelMessageRequested(body); break;
 			case 'ch': this.onChannelMessageRequested(body); break; // alias
 		}
+	}
+
+	private sendPong() {
+		this.sendToOpenSocket(() => PONG_MESSAGE);
 	}
 
 	@bindThis

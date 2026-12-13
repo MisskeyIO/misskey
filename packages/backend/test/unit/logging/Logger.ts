@@ -52,6 +52,7 @@ describe('Logger', () => {
 			level: 'info',
 			message: 'completed',
 			context: [{ name: 'root', color: undefined }],
+			attributes: { count: 1 },
 			compatibility: {
 				legacyLevel: 'success',
 				important: true,
@@ -153,6 +154,7 @@ describe('Logger', () => {
 			level: 'error',
 			message: 'failed',
 			context: [{ name: 'root', color: undefined }],
+			attributes: { requestId: 'request' },
 			compatibility: {
 				legacyLevel: undefined,
 				important: true,
@@ -188,6 +190,17 @@ describe('Logger', () => {
 		new Logger('root').error(error);
 
 		expect(mocks.write.mock.calls[0][0].compatibility?.data).toEqual({ e: error });
+	});
+
+	test('passes only plain-object legacy data as attributes', () => {
+		const logger = new Logger('root');
+		logger.info('array', [1]);
+		logger.warn('error', new Error('broken'));
+		logger.error(new Error('broken'));
+
+		for (const [entry] of mocks.write.mock.calls) {
+			expect(entry).not.toHaveProperty('attributes');
+		}
 	});
 
 	test('keeps public methods bound when called separately', () => {

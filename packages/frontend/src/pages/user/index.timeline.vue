@@ -15,6 +15,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 				{ key: 'files', label: i18n.ts.withFiles },
 			]"
 			:class="$style.tab"
+			scrollable
+			data-testid="profile-note-tabs"
 		>
 		</MkTab>
 	</template>

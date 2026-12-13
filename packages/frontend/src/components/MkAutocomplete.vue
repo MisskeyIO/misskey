@@ -50,7 +50,7 @@ import sanitizeHtml from 'sanitize-html';
 import { emojilist, getEmojiName } from '@@/js/emojilist.js';
 import { debounce } from 'throttle-debounce';
 import { char2twemojiFilePath, char2fluentEmojiFilePath } from '@@/js/emoji-base.js';
-import { MFM_TAGS, MFM_PARAMS } from '@@/js/const.js';
+import { MFM_TAGS } from '@@/js/const.js';
 import type { EmojiDef } from '@/utility/search-emoji.js';
 import { elementContains } from '@/utility/element-contains.js';
 import { acct } from '@/filters/user.js';
@@ -62,6 +62,7 @@ import { miLocalStorage } from '@/local-storage.js';
 import { customEmojis } from '@/custom-emojis.js';
 import { searchEmoji, searchEmojiExact } from '@/utility/search-emoji.js';
 import { prefer } from '@/preferences.js';
+import { getMfmParamSuggestions } from '@/utility/autocomplete.js';
 
 export type CompleteInfo = {
 	user: {
@@ -310,18 +311,13 @@ function exec() {
 		emojis.value = searchEmoji(props.q, unicodeEmojiDB.value, true);
 	} else if (props.type === 'mfmTag') {
 		if (!props.q || props.q === '') {
-			mfmTags.value = MFM_TAGS;
+			mfmTags.value = [...MFM_TAGS];
 			return;
 		}
 
 		mfmTags.value = MFM_TAGS.filter(tag => tag.startsWith(props.q ?? ''));
 	} else if (props.type === 'mfmParam') {
-		if (props.q.params.at(-1) === '') {
-			mfmParams.value = MFM_PARAMS[props.q.tag] ?? [];
-			return;
-		}
-
-		mfmParams.value = MFM_PARAMS[props.q.tag].filter(param => param.startsWith(props.q.params.at(-1) ?? ''));
+		mfmParams.value = getMfmParamSuggestions(props.q.tag, props.q.params.at(-1) ?? '');
 	}
 }
 

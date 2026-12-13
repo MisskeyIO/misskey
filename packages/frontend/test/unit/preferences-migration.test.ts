@@ -70,7 +70,7 @@ test('同期済みの旧クラウド設定にも同じ変換を適用する', as
 	const current = { media: false, avatar: false, urlPreviewThumbnail: false, disableUrlPreview: false, code: false };
 	const storage = createStorage({ dataSaver: [[{}, current, { sync: true }]] });
 	storage.cloudGetBulk.mockResolvedValue({ dataSaver: { media: true, avatar: false, urlPreview: true, code: true } });
-	const manager = new PreferencesManager(storage, null);
+	const manager = new PreferencesManager(storage, { id: 'user-1' });
 	await manager.cloudReady;
 
 	expect(manager.s.dataSaver).toEqual({ media: true, avatar: false, urlPreviewThumbnail: true, disableUrlPreview: false, code: true });

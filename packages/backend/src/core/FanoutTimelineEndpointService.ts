@@ -7,6 +7,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DI } from '@/di-symbols.js';
 import { bindThis } from '@/decorators.js';
 import type { MiUser } from '@/models/User.js';
+import type { MiChannel } from '@/models/Channel.js';
 import type { MiNote } from '@/models/Note.js';
 import type { MiMeta } from '@/models/Meta.js';
 import { Packed } from '@/misc/json-schema.js';
@@ -22,6 +23,18 @@ import { isInstanceMuted } from '@/misc/is-instance-muted.js';
 import { normalizeDimension } from '@/misc/dimension.js';
 import { ChannelMutingService } from '@/core/ChannelMutingService.js';
 import { isChannelRelated } from '@/misc/is-channel-related.js';
+
+// UserLite packing, emoji prefetch and the suspension filter share this projection.
+const timelineUserColumns = [
+	'id', 'name', 'username', 'host', 'avatarId', 'avatarUrl', 'avatarBlurhash',
+	'avatarDecorations', 'isBot', 'isCat', 'requireSigninToViewContents',
+	'makeNotesFollowersOnlyBefore', 'makeNotesHiddenBefore', 'emojis',
+	'hideOnlineStatus', 'lastActiveDate', 'isSuspended',
+] satisfies (keyof MiUser)[];
+
+const timelineChannelColumns = [
+	'id', 'name', 'color', 'isSensitive', 'allowRenoteToExternal', 'userId',
+] satisfies (keyof MiChannel)[];
 
 type NoteFilter = (note: MiNote) => boolean;
 
@@ -67,14 +80,14 @@ export class FanoutTimelineEndpointService {
 	@bindThis
 	async timeline(ps: TimelineOptions): Promise<Packed<'Note'>[]> {
 		return await this.noteEntityService.packMany(
-			await this.getMiNotes(ps),
+			await this.getMiNotes(ps, true),
 			ps.me,
 			{ viewerDimension: ps.viewerDimension },
 		);
 	}
 
 	@bindThis
-	async getMiNotes(ps: TimelineOptions): Promise<MiNote[]> {
+	async getMiNotes(ps: TimelineOptions, forPacking = false): Promise<MiNote[]> {
 		// 呼び出し元と以下の処理をシンプルにするためにdbFallbackを置き換える
 		if (!ps.useDbFallback) ps.dbFallback = () => Promise.resolve([]);
 
@@ -87,7 +100,15 @@ export class FanoutTimelineEndpointService {
 			: await this.fanoutTimelineService.getMultiDimension(ps.redisTimelines, dimension, ps.untilId, ps.sinceId);
 
 		// TODO: いい感じにgetMulti内でソート済だからuniqするときにredisResultが全てソート済なのを利用して再ソートを避けたい
-		const redisResultIds = Array.from(new Set(redisResult.flat(1))).sort(idCompare);
+		let redisResultIds = Array.from(new Set(redisResult.flat(1))).sort(idCompare);
+
+		if (ps.redisTimelines.length > 1) {
+			const oldestIds = (await this.fanoutTimelineService.getOldestIds(ps.redisTimelines, dimension)).filter(id => id != null);
+			if (oldestIds.length > 0) {
+				const coveredSinceId = oldestIds.reduce((a, b) => a > b ? a : b);
+				redisResultIds = redisResultIds.filter(id => id >= coveredSinceId);
+			}
+		}
 
 		let noteIds = redisResultIds.slice(0, ps.limit);
 		const oldestNoteId = ascending ? redisResultIds[0] : redisResultIds[redisResultIds.length - 1];
@@ -186,7 +207,7 @@ export class FanoutTimelineEndpointService {
 
 				readFromRedis += noteIds.length;
 
-				const gotFromDb = await this.getAndFilterFromDb(noteIds, filter, idCompare);
+				const gotFromDb = await this.getAndFilterFromDb(noteIds, filter, idCompare, forPacking);
 				redisTimeline.push(...gotFromDb);
 				lastSuccessfulRate = gotFromDb.length / noteIds.length;
 
@@ -214,7 +235,7 @@ export class FanoutTimelineEndpointService {
 		return await ps.dbFallback(ps.untilId, ps.sinceId, ps.limit);
 	}
 
-	private async getAndFilterFromDb(noteIds: string[], noteFilter: NoteFilter, idCompare: (a: string, b: string) => number): Promise<MiNote[]> {
+	private async getAndFilterFromDb(noteIds: string[], noteFilter: NoteFilter, idCompare: (a: string, b: string) => number, forPacking: boolean): Promise<MiNote[]> {
 		const query = this.notesRepository.createQueryBuilder('note')
 			.where('note.id IN (:...noteIds)', { noteIds: noteIds })
 			.innerJoinAndSelect('note.user', 'user')
@@ -223,6 +244,15 @@ export class FanoutTimelineEndpointService {
 			.leftJoinAndSelect('reply.user', 'replyUser')
 			.leftJoinAndSelect('renote.user', 'renoteUser')
 			.leftJoinAndSelect('note.channel', 'channel');
+
+		// Raw-note callers such as the ActivityPub outbox use the full entities.
+		if (forPacking) {
+			query.select([
+				'note', 'reply', 'renote',
+				...['user', 'replyUser', 'renoteUser'].flatMap(alias => timelineUserColumns.map(column => `${alias}.${column}`)),
+				...timelineChannelColumns.map(column => `channel.${column}`),
+			]);
+		}
 
 		const notes = (await query.getMany()).filter(noteFilter);
 

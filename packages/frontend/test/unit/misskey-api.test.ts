@@ -4,7 +4,8 @@
  */
 
 import { afterEach, expect, test, vi } from 'vitest';
-import { misskeyApi } from '@/utility/misskey-api.js';
+import { misskeyApi, misskeyApiGet } from '@/utility/misskey-api.js';
+import * as relativeTimeClock from '@/utility/relative-time-clock.js';
 
 const state = vi.hoisted(() => ({ account: null as { token: string } | null }));
 
@@ -35,4 +36,29 @@ test.each([
 	expect(headers.get('Authorization')).toBe(credential ? `Bearer ${credential}` : 'anonymous');
 	expect(JSON.parse(String(options.body))).toStrictEqual(credential === undefined ? { detail: true } : { detail: true, i: credential });
 	expect(headers.get('X-Client-Transaction-Id')).toMatch(/^[0-9a-f]{32}-auth-test-[0-9a-f]{32}$/);
+});
+
+test('offers only successful POST responses to the relative clock', async () => {
+	const success = new Response('{}');
+	const noContent = new Response(null, { status: 204 });
+	const observe = vi.spyOn(relativeTimeClock, 'observeApiPostDate');
+	const fetch = vi.spyOn(window, 'fetch')
+		.mockClear()
+		.mockResolvedValueOnce(new Response('{}', { status: 400 }))
+		.mockResolvedValueOnce(new Response('invalid-json'))
+		.mockRejectedValueOnce(new Error('request failed'))
+		.mockResolvedValueOnce(new Response('{}'))
+		.mockResolvedValueOnce(success)
+		.mockResolvedValueOnce(noContent);
+
+	await expect(misskeyApi('meta')).rejects.toEqual({});
+	await expect(misskeyApi('meta')).rejects.toThrow();
+	await expect(misskeyApi('meta')).rejects.toThrow('request failed');
+	await expect(misskeyApiGet('meta')).resolves.toEqual({});
+	expect(observe).not.toHaveBeenCalled();
+
+	await expect(misskeyApi('meta')).resolves.toEqual({});
+	await expect(misskeyApi('meta')).resolves.toBeUndefined();
+	expect(observe.mock.calls.map(([response]) => response)).toEqual([success, noContent]);
+	expect(fetch).toHaveBeenCalledTimes(6);
 });

@@ -10,6 +10,7 @@ import { time as gtagTime } from 'vue-gtag';
 import { $i } from '@/i.js';
 import { miLocalStorage } from '@/local-storage.js';
 import { instance } from '@/instance.js';
+import { observeApiPostDate, readClock } from '@/utility/relative-time-clock.js';
 export const pendingApiRequestsCount = ref(0);
 
 let id: string | null = miLocalStorage.getItem('id');
@@ -31,13 +32,13 @@ export function generateClientTransactionId(initiator: string) {
 function handleResponse<_ResT>(
 	resolve: (value: (_ResT | PromiseLike<_ResT>)) => void,
 	reject: (reason?: any) => void,
-): ((value: Response<any, any>) => (void | PromiseLike<void>)) {
+	onSuccess?: (response: globalThis.Response) => void,
+): (response: globalThis.Response) => Promise<void> {
 	return async (res) => {
-		if (res.ok && res.status !== 204) {
-			const body = await res.json();
+		if (res.ok) {
+			const body = res.status === 204 ? undefined : await res.json();
+			onSuccess?.(res);
 			resolve(body);
-		} else if (res.status === 204) {
-			resolve(undefined as _ResT); // void -> undefined
 		} else {
 			// エラー応答で JSON.parse に失敗した場合は HTTP ステータスコードとメッセージを返す
 			const body = await res
@@ -88,7 +89,7 @@ export function misskeyApi<
 		if (token !== undefined) data.i = token;
 
 		// Send request
-		const initiateTime = Date.now();
+		const started = readClock();
 		window.fetch(`${apiUrl}/${endpoint}`, {
 			method: 'POST',
 			body: JSON.stringify(data),
@@ -104,11 +105,11 @@ export function misskeyApi<
 				gtagTime({
 					event_category: 'api',
 					event_label: `/${endpoint}`,
-					value: Date.now() - initiateTime,
+					value: Date.now() - started.wallTime,
 				});
 			}
 			return res;
-		}).then(handleResponse(resolve, reject)).catch(reject);
+		}).then(handleResponse(resolve, reject, res => observeApiPostDate(res, started))).catch(reject);
 	});
 
 	promise.then(onFinally, onFinally);

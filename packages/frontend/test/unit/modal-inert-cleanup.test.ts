@@ -4,7 +4,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest';
-import { cleanup, render } from '@testing-library/vue';
+import { cleanup, fireEvent, render } from '@testing-library/vue';
 import { defineComponent, h, nextTick, toHandlers } from 'vue';
 import MkModal from '@/components/MkModal.vue';
 import MkWaitingDialog from '@/components/MkWaitingDialog.vue';
@@ -25,6 +25,22 @@ async function flush() {
 }
 
 describe('MkModal', () => {
+	test('skips observing content removed before the first layout', async () => {
+		const original = window.ResizeObserver;
+		const observe = vi.fn();
+		window.ResizeObserver = class extends original {
+			observe = observe;
+		};
+		try {
+			const { unmount } = render(MkModal, { props: { preferType: 'dialog' } });
+			unmount();
+			await flush();
+			expect(observe).not.toHaveBeenCalled();
+		} finally {
+			window.ResizeObserver = original;
+		}
+	});
+
 	test('releases the focus trap when unmounted before its closing transition ends', async () => {
 		const page = appendToBody();
 		const { unmount } = render(MkModal, {
@@ -50,7 +66,7 @@ describe('MkModal', () => {
 
 		unmount();
 
-		expect(anchor.style.pointerEvents).toBe('auto');
+		expect(anchor.style.pointerEvents).toBe('');
 	});
 
 	test('restores the previous anchor when the anchor element changes', async () => {
@@ -65,7 +81,7 @@ describe('MkModal', () => {
 		await rerender({ preferType: 'popup', anchorElement: second });
 		await flush();
 
-		expect(first.style.pointerEvents).toBe('auto');
+		expect(first.style.pointerEvents).toBe('');
 		expect(second.style.pointerEvents).toBe('none');
 	});
 
@@ -86,6 +102,92 @@ describe('MkModal', () => {
 		unmount();
 
 		expect(page.inert).toBe(false);
+	});
+
+	test('restores and re-applies the anchor lock as a controlled modal hides and reopens', async () => {
+		const previouslyFocused = appendToBody('button');
+		const anchor = appendToBody('button');
+		anchor.style.pointerEvents = 'all';
+		previouslyFocused.focus();
+		const { rerender, unmount } = render(MkModal, {
+			props: { preferType: 'popup', anchorElement: anchor, manualShowing: false },
+			slots: { default: () => h('div', 'content') },
+		});
+
+		expect(anchor.style.pointerEvents).toBe('all');
+		expect(document.activeElement).toBe(previouslyFocused);
+		await rerender({ manualShowing: true });
+		expect(anchor.style.pointerEvents).toBe('none');
+		await rerender({ manualShowing: false });
+		expect(anchor.style.pointerEvents).toBe('all');
+		expect(document.activeElement).toBe(anchor);
+		await rerender({ manualShowing: true });
+		expect(anchor.style.pointerEvents).toBe('none');
+		unmount();
+		expect(anchor.style.pointerEvents).toBe('all');
+	});
+
+	test('keeps a shared anchor locked until both popups close', async () => {
+		const anchor = appendToBody('button');
+		const options = {
+			props: { preferType: 'popup' as const, anchorElement: anchor },
+			slots: { default: () => h('div', 'content') },
+		};
+		const first = render(MkModal, options);
+		const second = render(MkModal, options);
+		await flush();
+
+		first.unmount();
+		expect(anchor.style.pointerEvents).toBe('none');
+		second.unmount();
+		expect(anchor.style.pointerEvents).toBe('');
+	});
+
+	test('emits one background click for a tap with compatibility mouse events', async () => {
+		const { emitted, getByTestId } = render(MkModal, {
+			slots: { default: () => h('div', 'content') },
+		});
+		const backdrop = getByTestId('bg');
+
+		await fireEvent.pointerDown(backdrop, { pointerType: 'touch' });
+		await fireEvent.pointerUp(backdrop, { pointerType: 'touch' });
+		await fireEvent.mouseDown(backdrop);
+		await fireEvent.mouseUp(backdrop);
+		await fireEvent.click(backdrop, { detail: 1 });
+
+		expect(emitted('click')).toHaveLength(1);
+	});
+
+	test('dismisses the popup once when the backdrop is right-clicked', async () => {
+		const { emitted, getByTestId } = render(MkModal, {
+			props: { preferType: 'popup' },
+			slots: { default: () => h('div', 'content') },
+		});
+		const backdrop = getByTestId('bg');
+		await fireEvent.pointerDown(backdrop, { button: 2, pointerType: 'mouse' });
+		await fireEvent.mouseDown(backdrop, { button: 2 });
+		await fireEvent.contextMenu(backdrop, { button: 2 });
+		await fireEvent.pointerUp(backdrop, { button: 2, pointerType: 'mouse' });
+		await fireEvent.mouseUp(backdrop, { button: 2 });
+		expect(emitted('click')).toHaveLength(1);
+	});
+
+	test('keeps the modal open after dragging from its panel and accepts the next background tap', async () => {
+		const { emitted, getByTestId } = render(MkModal, {
+			slots: { default: () => h('div', { 'data-testid': 'panel' }, 'content') },
+		});
+		const panel = getByTestId('panel');
+		const content = panel.parentElement!;
+
+		await fireEvent.pointerDown(panel, { pointerType: 'mouse' });
+		await fireEvent.pointerUp(content, { pointerType: 'mouse' });
+		await fireEvent.click(content, { detail: 1 });
+		expect(emitted('click')).toBeUndefined();
+
+		await fireEvent.pointerDown(content, { pointerType: 'touch' });
+		await fireEvent.pointerUp(content, { pointerType: 'touch' });
+		await fireEvent.click(content, { detail: 1 });
+		expect(emitted('click')).toHaveLength(1);
 	});
 });
 

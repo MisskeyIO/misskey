@@ -89,24 +89,36 @@ describe('decodeBlurhash', () => {
 
 describe('handleBlurhashDecodeRequest', () => {
 	test('decodes a valid request at the worker resolution', () => {
-		const response = handleBlurhashDecodeRequest({ id: 'view-1', hash: 'LEHV6nWB2yk8pyo0adR*.7kCMdnj' });
+		const response = handleBlurhashDecodeRequest({ id: 'view-1', requestId: 1, hash: '000000' });
 
 		expect(response?.id).toBe('view-1');
-		expect(response?.hash).toBe('LEHV6nWB2yk8pyo0adR*.7kCMdnj');
+		expect(response?.requestId).toBe(1);
+		expect(response?.hash).toBe('000000');
 		expect(response?.pixels).toHaveLength(BLURHASH_DECODE_SIZE * BLURHASH_DECODE_SIZE * 4);
 	});
 
 	test('answers an invalid hash with null pixels', () => {
-		expect(handleBlurhashDecodeRequest({ id: 'view-1', hash: '!' })).toEqual({ id: 'view-1', hash: '!', pixels: null });
+		expect(handleBlurhashDecodeRequest({ id: 'view-1', requestId: 1, hash: '!' })).toEqual({
+			id: 'view-1', requestId: 1, hash: '!', pixels: null,
+		});
 	});
 
-	test.each([null, 'hash', { id: 1, hash: 'LEHV6nWB2yk8pyo0adR*.7kCMdnj' }, { id: 'view-1' }])('ignores malformed message %j', (data) => {
+	test.each([
+		null,
+		'hash',
+		{ id: 1, requestId: 1, hash: '000000' },
+		{ id: 'view-1', requestId: '1', hash: '000000' },
+		{ id: 'view-1', requestId: 1 },
+	])('ignores malformed message %j', (data) => {
 		expect(handleBlurhashDecodeRequest(data)).toBeNull();
 	});
 });
 
 class FakeWorker implements BlurhashWorkerPort {
 	public onmessage: ((event: MessageEvent<BlurhashDecodeResponse>) => void) | null = null;
+	public onerror: ((event: ErrorEvent) => void) | null = null;
+	public onmessageerror: ((event: MessageEvent) => void) | null = null;
+	public readonly terminate = vi.fn();
 	public readonly requests: BlurhashDecodeRequest[] = [];
 
 	public postMessage(message: BlurhashDecodeRequest): void {
@@ -122,7 +134,7 @@ class FakeWorker implements BlurhashWorkerPort {
 }
 
 describe('BlurhashDecoder', () => {
-	const hash = 'LEHV6nWB2yk8pyo0adR*.7kCMdnj';
+	const hash = buildHash(2, 1, 0x808080, [[18, 9, 9]]);
 
 	test('shares one lazily created worker and routes each response only to its view', () => {
 		const worker = new FakeWorker();
@@ -135,7 +147,7 @@ describe('BlurhashDecoder', () => {
 		decoder.decode('view-1', hash, first);
 		decoder.decode('view-2', hash, second);
 		expect(createWorker).toHaveBeenCalledOnce();
-		expect(worker.requests).toEqual([{ id: 'view-1', hash }, { id: 'view-2', hash }]);
+		expect(worker.requests).toEqual([{ id: 'view-1', requestId: 1, hash }, { id: 'view-2', requestId: 2, hash }]);
 
 		worker.respond(worker.requests[1]);
 		expect(first).not.toHaveBeenCalled();
@@ -156,7 +168,7 @@ describe('BlurhashDecoder', () => {
 		expect(callback).not.toHaveBeenCalled();
 	});
 
-	test('keeps delivering to a view that requested a new hash before the old one returned', () => {
+	test('only delivers the latest request for a view', () => {
 		const worker = new FakeWorker();
 		const decoder = new BlurhashDecoder(() => worker);
 		const callback = vi.fn();
@@ -167,7 +179,94 @@ describe('BlurhashDecoder', () => {
 		worker.respond(worker.requests[0]);
 		worker.respond(worker.requests[1]);
 
-		expect(callback.mock.calls.map(([decodedHash]) => decodedHash)).toEqual([hash, nextHash]);
+		expect(callback.mock.calls.map(([decodedHash]) => decodedHash)).toEqual([nextHash]);
+	});
+
+	test('ignores a cancelled response even if the same view asks for the same hash again', () => {
+		const worker = new FakeWorker();
+		const decoder = new BlurhashDecoder(() => worker);
+		const cancelled = vi.fn();
+		const latest = vi.fn();
+
+		decoder.decode('view-1', hash, cancelled);
+		decoder.cancel('view-1');
+		decoder.decode('view-1', hash, latest);
+		worker.respond(worker.requests[0]);
+		expect(latest).not.toHaveBeenCalled();
+
+		worker.respond(worker.requests[1]);
+		expect(cancelled).not.toHaveBeenCalled();
+		expect(latest).toHaveBeenCalledOnce();
+	});
+
+	test.each([hash, '!'])('releases the callback once the worker answers %s', (requestedHash) => {
+		const worker = new FakeWorker();
+		const decoder = new BlurhashDecoder(() => worker);
+		const callback = vi.fn();
+
+		decoder.decode('view-1', requestedHash, callback);
+		worker.respond(worker.requests[0]);
+		worker.respond(worker.requests[0]);
+
+		expect(callback).toHaveBeenCalledOnce();
+	});
+
+	test.each(['error', 'messageerror'] as const)('releases a worker and pending callbacks on %s, then decodes the next request', (event) => {
+		const brokenWorker = new FakeWorker();
+		const nextWorker = new FakeWorker();
+		const createWorker = vi.fn().mockReturnValueOnce(brokenWorker).mockReturnValueOnce(nextWorker);
+		const decoder = new BlurhashDecoder(createWorker);
+		const failed = vi.fn();
+		const next = vi.fn();
+
+		decoder.decode('view-1', hash, failed);
+		const lateMessageHandler = brokenWorker.onmessage;
+		if (event === 'error') {
+			brokenWorker.onerror?.(new ErrorEvent('error'));
+		} else {
+			brokenWorker.onmessageerror?.(new MessageEvent('messageerror'));
+		}
+		expect(brokenWorker.terminate).toHaveBeenCalledOnce();
+		expect(brokenWorker.onmessage).toBeNull();
+		expect(brokenWorker.onerror).toBeNull();
+		expect(brokenWorker.onmessageerror).toBeNull();
+
+		const staleResponse = handleBlurhashDecodeRequest(brokenWorker.requests[0]);
+		if (staleResponse == null) throw new Error('request must be valid');
+		lateMessageHandler?.(new MessageEvent('message', { data: staleResponse }));
+		expect(failed).not.toHaveBeenCalled();
+
+		decoder.decode('view-1', hash, next);
+		lateMessageHandler?.(new MessageEvent('message', { data: staleResponse }));
+		expect(next).not.toHaveBeenCalled();
+
+		nextWorker.respond(nextWorker.requests[0]);
+		expect(next).toHaveBeenCalledOnce();
+		expect(createWorker).toHaveBeenCalledTimes(2);
+	});
+
+	test('recovers from worker creation or message submission failure', () => {
+		const brokenWorker = new FakeWorker();
+		vi.spyOn(brokenWorker, 'postMessage').mockImplementation(() => {
+			throw new DOMException('Message could not be sent', 'DataCloneError');
+		});
+		const nextWorker = new FakeWorker();
+		const createWorker = vi.fn()
+			.mockImplementationOnce(() => { throw new Error('Worker could not be created'); })
+			.mockReturnValueOnce(brokenWorker)
+			.mockReturnValueOnce(nextWorker);
+		const decoder = new BlurhashDecoder(createWorker);
+		const failed = vi.fn();
+		const next = vi.fn();
+
+		expect(() => decoder.decode('view-1', hash, failed)).not.toThrow();
+		expect(() => decoder.decode('view-1', hash, failed)).not.toThrow();
+		expect(brokenWorker.terminate).toHaveBeenCalledOnce();
+		decoder.decode('view-1', hash, next);
+		nextWorker.respond(nextWorker.requests[0]);
+
+		expect(failed).not.toHaveBeenCalled();
+		expect(next).toHaveBeenCalledOnce();
 	});
 
 	test('decodes synchronously when no worker is available', () => {

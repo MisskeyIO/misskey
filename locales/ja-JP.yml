@@ -1678,6 +1678,7 @@ _settings:
   useStickyIcons: "アイコンをスクロールに追従させる"
   enableHighQualityImagePlaceholders: "高品質な画像のプレースホルダを表示"
   uiAnimations: "UIのアニメーション"
+  showBirthdayConfettiWithoutUiAnimations: "UIのアニメーションをオフにしても、誕生日のユーザーのプロフィールで紙吹雪を表示する"
   showNavbarSubButtons: "ナビゲーションバーに副ボタンを表示"
   ifOn: "オンのとき"
   ifOff: "オフのとき"

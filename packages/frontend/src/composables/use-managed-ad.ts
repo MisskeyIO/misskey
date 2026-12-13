@@ -317,7 +317,12 @@ export function isMkAdSelf(
 	origin: string,
 	managed: boolean,
 ): boolean {
-	return !managed && (ad?.url.startsWith(origin) ?? false);
+	if (managed || ad == null) return false;
+	try {
+		return new URL(ad.url).origin === origin;
+	} catch {
+		return false;
+	}
 }
 
 export interface ManagedAdQuery {
@@ -820,7 +825,7 @@ export function useManagedAd(o: ManagedAdOptions): UseManagedAdReturn {
 			[...(o.slotEl.value?.querySelectorAll('img') ?? [])].find(
 				(x) => x.src === want,
 			) ?? null;
-		if (found == null) return; // isSensitive で伏せている間は <img> が無い → 表示されるまで計測しない
+		if (found == null) return; // センシティブ広告の開示前は画像の src がないため計測しない
 		img = found;
 		if (img.complete && (!img.currentSrc || img.currentSrc === want)) {
 			if (img.naturalWidth > 0) onImgLoad();

@@ -689,6 +689,14 @@ SPDX-License-Identifier: AGPL-3.0-only
 							</MkPreferenceContainer>
 						</SearchMarker>
 
+						<SearchMarker :keywords="['animation', 'birthday', 'confetti', 'motion']">
+							<MkPreferenceContainer k="showBirthdayConfettiWithoutUiAnimations">
+								<MkSwitch v-model="showBirthdayConfettiWithoutUiAnimations">
+									<template #label><SearchLabel>{{ i18n.ts._settings.showBirthdayConfettiWithoutUiAnimations }}</SearchLabel></template>
+								</MkSwitch>
+							</MkPreferenceContainer>
+						</SearchMarker>
+
 						<SearchMarker :keywords="['animation', 'image', 'photo', 'picture', 'media', 'thumbnail', 'gif']">
 							<MkPreferenceContainer k="disableShowingAnimatedImages">
 								<MkSwitch :modelValue="!disableShowingAnimatedImages" @update:modelValue="v => disableShowingAnimatedImages = !v">
@@ -1022,6 +1030,7 @@ const chatSendOnEnter = prefer.model('chat.sendOnEnter');
 const useStickyIcons = prefer.model('useStickyIcons');
 const enableHighQualityImagePlaceholders = prefer.model('enableHighQualityImagePlaceholders');
 const reduceAnimation = prefer.model('animation', v => !v, v => !v);
+const showBirthdayConfettiWithoutUiAnimations = prefer.model('showBirthdayConfettiWithoutUiAnimations');
 const animatedMfm = prefer.model('animatedMfm');
 const disableShowingAnimatedImages = prefer.model('disableShowingAnimatedImages');
 const keepScreenOn = prefer.model('keepScreenOn');

@@ -8,7 +8,7 @@
 
 import type { GtagConsentParams } from '@/types/gtag.js';
 import { generateClientTransactionId } from '@/utility/misskey-api.js';
-import { miLocalStorage } from '@/local-storage.js';
+import { miLocalStorage, onGtagConsentChange } from '@/local-storage.js';
 import { instance } from '@/instance.js';
 
 export interface UsageReport {
@@ -18,34 +18,61 @@ export interface UsageReport {
 	a: string;
 }
 
-let disableUsageReport = !instance.googleAnalyticsId;
+const analyticsEnabled = !!instance.googleAnalyticsId;
 
 const USAGE_REPORT_BUFFER_MS = 1000;
 const usageReportBuffer: UsageReport[] = [];
+let pendingUsageReport: UsageReport[] | null = null;
 let usageReportBufferTimer: number | null = null;
 
-export function usageReport(data: UsageReport) {
-	if (disableUsageReport) return;
-
-	usageReportBuffer.push(data);
-	if (usageReportBufferTimer === null) {
-		usageReportBufferTimer = window.setTimeout(() => {
-			sendUsageReport();
-		}, USAGE_REPORT_BUFFER_MS);
+function hasAdUserDataConsent(readConsent: () => GtagConsentParams | undefined): boolean {
+	try {
+		return readConsent()?.ad_user_data === 'granted';
+	} catch (error) {
+		// Invalid or inaccessible consent must not interrupt ad display or navigation.
+		if (error instanceof SyntaxError || (error instanceof DOMException && error.name === 'SecurityError')) return false;
+		throw error;
 	}
 }
 
-export function sendUsageReport() {
-	if (usageReportBuffer.length === 0) return;
-	const payload = usageReportBuffer.splice(0, usageReportBuffer.length);
-	usageReportBufferTimer = null;
+function isUsageReportAllowed(): boolean {
+	return analyticsEnabled && hasAdUserDataConsent(() => miLocalStorage.getItemAsJson('gtagConsent') as GtagConsentParams | undefined);
+}
 
-	const gtagConsent = miLocalStorage.getItemAsJson('gtagConsent') as GtagConsentParams | undefined;
-	if (!gtagConsent || gtagConsent.ad_user_data !== 'granted') {
-		console.log('Usage report is not sent because the user has not consented to sharing data about ad interactions.');
-		disableUsageReport = true;
+function clearUsageReportTimer(): void {
+	if (usageReportBufferTimer !== null) window.clearTimeout(usageReportBufferTimer);
+	usageReportBufferTimer = null;
+}
+
+if (analyticsEnabled) {
+	onGtagConsentChange(value => {
+		if (value !== null && hasAdUserDataConsent(() => JSON.parse(value) as GtagConsentParams)) return;
+
+		clearUsageReportTimer();
+		usageReportBuffer.length = 0;
+		if (pendingUsageReport) pendingUsageReport.length = 0;
+		pendingUsageReport = null;
+	});
+}
+
+export function usageReport(data: UsageReport) {
+	if (!isUsageReportAllowed()) return;
+
+	usageReportBuffer.push(data);
+	// 通常のリンク遷移でページが閉じる前に、広告クリックを送信経路へ渡す。
+	if (data.e === 'a' && data.a === 'c') {
+		sendUsageReport(true);
 		return;
 	}
+	usageReportBufferTimer ??= window.setTimeout(() => sendUsageReport(), USAGE_REPORT_BUFFER_MS);
+}
+
+export function sendUsageReport(beforeNavigation = false) {
+	if (usageReportBuffer.length === 0) return;
+	const payload = usageReportBuffer.splice(0, usageReportBuffer.length);
+	clearUsageReportTimer();
+
+	if (!isUsageReportAllowed()) return;
 
 	const fallback = () => {
 		window.fetch('/api/usage', {
@@ -70,8 +97,18 @@ export function sendUsageReport() {
 			return;
 		}
 
+		// ready may never resolve. Avoid queuing another batch behind it.
+		if (beforeNavigation || pendingUsageReport != null) {
+			fallback();
+			return;
+		}
+
+		pendingUsageReport = payload;
+		const canSend = () => payload.length > 0 && isUsageReportAllowed();
 		navigator.serviceWorker.ready
 			.then(registration => {
+				if (!canSend()) return;
+
 				if (!registration.active) {
 					fallback();
 					return;
@@ -83,7 +120,10 @@ export function sendUsageReport() {
 				});
 			})
 			.catch(() => {
-				fallback();
+				if (canSend()) fallback();
+			})
+			.finally(() => {
+				if (pendingUsageReport === payload) pendingUsageReport = null;
 			});
 		return;
 	}

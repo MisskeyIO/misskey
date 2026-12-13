@@ -41,7 +41,8 @@ export class GetterService {
 
 	@bindThis
 	public async getNoteWithRelations(noteId: MiNote['id']) {
-		const note = await this.notesRepository.findOne({
+		// The primary key already limits the result to one note. Avoid the joined take: 1 prequery.
+		const [note] = await this.notesRepository.find({
 			where: { id: noteId },
 			relations: {
 				user: true,

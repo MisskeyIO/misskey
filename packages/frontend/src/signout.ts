@@ -19,7 +19,10 @@ export async function signout() {
 	waiting();
 
 	if (store.s.enablePreferencesAutoCloudBackup) {
-		await cloudBackup();
+		await cloudBackup().catch(() => {
+			// トークン失効時など、バックアップできなくてもログアウトは続ける。
+			console.warn('Failed to back up preferences on signout');
+		});
 	}
 
 	window.document.cookie.split(';').forEach((cookie) => {

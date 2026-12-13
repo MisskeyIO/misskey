@@ -16,6 +16,8 @@ import { HttpRequestService } from '@/core/HttpRequestService.js';
 import { bindThis } from '@/decorators.js';
 import { FederatedInstanceService } from '@/core/FederatedInstanceService.js';
 
+const metadataLifetime = 1000 * 60 * 60 * 24;
+
 type NodeInfo = {
 	openRegistrations?: unknown;
 	software?: {
@@ -65,14 +67,17 @@ export class FetchInstanceMetadataService {
 
 	@bindThis
 	public async fetchInstanceMetadata(instance: MiInstance, force = false): Promise<void> {
+		if (!force && instance.infoUpdatedAt && Date.now() - instance.infoUpdatedAt.getTime() < metadataLifetime) return;
+
 		const host = instance.host;
 		// Acquire mutex to ensure no parallel runs
-		if (!await this.tryLock(host) && !force) return;
+		const locked = await this.tryLock(host);
+		if (!locked && !force) return;
 		try {
 			if (!force) {
 				const _instance = await this.federatedInstanceService.fetchOrRegister(host);
 				const now = Date.now();
-				if (_instance && _instance.infoUpdatedAt && (now - _instance.infoUpdatedAt.getTime() < 1000 * 60 * 60 * 24)) {
+				if (_instance?.infoUpdatedAt && (now - _instance.infoUpdatedAt.getTime() < metadataLifetime)) {
 					// unlock at the finally caluse
 					return;
 				}
@@ -120,7 +125,7 @@ export class FetchInstanceMetadataService {
 		} catch (e) {
 			this.logger.error(`Failed to update metadata of ${instance.host}: ${e}`, { error: e });
 		} finally {
-			await this.unlock(host);
+			if (locked) await this.unlock(host);
 		}
 	}
 

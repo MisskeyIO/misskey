@@ -20379,6 +20379,8 @@ export interface operations {
                     /** @default false */
                     isSensitive?: boolean;
                     /** @default false */
+                    ignoreAlwaysMarkNsfw?: boolean;
+                    /** @default false */
                     force?: boolean;
                     /**
                      * Format: binary

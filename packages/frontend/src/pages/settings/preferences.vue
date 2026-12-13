@@ -167,9 +167,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 								</MkPreferenceContainer>
 							</SearchMarker>
 
-							<SearchMarker :keywords="['dimension']">
+							<SearchMarker v-if="isDimensionEnabled" :keywords="['dimension']">
 								<MkPreferenceContainer k="dimension">
-									<MkInput v-model="dimension" type="number" :min="0" :max="instance.dimensions" :step="1" manualSave>
+									<MkInput v-model="dimension" type="number" :min="0" :max="maxDimension" :step="1" manualSave>
 										<template #label><SearchLabel>{{ i18n.ts.dimension }}</SearchLabel></template>
 										<template #caption>{{ i18n.ts.dimensionDescription }}</template>
 									</MkInput>
@@ -591,7 +591,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 								<MkPreferenceContainer k="enablePullToRefresh">
 									<MkSwitch v-model="enablePullToRefresh">
 										<template #label><SearchLabel>{{ i18n.ts._settings.enablePullToRefresh }}</SearchLabel></template>
-										<template #caption><SearchText>{{ i18n.ts._settings.enablePullToRefresh_description }}</SearchText></template>
 									</MkSwitch>
 								</MkPreferenceContainer>
 							</SearchMarker>
@@ -686,6 +685,14 @@ SPDX-License-Identifier: AGPL-3.0-only
 								<MkSwitch :modelValue="!reduceAnimation" @update:modelValue="v => reduceAnimation = !v">
 									<template #label><SearchLabel>{{ i18n.ts._settings.uiAnimations }}</SearchLabel></template>
 									<template #caption><SearchText>{{ i18n.ts.turnOffToImprovePerformance }}</SearchText></template>
+								</MkSwitch>
+							</MkPreferenceContainer>
+						</SearchMarker>
+
+						<SearchMarker :keywords="['animation', 'birthday', 'confetti', 'motion']">
+							<MkPreferenceContainer k="showBirthdayConfettiWithoutUiAnimations">
+								<MkSwitch v-model="showBirthdayConfettiWithoutUiAnimations">
+									<template #label><SearchLabel>{{ i18n.ts._settings.showBirthdayConfettiWithoutUiAnimations }}</SearchLabel></template>
 								</MkSwitch>
 							</MkPreferenceContainer>
 						</SearchMarker>
@@ -955,6 +962,7 @@ import MkFeatureBanner from '@/components/MkFeatureBanner.vue';
 import { globalEvents } from '@/events.js';
 import { claimAchievement } from '@/utility/achievements.js';
 import { instance } from '@/instance.js';
+import { isDimensionEnabled, maxDimension } from '@/utility/dimension.js';
 import { ensureSignin } from '@/i.js';
 import { configureSensitiveContentConsent, sensitiveContentConsent } from '@/utility/sensitive-content-consent.js';
 import MkTagItem from '@/components/MkTagItem.vue';
@@ -1022,6 +1030,7 @@ const chatSendOnEnter = prefer.model('chat.sendOnEnter');
 const useStickyIcons = prefer.model('useStickyIcons');
 const enableHighQualityImagePlaceholders = prefer.model('enableHighQualityImagePlaceholders');
 const reduceAnimation = prefer.model('animation', v => !v, v => !v);
+const showBirthdayConfettiWithoutUiAnimations = prefer.model('showBirthdayConfettiWithoutUiAnimations');
 const animatedMfm = prefer.model('animatedMfm');
 const disableShowingAnimatedImages = prefer.model('disableShowingAnimatedImages');
 const keepScreenOn = prefer.model('keepScreenOn');

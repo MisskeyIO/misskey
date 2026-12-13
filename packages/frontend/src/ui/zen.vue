@@ -61,6 +61,8 @@ function goToDeck() {
 	display: flex;
 	flex-direction: column;
 	height: 100dvh;
+	box-sizing: border-box;
+	padding-top: var(--MI-safeAreaTop);
 }
 
 .deckNav {

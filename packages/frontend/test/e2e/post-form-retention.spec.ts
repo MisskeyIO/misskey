@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { devices } from '@playwright/test';
 import { test, expect } from './fixtures.js';
 import { api } from './shared.js';
 import { BASE_URL, registerUser, resetState, signIn } from './utils.js';
@@ -18,6 +19,85 @@ async function closeForm(page: Page) {
 	await page.getByTestId('post-form-text').press('Escape');
 	await expect(page.getByTestId('post-form-text')).toHaveCount(0);
 }
+
+test.describe('タッチ操作で通知から返信する', () => {
+	const { hasTouch, isMobile, viewport, userAgent, deviceScaleFactor } = devices['Pixel 7'];
+	test.use({ hasTouch, isMobile, viewport, userAgent, deviceScaleFactor });
+
+	test('リプライ通知から入力を保持して下書きへ保存し、通知とノート詳細の両方から返信できる', async ({ page }) => {
+		await resetState();
+		const admin = await registerUser('admin', 'pass', true);
+		const author = await registerUser('reply_author', 'pass');
+		await api(BASE_URL, 'i/registry/set', {
+			i: admin.token, scope: ['client', 'base'], key: 'accountSetupWizard', value: -1,
+		});
+		const { createdNote: original } = await api(BASE_URL, 'notes/create', { i: admin.token, text: 'Original post' });
+		const { createdNote: reply } = await api(BASE_URL, 'notes/create', {
+			i: author.token, text: 'Incoming reply', replyId: original.id,
+		});
+
+		await signIn(page, 'admin', 'pass');
+		await page.locator('button:has(> div > i.ti-bell)').tap();
+		await expect(page).toHaveURL(/\/my\/notifications$/);
+		const notification = page.locator('[data-scroll-anchor]').filter({ hasText: 'Incoming reply' });
+		const replyButton = notification.locator('footer button:has(> i.ti-arrow-back-up)');
+		const textarea = page.getByTestId('post-form-text');
+		const cancel = form(page).locator('header button:has(> i.ti-x)');
+
+		await replyButton.tap();
+		await expect(textarea).toHaveValue('@reply_author ');
+		await textarea.fill('@reply_author Draft from notification');
+		await cancel.tap();
+		await expect(textarea).toHaveCount(0);
+
+		await replyButton.tap();
+		await expect(textarea).toHaveValue('@reply_author Draft from notification');
+		await form(page).locator('button:has(> i.ti-dots)').tap();
+		const saved = page.waitForResponse(response => new URL(response.url()).pathname === '/api/notes/drafts/create');
+		await page.getByRole('menuitem', { name: /下書きへ保存|Save to Draft/ }).tap();
+		const savedResponse = await saved;
+		expect(savedResponse.ok()).toBe(true);
+		expect(savedResponse.request().postDataJSON()).toMatchObject({
+			replyId: reply.id, text: '@reply_author Draft from notification',
+		});
+		const drafts = await api(BASE_URL, 'notes/drafts/list', { i: admin.token, scheduled: false });
+		expect(drafts).toMatchObject([{ replyId: reply.id, text: '@reply_author Draft from notification' }]);
+		await expect(textarea).toHaveValue('');
+		await expect.poll(() => textarea.evaluate(el => el.closest('[inert]') === null)).toBe(true);
+		await cancel.tap();
+		await expect(textarea).toHaveCount(0);
+
+		await replyButton.tap();
+		await expect(textarea).toHaveValue('@reply_author ');
+		await textarea.fill('Reply from notification');
+		const sent = page.waitForResponse(response => new URL(response.url()).pathname === '/api/notes/create');
+		await page.getByTestId('post-form-submit').tap();
+		const sentResponse = await sent;
+		expect(sentResponse.ok()).toBe(true);
+		const replies = () => api(BASE_URL, 'notes/replies', { i: admin.token, noteId: reply.id });
+		expect(await replies()).toMatchObject([{
+			replyId: reply.id, userId: admin.id, text: 'Reply from notification',
+		}]);
+		await expect(textarea).toHaveCount(0);
+
+		await notification.locator(`a[href="/notes/${reply.id}"]`).first().tap();
+		await expect(page).toHaveURL(`${BASE_URL}/notes/${reply.id}`);
+		await page.locator('article footer button:has(> i.ti-arrow-back-up)').first().tap();
+		await expect(textarea).toHaveValue('@reply_author ');
+		await textarea.fill('@reply_author Reply from note details');
+		const posted = page.waitForResponse(response => new URL(response.url()).pathname === '/api/notes/create');
+		await page.getByTestId('post-form-submit').tap();
+		const postedResponse = await posted;
+		expect(postedResponse.ok()).toBe(true);
+		expect(postedResponse.request().postDataJSON()).toMatchObject({
+			replyId: reply.id, text: '@reply_author Reply from note details',
+		});
+		expect(await replies()).toMatchObject([
+			{ replyId: reply.id, userId: admin.id, text: '@reply_author Reply from note details' },
+			{ replyId: reply.id, userId: admin.id, text: 'Reply from notification' },
+		]);
+	});
+});
 
 test.describe('投稿フォームの入力保持', () => {
 	let admin: RegisteredUser;
@@ -105,6 +185,7 @@ test.describe('投稿フォームの入力保持', () => {
 	test('下書き保存でフォームを消去し、一覧から復元して保存すると同じ下書きを更新する', async ({ page }) => {
 		const textarea = page.getByTestId('post-form-text');
 		const editingBanner = page.getByTestId('post-form-editing-server-draft');
+
 		async function saveDraft(endpoint: 'create' | 'update') {
 			await form(page).locator('button:has(> i.ti-dots)').click();
 			const saved = page.waitForResponse(response => new URL(response.url()).pathname === `/api/notes/drafts/${endpoint}`);

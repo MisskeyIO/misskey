@@ -241,6 +241,7 @@ export interface InternalEventTypes {
 	roleDeleted: MiRole;
 	roleUpdated: MiRole;
 	userRoleAssigned: MiRoleAssignment;
+	userRoleAssignmentUpdated: Pick<MiRoleAssignment, 'id' | 'userId' | 'expiresAt' | 'memo'>;
 	userRoleUnassigned: MiRoleAssignment;
 	webhookCreated: MiWebhook;
 	webhookDeleted: MiWebhook;

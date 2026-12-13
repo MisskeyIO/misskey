@@ -15,54 +15,52 @@ SPDX-License-Identifier: AGPL-3.0-only
 			[$style.form_vertical]: chosen.place === 'vertical',
 		}]"
 	>
-		<component
-			:is="self ? 'MkA' : 'a'"
-			:class="$style.link"
-			v-bind="self ? {
-				to: chosen.url.substring(local.length),
-			} : {
-				href: chosen.url,
-				rel: 'nofollow noopener',
-				target: '_blank',
-			}"
-			@click="hideSensitive ? showHiddenSensitiveAd($event) : onAdClicked()"
-		>
-			<div :class="[$style.imgBox, (chosen.isSensitive && prefer.s.highlightSensitiveMedia) && $style.sensitive]">
-				<ImgWithBlurhash
-					:class="$style.img"
-					:hash="chosen.imageBlurhash"
-					:src="hideSensitive ? null : chosen.imageUrl"
-					:alt="isManaged(chosen) ? chosen.alt : ''"
-					:forceBlurhash="hideSensitive"
-					:cover="false"
-					:width="adDimensions.width"
-					:height="adDimensions.height"
-					:style="hideSensitive ? 'filter: brightness(0.7);' : null"
-				/>
-				<template v-if="hideSensitive">
-					<div :class="$style.hiddenText">
-						<div :class="$style.hiddenTextWrapper">
-							<b style="display: block;"><i class="ti ti-eye-exclamation"></i> {{ i18n.ts.sensitiveAd }}</b>
-							<span style="display: block;">{{ i18n.ts.clickToShow }}</span>
-						</div>
-					</div>
-				</template>
-			</div>
-			<button class="_button" :class="$style.i" @click.prevent.stop="toggleMenu"><i :class="$style.iIcon" class="ti ti-info-circle"></i></button>
-		</component>
+		<div :class="$style.creative">
+			<component
+				:is="hideSensitive ? 'div' : 'a'"
+				ref="creativeLink"
+				:class="$style.link"
+				:href="hideSensitive ? undefined : chosen.url"
+				:rel="hideSensitive || sameOrigin ? undefined : 'nofollow noopener'"
+				:target="hideSensitive || sameOrigin ? undefined : '_blank'"
+				:aria-label="hideSensitive ? undefined : creativeAlt.trim() || i18n.ts.ads"
+				@click="onAdClicked"
+			>
+				<div :class="[$style.imgBox, (chosen.isSensitive && prefer.s.highlightSensitiveMedia) && $style.sensitive]">
+					<ImgWithBlurhash
+						:class="$style.img"
+						:hash="chosen.imageBlurhash"
+						:src="hideSensitive ? null : chosen.imageUrl"
+						:alt="creativeAlt"
+						:forceBlurhash="hideSensitive"
+						:cover="false"
+						:width="adDimensions.width"
+						:height="adDimensions.height"
+						:style="hideSensitive ? 'filter: brightness(0.7);' : null"
+					/>
+				</div>
+			</component>
+			<button v-if="hideSensitive" ref="revealButton" type="button" class="_button" :class="$style.hiddenText" @click.stop="showHiddenSensitiveAd">
+				<span :class="$style.hiddenTextWrapper">
+					<b style="display: block;"><i class="ti ti-eye-exclamation" aria-hidden="true"></i> {{ i18n.ts.sensitiveAd }}</b>
+					<span style="display: block;">{{ i18n.ts.clickToShow }}</span>
+				</span>
+			</button>
+			<button ref="infoButton" type="button" class="_button" :class="$style.i" :aria-label="i18n.ts.info" @click.stop="toggleMenu"><i :class="$style.iIcon" class="ti ti-info-circle" aria-hidden="true"></i></button>
+		</div>
 	</div>
 	<div v-else :class="$style.menu">
 		<div>Ads by {{ host }}</div>
 		<!--<MkButton class="button" primary>{{ i18n.ts._ad.like }}</MkButton>-->
 		<MkButton v-if="chosen.ratio !== 0" :class="$style.menuButton" @click="reduceFrequency">{{ i18n.ts._ad.reduceFrequencyOfThisAd }}</MkButton>
-		<button class="_textButton" @click="toggleMenu">{{ i18n.ts._ad.back }}</button>
+		<button ref="backButton" type="button" class="_textButton" @click="toggleMenu">{{ i18n.ts._ad.back }}</button>
 	</div>
 </div>
 </template>
 
 <script lang="ts" setup>
 /* eslint-disable id-denylist */
-import { ref, computed, onActivated, onMounted, useTemplateRef, watch } from 'vue';
+import { ref, computed, nextTick, onActivated, onMounted, useTemplateRef, watch } from 'vue';
 import { url as local, host } from '@@/js/config.js';
 import { getScrollContainer } from '@@/js/scroll.js';
 import type { ManagedAdView } from '@/composables/use-managed-ad.js';
@@ -87,11 +85,19 @@ const props = defineProps<{
 }>();
 
 const showMenu = ref(false);
-const toggleMenu = (): void => {
-	showMenu.value = !showMenu.value;
-};
+const creativeLink = useTemplateRef<HTMLElement>('creativeLink');
+const revealButton = useTemplateRef('revealButton');
+const infoButton = useTemplateRef('infoButton');
+const backButton = useTemplateRef('backButton');
 
-const excludeSensitive = computed(() => prefer.s.displayOfSensitiveAds === 'filtered' || sensitiveContentConsent.value === false);
+async function toggleMenu(): Promise<void> {
+	showMenu.value = !showMenu.value;
+	await nextTick();
+	(showMenu.value ? backButton.value : infoButton.value)?.focus();
+}
+
+const displayOfSensitiveAds = prefer.r.displayOfSensitiveAds;
+const excludeSensitive = computed(() => displayOfSensitiveAds.value === 'filtered' || sensitiveContentConsent.value === false);
 
 const choseAd = (): Ad | null => {
 	if (props.specify) {
@@ -154,8 +160,7 @@ const shouldHide = computed(() => {
 
 	const ad = chosen.value;
 	if (!ad?.isSensitive) return false;
-	if (prefer.s.displayOfSensitiveAds === 'filtered') return true;
-	return sensitiveContentConsent.value === false;
+	return excludeSensitive.value;
 });
 
 function reportLegacyView(ad: Ad | ManagedAdView | null): void {
@@ -196,7 +201,8 @@ if (!managedPending.value) {
 	chosen.value = choseAd();
 }
 
-const self = computed(() => isMkAdSelf(chosen.value, local, isManaged(chosen.value)));
+const sameOrigin = computed(() => isMkAdSelf(chosen.value, local, isManaged(chosen.value)));
+const creativeAlt = computed(() => isManaged(chosen.value) ? chosen.value.alt : '');
 
 const adDimensions = computed(() => {
 	switch (chosen.value?.place) {
@@ -212,16 +218,12 @@ function calcHideSensitive(): boolean {
 	const ad = chosen.value;
 	if (!ad?.isSensitive) return false;
 	if (sensitiveContentConsent.value !== true) return true;
-	return prefer.s.displayOfSensitiveAds !== 'always';
+	return displayOfSensitiveAds.value !== 'always';
 }
 
 const hideSensitive = ref(calcHideSensitive());
 
-watch(chosen, () => {
-	hideSensitive.value = calcHideSensitive();
-});
-
-watch([() => prefer.s.displayOfSensitiveAds, () => sensitiveContentConsent.value], () => {
+watch([chosen, displayOfSensitiveAds, sensitiveContentConsent], () => {
 	hideSensitive.value = calcHideSensitive();
 });
 
@@ -232,6 +234,12 @@ watch([excludeSensitive, chosen], () => {
 		showMenu.value = false;
 	}
 }, { immediate: true });
+
+watch(excludeSensitive, excluded => {
+	if (excluded || managedPending.value || props.specify != null || chosen.value != null || shouldHide.value) return;
+	chosen.value = choseAd();
+	reportLegacyView(chosen.value);
+});
 
 function reduceFrequency(): void {
 	if (chosen.value == null) return;
@@ -247,11 +255,11 @@ function reduceFrequency(): void {
 	}
 	os.success();
 	chosen.value = choseAd();
-	showMenu.value = false;
+	void toggleMenu();
 }
 
 function onAdClicked(): void {
-	if (chosen.value == null || isManaged(chosen.value)) return;
+	if (chosen.value == null || hideSensitive.value || isManaged(chosen.value)) return;
 	usageReport({
 		t: Math.floor(Date.now() / 1000),
 		e: 'a',
@@ -260,19 +268,21 @@ function onAdClicked(): void {
 	});
 }
 
-async function showHiddenSensitiveAd(ev: MouseEvent) {
+async function showHiddenSensitiveAd(): Promise<void> {
 	const ad = chosen.value;
-	if (!hideSensitive.value || !ad?.isSensitive) return;
-
-	ev.preventDefault();
-	ev.stopPropagation();
-
-	// `displayOfSensitiveAds` is the "master" switch; when filtered, don't allow revealing.
-	if (excludeSensitive.value) return;
+	if (!hideSensitive.value || !ad?.isSensitive || excludeSensitive.value) return;
 
 	if (sensitiveContentConsent.value !== true) {
-		const allowed = await requestSensitiveContentConsent();
-		if (chosen.value !== ad) return;
+		const opener = revealButton.value;
+		const request = { display: displayOfSensitiveAds.value, revealedByDialog: false };
+		const allowed = await requestSensitiveContentConsent(() => {
+			if (opener == null || revealButton.value !== opener) return;
+			// The dialog can save either display mode before Vue updates the reveal button.
+			request.display = displayOfSensitiveAds.value;
+			request.revealedByDialog = request.display === 'always';
+		});
+		if (chosen.value !== ad || showMenu.value || displayOfSensitiveAds.value !== request.display) return;
+		if (!request.revealedByDialog && revealButton.value !== opener) return;
 		if (!allowed) {
 			if (props.specify == null) {
 				chosen.value = choseAd();
@@ -282,7 +292,12 @@ async function showHiddenSensitiveAd(ev: MouseEvent) {
 		}
 	}
 
-	if (!shouldHide.value) hideSensitive.value = false;
+	if (shouldHide.value) return;
+	hideSensitive.value = false;
+	await nextTick();
+	if (chosen.value === ad && creativeLink.value instanceof HTMLAnchorElement) {
+		creativeLink.value.focus();
+	}
 }
 
 onMounted(() => {
@@ -299,42 +314,46 @@ onActivated(() => {
 	text-align: center;
 
 	&.form_square {
-		> .link,
-		> .link > .imgBox {
+		> .creative,
+		.imgBox {
 			max-width: min(300px, 100%);
 			max-height: 300px;
 		}
 	}
 
 	&.form_horizontal {
-		> .link,
-		> .link > .imgBox {
+		> .creative,
+		.imgBox {
 			max-width: min(600px, 100%);
 			max-height: 80px;
 		}
 	}
 
 	&.form_horizontalBig {
-		> .link,
-		> .link > .imgBox {
+		> .creative,
+		.imgBox {
 			max-width: min(600px, 100%);
 			max-height: 250px;
 		}
 	}
 
 	&.form_vertical {
-		> .link,
-		> .link > .imgBox {
+		> .creative,
+		.imgBox {
 			max-width: min(300px, 100%);
 			max-height: 450px;
 		}
 	}
 }
 
-.link {
+.creative {
 	display: inline-block;
 	position: relative;
 	vertical-align: bottom;
+}
+
+.link {
+	display: block;
 
 	&:hover {
 		.img {

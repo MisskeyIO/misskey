@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, test, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/vue';
 import { defineComponent, h, KeepAlive, nextTick, ref } from 'vue';
 import {
@@ -111,9 +111,9 @@ vi.mock('@/i.js', () => ({
 	get $i() { return hostState.account; },
 }));
 vi.mock('@/preferences.js', async () => {
-	const { reactive } = await import('vue');
+	const { reactive, toRefs } = await import('vue');
 	hostState.preferences = reactive(hostState.preferences);
-	return { prefer: { s: hostState.preferences } };
+	return { prefer: { s: hostState.preferences, r: toRefs(hostState.preferences) } };
 });
 vi.mock('@/store.js', () => ({
 	store: {
@@ -143,27 +143,6 @@ vi.mock('@/utility/sensitive-content-consent.js', async () => {
 		requestSensitiveContentConsent: () => hostState.requestConsent(),
 	};
 });
-vi.mock('@/components/MkImgWithBlurhash.vue', () => ({
-	default: defineComponent({
-		props: ['src', 'alt', 'hash', 'forceBlurhash', 'cover', 'width', 'height'],
-		setup(props) {
-			return () => h('div', { class: 'mock-img-box' }, [
-				props.src
-					? h('img', {
-						src: props.src,
-						alt: props.alt ?? '',
-						onVnodeMounted: (vnode: { el: unknown }) => {
-							const el = vnode.el as HTMLImageElement | null;
-							if (!el) return;
-							Object.defineProperty(el, 'complete', { value: false, writable: true, configurable: true });
-							Object.defineProperty(el, 'naturalWidth', { value: 0, writable: true, configurable: true });
-						},
-					})
-					: null,
-			]);
-		},
-	}),
-}));
 vi.mock('@/components/MkButton.vue', () => ({
 	default: defineComponent({
 		setup(_props, { slots, attrs }) {
@@ -174,14 +153,7 @@ vi.mock('@/components/MkButton.vue', () => ({
 
 import MkAd from '@/components/global/MkAd.vue';
 import AdsPage from '@/pages/ads.vue';
-
-const MkAStub = defineComponent({
-	name: 'MkA',
-	props: ['to'],
-	setup(props, { slots, attrs }) {
-		return () => h('a', { ...attrs, 'data-mka': 'true', 'data-to': props.to }, slots.default?.());
-	},
-});
+import { i18n } from '@/i18n.js';
 
 interface MockIOInstance {
 	callback: IntersectionObserverCallback;
@@ -423,9 +395,12 @@ describe('managed-ad contract & validator', () => {
 		expect(fetchSpy).toHaveBeenCalledTimes(2);
 	});
 
-	test('helper guards enforce MkA bypass and policy bypass', () => {
+	test('helper guards enforce legacy origin and managed delivery policy', () => {
 		expect(isMkAdSelf({ url: CLICK_URL }, SITE, true)).toBe(false);
-		expect(isMkAdSelf({ url: `${SITE}/notes/1` }, SITE, false)).toBe(true);
+		const origin = 'https://instance.example.test';
+		expect(isMkAdSelf({ url: `${origin}/ad-landing` }, origin, false)).toBe(true);
+		expect(isMkAdSelf({ url: `${origin}.example.test/ad-landing` }, origin, false)).toBe(false);
+		expect(isMkAdSelf({ url: 'http://[' }, origin, false)).toBe(false);
 		expect(shouldBypassManagedAd({ forceShowAds: false, canHideAds: true })).toBe(true);
 		expect(shouldBypassManagedAd({ forceShowAds: true, canHideAds: true })).toBe(false);
 		expect(shouldBypassManagedAd({ specify: VALID_AD, forceShowAds: true, canHideAds: false })).toBe(true);
@@ -547,7 +522,6 @@ describe('ads page', () => {
 	const global = {
 		components: {
 			MkAd,
-			MkA: MkAStub,
 			MkResult: defineComponent({
 				props: ['type'],
 				setup: (props) => () => h('div', { 'data-result': props.type }),
@@ -558,7 +532,12 @@ describe('ads page', () => {
 		},
 	};
 
-	test('shows legacy ads during loading, then displays managed ads first and deduplicates by ID', async () => {
+	test.each([
+		['external', VALID_LIST_AD.url, VALID_LIST_AD.alt],
+		['same-origin', `${SITE}/ad-landing?campaign=test#details`, VALID_LIST_AD.alt],
+		['empty alt', VALID_LIST_AD.url, ''],
+		['whitespace alt', VALID_LIST_AD.url, '  '],
+	])('shows legacy ads during loading, then deduplicates and renders the managed list ad (%s)', async (_case, url, alt) => {
 		const pending = Promise.withResolvers<Response>();
 		const fetcher = vi.fn<typeof globalThis.fetch>(() => pending.promise);
 		const sendBeacon = vi.fn();
@@ -566,17 +545,22 @@ describe('ads page', () => {
 		vi.stubGlobal('navigator', { sendBeacon });
 		hostState.instanceAds.push({ ...legacyAd, id: VALID_LIST_AD.id });
 
-		const { container } = render(AdsPage, { global });
-		expect(container.querySelectorAll('a[data-mka="true"]')).toHaveLength(2);
+		const { getAllByRole } = render(AdsPage, { global });
+		expect(getAllByRole('link', { name: i18n.ts.ads }).map(link => link.getAttribute('href'))).toEqual([legacyAd.url, legacyAd.url]);
 		hostState.usageReport.mockClear();
 
-		pending.resolve(makeJsonResponse({ v: 1, ads: [VALID_LIST_AD, VALID_LIST_AD] }));
+		const listAd = { ...VALID_LIST_AD, url, alt };
+		pending.resolve(makeJsonResponse({ v: 1, ads: [listAd, listAd] }));
 		await waitFor(() => {
-			const links = container.querySelectorAll('a');
+			const links = getAllByRole('link');
 			expect(links).toHaveLength(2);
-			expect(links[0]?.getAttribute('href')).toBe(VALID_LIST_AD.url);
-			expect(links[0]?.querySelector('img')?.alt).toBe(VALID_LIST_AD.alt);
-			expect(links[1]?.getAttribute('data-to')).toBe('/about');
+			expect(getAllByRole('link', { name: alt.trim() || i18n.ts.ads })).toContain(links[0]);
+			expect(links[0].getAttribute('href')).toBe(url);
+			expect(links[0].getAttribute('target')).toBe('_blank');
+			expect(links[0].getAttribute('rel')).toBe('nofollow noopener');
+			expect(links[0].querySelector('img')?.alt).toBe(alt);
+			expect(links[1].getAttribute('href')).toBe(legacyAd.url);
+			expect(links[1].getAttribute('target')).toBeNull();
 		});
 		expect(fetcher).toHaveBeenCalledTimes(1);
 		expect(sendBeacon).not.toHaveBeenCalled();
@@ -664,6 +648,18 @@ describe('managed-ad-history', () => {
 });
 
 describe('MkAd.vue integration', () => {
+	beforeEach(() => {
+		// Keep images loading until each test supplies the result and dispatches load.
+		vi.spyOn(HTMLImageElement.prototype, 'complete', 'get').mockReturnValue(false);
+	});
+
+	function expectHiddenImage(container: Element) {
+		const image = container.querySelector('img');
+		assert(image);
+		expect(image.getAttribute('src')).toBeNull();
+		expect(image.style.display).toBe('none');
+	}
+
 	test('renders managed ad as plain <a> with alt, fires single impression beacon, and skips legacy usageReport', async () => {
 		const ios = installControllableIO();
 		const sendBeacon = vi.fn(() => true);
@@ -671,28 +667,26 @@ describe('MkAd.vue integration', () => {
 		const fetchSpy = vi.fn(async () => makeJsonResponse(VALID_MANAGED));
 		vi.stubGlobal('fetch', fetchSpy);
 
-		const { container } = render(MkAd, {
+		const { container, getByRole } = render(MkAd, {
 			props: { preferForms: ['horizontal', 'horizontal-big'] },
-			global: { stubs: { MkA: MkAStub } },
 		});
 
 		// Pending placeholder reserves space before intersection
-		const placeholder = container.querySelector('[aria-hidden="true"]');
-		expect(placeholder).toBeTruthy();
+		const placeholder = container.querySelector<HTMLElement>('[aria-hidden="true"]');
+		assert(placeholder);
+		expect(placeholder.style.aspectRatio).toBe('600 / 80');
 		expect(fetchSpy).not.toHaveBeenCalled();
 
 		// Enter proximity
 		expect(ios.length).toBeGreaterThanOrEqual(1);
-		ios[0].trigger(placeholder!, true);
+		ios[0].trigger(placeholder, true);
 
-		await waitFor(() => {
-			const anchor = container.querySelector('a');
-			expect(anchor).toBeTruthy();
-			expect(anchor?.getAttribute('data-mka')).toBeNull();
-			expect(anchor?.getAttribute('href')).toBe(CLICK_URL);
-			expect(anchor?.getAttribute('target')).toBe('_blank');
-			expect(anchor?.getAttribute('rel')).toBe('nofollow noopener');
-		});
+		const anchor = await waitFor(() => getByRole('link', { name: VALID_AD.alt }));
+		expect(anchor.getAttribute('href')).toBe(CLICK_URL);
+		expect(anchor.getAttribute('target')).toBe('_blank');
+		expect(anchor.getAttribute('rel')).toBe('nofollow noopener');
+		anchor.addEventListener('click', event => event.preventDefault(), { once: true });
+		await fireEvent.click(anchor);
 
 		const img = container.querySelector('img') as HTMLImageElement;
 		expect(img).toBeTruthy();
@@ -713,25 +707,25 @@ describe('MkAd.vue integration', () => {
 		expect(hostState.usageReport).not.toHaveBeenCalled();
 	});
 
-	test('falls back to legacy instance.ads with MkA and legacy usageReport when /_p/v1/s returns fallback', async () => {
+	test('falls back to a same-tab legacy link and reports a legacy view when /_p/v1/s returns fallback', async () => {
 		const ios = installControllableIO();
 		const fetchSpy = vi.fn(async () => makeJsonResponse({ v: 1, mode: 'fallback', retryAfterSec: 0 }));
 		vi.stubGlobal('fetch', fetchSpy);
 
 		const { container } = render(MkAd, {
 			props: { preferForms: ['horizontal-big'] },
-			global: { stubs: { MkA: MkAStub } },
 		});
 
 		const placeholder = container.querySelector('[aria-hidden="true"]');
 		ios[0].trigger(placeholder!, true);
 
 		await waitFor(() => {
-			const mka = container.querySelector('a[data-mka="true"]');
-			expect(mka).toBeTruthy();
-			expect(mka?.getAttribute('data-to')).toBe('/about');
+			const anchor = container.querySelector('a');
+			expect(anchor?.getAttribute('href')).toBe(legacyAd.url);
+			expect(anchor?.getAttribute('target')).toBeNull();
+			expect(anchor?.getAttribute('rel')).toBeNull();
 		});
-		expect(hostState.usageReport).toHaveBeenCalledWith(expect.objectContaining({
+		expect(hostState.usageReport).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
 			e: 'a',
 			i: 'legacy-ad-1',
 			a: 'v',
@@ -746,11 +740,11 @@ describe('MkAd.vue integration', () => {
 	] as const)('uses legacy ads on %s from the edge', async (_case, fetcher) => {
 		const ios = installControllableIO();
 		vi.stubGlobal('fetch', vi.fn(fetcher));
-		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+		const { container } = render(MkAd);
 
 		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
 
-		await waitFor(() => expect(container.querySelector('a[data-mka="true"]')).toBeTruthy());
+		await waitFor(() => expect(container.querySelector('a')?.getAttribute('href')).toBe(legacyAd.url));
 		expect(hostState.usageReport).toHaveBeenCalledTimes(1);
 	});
 
@@ -759,9 +753,9 @@ describe('MkAd.vue integration', () => {
 		const ios = installControllableIO();
 		const fetchSpy = vi.fn();
 		vi.stubGlobal('fetch', fetchSpy);
-		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+		const { container } = render(MkAd);
 
-		expect(container.querySelector('a[data-mka="true"]')?.getAttribute('data-to')).toBe('/about');
+		expect(container.querySelector('a')?.getAttribute('href')).toBe(legacyAd.url);
 		expect(ios).toHaveLength(0);
 		expect(fetchSpy).not.toHaveBeenCalled();
 		expect(hostState.usageReport).toHaveBeenCalledTimes(1);
@@ -776,14 +770,14 @@ describe('MkAd.vue integration', () => {
 		vi.stubGlobal('navigator', { locks: { request } });
 		const fetchSpy = vi.fn();
 		vi.stubGlobal('fetch', fetchSpy);
-		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+		const { container } = render(MkAd);
 
 		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
 		await vi.advanceTimersByTimeAsync(1500);
 
 		expect(request.mock.calls[0][1].signal?.aborted).toBe(true);
 		expect(fetchSpy).not.toHaveBeenCalled();
-		expect(container.querySelector('a[data-mka="true"]')).toBeTruthy();
+		expect(container.querySelector('a')?.getAttribute('href')).toBe(legacyAd.url);
 	});
 
 	test('falls back when an in-flight serve request times out', async () => {
@@ -791,13 +785,13 @@ describe('MkAd.vue integration', () => {
 		const ios = installControllableIO();
 		const fetchSpy = vi.fn<typeof globalThis.fetch>(() => new Promise(() => {}));
 		vi.stubGlobal('fetch', fetchSpy);
-		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+		const { container } = render(MkAd);
 
 		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
 		await vi.advanceTimersByTimeAsync(1500);
 
 		expect(fetchSpy.mock.calls[0][1]?.signal?.aborted).toBe(true);
-		expect(container.querySelector('a[data-mka="true"]')).toBeTruthy();
+		expect(container.querySelector('a')?.getAttribute('href')).toBe(legacyAd.url);
 	});
 
 	test('replaces the expired ad with legacy when retryAfterSec prevents refresh', async () => {
@@ -805,7 +799,7 @@ describe('MkAd.vue integration', () => {
 		const ios = installControllableIO();
 		const fetchSpy = vi.fn(async () => makeJsonResponse({ ...VALID_MANAGED, ttlSec: 30, retryAfterSec: 60 }));
 		vi.stubGlobal('fetch', fetchSpy);
-		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+		const { container } = render(MkAd);
 
 		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
 		await vi.advanceTimersByTimeAsync(25_000);
@@ -815,7 +809,7 @@ describe('MkAd.vue integration', () => {
 		proximity.trigger(slot, true);
 		await nextTick();
 
-		expect(container.querySelector('a[data-mka="true"]')).toBeTruthy();
+		expect(container.querySelector('a')?.getAttribute('href')).toBe(legacyAd.url);
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
 		expect(hostState.usageReport).toHaveBeenCalledTimes(1);
 	});
@@ -944,12 +938,36 @@ describe('MkAd.vue integration', () => {
 		expect(hostState.usageReport).not.toHaveBeenCalled();
 	});
 
+	test.each(['managed', 'fallback'] as const)('waits for the pending %s response when a legacy ad becomes eligible', async (mode) => {
+		const ios = installControllableIO();
+		const response = Promise.withResolvers<Response>();
+		const fetchSpy = vi.fn(() => response.promise);
+		vi.stubGlobal('fetch', fetchSpy);
+		hostState.preferences.displayOfSensitiveAds = 'filtered';
+		hostState.instanceAds.splice(0, hostState.instanceAds.length, { ...legacyAd, isSensitive: true });
+		const { container } = render(MkAd, { props: { preferForms: ['horizontal-big'] } });
+		const placeholder = container.querySelector('[aria-hidden="true"]');
+		assert(placeholder);
+		ios[0].trigger(placeholder, true);
+		await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
+
+		hostState.preferences.displayOfSensitiveAds = 'always';
+		await nextTick();
+		expect(hostState.usageReport).not.toHaveBeenCalled();
+		expect(container.querySelector('a')).toBeNull();
+
+		response.resolve(makeJsonResponse(mode === 'managed' ? VALID_MANAGED : { v: 1, mode: 'fallback', retryAfterSec: 0 }));
+		const expected = mode === 'managed' ? CLICK_URL : legacyAd.url;
+		await waitFor(() => expect(container.querySelector('a')?.getAttribute('href')).toBe(expected));
+		expect(hostState.usageReport).toHaveBeenCalledTimes(mode === 'managed' ? 0 : 1);
+	});
+
 	test.each(['sensitive', 'muted'] as const)('rejects a response made %s while serve is in flight', async (change) => {
 		const ios = installControllableIO();
 		const response = Promise.withResolvers<Response>();
 		const fetchSpy = vi.fn(() => response.promise);
 		vi.stubGlobal('fetch', fetchSpy);
-		const { container } = render(MkAd, { global: { stubs: { MkA: MkAStub } } });
+		const { container } = render(MkAd);
 		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
 		await waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1));
 
@@ -957,7 +975,7 @@ describe('MkAd.vue integration', () => {
 		else hostState.mutedAds.push(ORG_KEY);
 		response.resolve(makeJsonResponse({ ...VALID_MANAGED, ad: { ...VALID_AD, isSensitive: true } }));
 
-		await waitFor(() => expect(container.querySelector('a[data-mka="true"]')).toBeTruthy());
+		await waitFor(() => expect(container.querySelector('a')?.getAttribute('href')).toBe(legacyAd.url));
 		expect(hostState.usageReport).toHaveBeenCalledTimes(1);
 	});
 
@@ -975,11 +993,12 @@ describe('MkAd.vue integration', () => {
 				ad: { ...sensitive.ad, id: 'm1123456789abcdef', clickUrl: `${SITE}/_p/v1/c?t=${'B'.repeat(64)}` },
 			}));
 		vi.stubGlobal('fetch', fetchSpy);
-		const { container } = render(MkAd);
+		const { container, getByRole, queryByRole } = render(MkAd);
 
 		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
 		await vi.advanceTimersByTimeAsync(0);
-		await fireEvent.click(container.querySelector('a')!);
+		expect(queryByRole('link')).toBeNull();
+		await fireEvent.click(getByRole('button', { name: new RegExp(i18n.ts.clickToShow) }));
 		expect(hostState.requestConsent).toHaveBeenCalledTimes(1);
 		await vi.advanceTimersByTimeAsync(25_000);
 		const slot = container.firstElementChild!;
@@ -988,11 +1007,17 @@ describe('MkAd.vue integration', () => {
 		proximity.trigger(slot, true);
 		await vi.advanceTimersByTimeAsync(0);
 		expect(fetchSpy).toHaveBeenCalledTimes(2);
+		expect(queryByRole('link')).toBeNull();
 
 		hostState.sensitiveConsent = true;
 		consent.resolve(true);
 		await vi.advanceTimersByTimeAsync(0);
-		expect(container.querySelector('img')).toBeNull();
+		expectHiddenImage(container);
+		expect(queryByRole('link')).toBeNull();
+		await fireEvent.click(getByRole('button', { name: new RegExp(i18n.ts.clickToShow) }));
+		const anchor = getByRole('link', { name: VALID_AD.alt });
+		expect(anchor.getAttribute('href')).toBe(`${SITE}/_p/v1/c?t=${'B'.repeat(64)}`);
+		expect(document.activeElement).toBe(anchor);
 	});
 
 	test('bypasses /_p/v1/s when specify is set or canHideAds is true', async () => {
@@ -1002,7 +1027,6 @@ describe('MkAd.vue integration', () => {
 
 		render(MkAd, {
 			props: { specify: hostState.instanceAds[0] },
-			global: { stubs: { MkA: MkAStub } },
 		});
 		expect(fetchSpy).not.toHaveBeenCalled();
 
@@ -1010,7 +1034,6 @@ describe('MkAd.vue integration', () => {
 		hostState.account = { id: 'me', policies: { canHideAds: true } };
 		render(MkAd, {
 			props: { preferForms: ['horizontal-big'] },
-			global: { stubs: { MkA: MkAStub } },
 		});
 		expect(fetchSpy).not.toHaveBeenCalled();
 	});
@@ -1025,35 +1048,27 @@ describe('MkAd.vue integration', () => {
 		}));
 		vi.stubGlobal('fetch', fetchSpy);
 
-		const { container } = render(MkAd, {
+		const { container, findByRole, getByRole, queryByRole } = render(MkAd, {
 			props: { preferForms: ['horizontal-big'] },
-			global: { stubs: { MkA: MkAStub } },
 		});
 
 		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
 
-		await waitFor(() => {
-			expect(container.querySelector('a')).toBeTruthy();
-		});
-		// Blurred: no <img> rendered, no beacon fired
-		expect(container.querySelector('img')).toBeNull();
+		await findByRole('button', { name: new RegExp(i18n.ts.clickToShow) });
+		expect(queryByRole('link')).toBeNull();
+		expectHiddenImage(container);
 		expect(sendBeacon).not.toHaveBeenCalled();
 
 		// Open menu and reduce frequency -> records both ad id and advertiserKey
-		const infoBtn = container.querySelector('button')!;
-		await fireEvent.click(infoBtn);
-		const reduceBtn = Array.from(container.querySelectorAll('button')).find(
-			b => b.textContent?.includes('Show this ad less') || b.textContent?.includes('頻度'),
-		);
-		expect(reduceBtn).toBeTruthy();
-		await fireEvent.click(reduceBtn!);
+		await fireEvent.click(getByRole('button', { name: i18n.ts.info }));
+		await fireEvent.click(getByRole('button', { name: i18n.ts._ad.reduceFrequencyOfThisAd }));
 
 		expect(hostState.mutedAds).toContain(VALID_AD.id);
 		expect(hostState.mutedAds).toContain(ORG_KEY);
 		expect(sendBeacon).not.toHaveBeenCalled();
 	});
 
-	test('fires impression beacon only after user reveals a blurred sensitive managed ad', async () => {
+	test.each([false, true])('counts a revealed image once, including after returning from the menu (reopen: %s)', async (reopen) => {
 		const ios = installControllableIO();
 		const sendBeacon = vi.fn(() => true);
 		vi.stubGlobal('navigator', { sendBeacon });
@@ -1063,37 +1078,57 @@ describe('MkAd.vue integration', () => {
 		}));
 		vi.stubGlobal('fetch', fetchSpy);
 
-		const { container } = render(MkAd, {
+		const { container, findByRole, getByRole, queryByRole } = render(MkAd, {
 			props: { preferForms: ['horizontal-big'] },
-			global: { stubs: { MkA: MkAStub } },
 		});
 
 		ios[0].trigger(container.querySelector('[aria-hidden="true"]')!, true);
 
-		await waitFor(() => {
-			expect(container.querySelector('a')).toBeTruthy();
-		});
-		expect(container.querySelector('img')).toBeNull();
+		const reveal = await findByRole('button', { name: new RegExp(i18n.ts.clickToShow) });
+		expect(queryByRole('link')).toBeNull();
+		expectHiddenImage(container);
 		expect(sendBeacon).not.toHaveBeenCalled();
 
 		// Click blurred ad to reveal
-		await fireEvent.click(container.querySelector('a')!);
-		await waitFor(() => {
-			expect(container.querySelector('img')).toBeTruthy();
-		});
+		await fireEvent.click(reveal);
+		const anchor = getByRole('link', { name: VALID_AD.alt });
+		expect(anchor.getAttribute('href')).toBe(CLICK_URL);
+		expect(document.activeElement).toBe(anchor);
 
-		const img = container.querySelector('img') as HTMLImageElement;
+		if (reopen) {
+			const first = anchor.querySelector('img');
+			assert(first);
+			expect(first.src).toBe(IMAGE_URL);
+			await fireEvent.click(getByRole('button', { name: i18n.ts.info }));
+			expect(first.isConnected).toBe(false);
+			await fireEvent.click(getByRole('button', { name: i18n.ts._ad.back }));
+			expect(document.activeElement).toBe(getByRole('button', { name: i18n.ts.info }));
+			expect(container.querySelector('img')).not.toBe(first);
+			await fireEvent.load(first);
+			expect(ios.some(io => io.elements.has(first))).toBe(false);
+			expect(sendBeacon).not.toHaveBeenCalled();
+		}
+
+		const img = getByRole('link', { name: VALID_AD.alt }).querySelector('img');
+		assert(img);
+		expect(img.src).toBe(IMAGE_URL);
+		Object.defineProperty(img, 'currentSrc', { value: IMAGE_URL, configurable: true });
 		Object.defineProperty(img, 'complete', { value: true, configurable: true });
 		Object.defineProperty(img, 'naturalWidth', { value: 1200, configurable: true });
-		img.dispatchEvent(new Event('load'));
-		await nextTick();
+		await fireEvent.load(img);
+		expect(img.style.display).not.toBe('none');
+		expect(sendBeacon).not.toHaveBeenCalled();
 
 		const viewIO = ios.find(io => io.elements.has(img));
-		expect(viewIO).toBeTruthy();
-		viewIO!.trigger(img, true);
+		assert(viewIO);
+		viewIO.trigger(img, true);
 
 		await waitFor(() => {
 			expect(sendBeacon).toHaveBeenCalledTimes(1);
 		});
+		viewIO.trigger(img, false, true);
+		await nextTick();
+		expect(sendBeacon).toHaveBeenCalledTimes(1);
+		expect(hostState.usageReport).not.toHaveBeenCalled();
 	});
 });

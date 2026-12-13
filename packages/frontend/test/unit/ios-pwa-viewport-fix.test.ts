@@ -40,7 +40,9 @@ function setEnv(env: Env) {
 function setScroll(x: number, y: number, viewportOffsetTop = 0) {
 	vi.spyOn(window, 'scrollX', 'get').mockReturnValue(x);
 	vi.spyOn(window, 'scrollY', 'get').mockReturnValue(y);
-	Object.defineProperty(window, 'visualViewport', { value: { offsetTop: viewportOffsetTop }, configurable: true });
+	const viewport = { offsetTop: viewportOffsetTop, scale: 1, height: 600 };
+	Object.defineProperty(window, 'visualViewport', { value: viewport, configurable: true });
+	return viewport;
 }
 
 let dispose: (() => void) | null = null;
@@ -49,6 +51,10 @@ let scrollTo: MockInstance<typeof window.scrollTo>;
 beforeEach(() => {
 	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
 	scrollTo = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+	const root = window.document.documentElement;
+	vi.spyOn(window.document, 'scrollingElement', 'get').mockReturnValue(root);
+	vi.spyOn(root, 'clientHeight', 'get').mockReturnValue(600);
+	vi.spyOn(root, 'scrollHeight', 'get').mockReturnValue(600);
 });
 
 afterEach(() => {
@@ -65,6 +71,16 @@ afterEach(() => {
 
 function rotate() {
 	window.dispatchEvent(new Event('orientationchange'));
+}
+
+function changeVisibility(state: DocumentVisibilityState) {
+	vi.spyOn(window.document, 'visibilityState', 'get').mockReturnValue(state);
+	window.document.dispatchEvent(new Event('visibilitychange'));
+}
+
+function pageShow(persisted: boolean) {
+	// Happy DOM の PageTransitionEvent は persisted を保持しない。
+	window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted }));
 }
 
 describe('isIosStandalonePwa', () => {
@@ -95,6 +111,8 @@ describe('setupIosPwaViewportFix', () => {
 		setScroll(0, 120);
 		dispose = setupIosPwaViewportFix();
 
+		changeVisibility('visible');
+		pageShow(true);
 		rotate();
 		vi.advanceTimersByTime(1000);
 
@@ -148,6 +166,83 @@ describe('setupIosPwaViewportFix', () => {
 		expect(scrollTo).not.toHaveBeenCalled();
 	});
 
+	test('checks for a late viewport offset after returning to the foreground', () => {
+		setEnv({ standaloneMedia: true, webkitTouchCallout: true });
+		const viewport = setScroll(0, 0);
+		dispose = setupIosPwaViewportFix();
+
+		changeVisibility('hidden');
+		changeVisibility('visible');
+		vi.advanceTimersByTime(200);
+		expect(scrollTo).not.toHaveBeenCalled();
+		viewport.offsetTop = 40;
+		vi.advanceTimersByTime(200);
+
+		expect(scrollTo).toHaveBeenCalledOnce();
+		expect(scrollTo).toHaveBeenCalledWith({ left: 0, top: 0, behavior: 'instant' });
+	});
+
+	test('checks a restored page but leaves initial page loading alone', () => {
+		setEnv({ standaloneMedia: true, webkitTouchCallout: true });
+		setScroll(0, 40);
+		dispose = setupIosPwaViewportFix();
+
+		pageShow(false);
+		vi.advanceTimersByTime(400);
+		expect(scrollTo).not.toHaveBeenCalled();
+		pageShow(true);
+		vi.advanceTimersByTime(400);
+
+		expect(scrollTo).toHaveBeenCalledWith({ left: 0, top: 0, behavior: 'instant' });
+	});
+
+	test('does not scroll while hidden or after disposing the resume listeners', () => {
+		setEnv({ standaloneMedia: true, webkitTouchCallout: true });
+		setScroll(0, 40);
+		dispose = setupIosPwaViewportFix();
+
+		changeVisibility('visible');
+		changeVisibility('hidden');
+		pageShow(true);
+		vi.advanceTimersByTime(400);
+		expect(scrollTo).not.toHaveBeenCalled();
+		dispose();
+		dispose = null;
+		changeVisibility('visible');
+		pageShow(true);
+		vi.advanceTimersByTime(400);
+
+		expect(scrollTo).not.toHaveBeenCalled();
+	});
+
+	test('preserves genuine document scroll on resume and rotation', () => {
+		setEnv({ standaloneMedia: true, webkitTouchCallout: true });
+		setScroll(0, 40);
+		vi.spyOn(window.document.documentElement, 'scrollHeight', 'get').mockReturnValue(900);
+		dispose = setupIosPwaViewportFix();
+
+		changeVisibility('visible');
+		vi.advanceTimersByTime(400);
+		rotate();
+		vi.advanceTimersByTime(400);
+
+		expect(scrollTo).not.toHaveBeenCalled();
+	});
+
+	test('preserves visual viewport panning while zoomed', () => {
+		setEnv({ standaloneMedia: true, webkitTouchCallout: true });
+		const viewport = setScroll(0, 0, 40);
+		viewport.scale = 2;
+		dispose = setupIosPwaViewportFix();
+
+		changeVisibility('visible');
+		vi.advanceTimersByTime(400);
+		rotate();
+		vi.advanceTimersByTime(400);
+
+		expect(scrollTo).not.toHaveBeenCalled();
+	});
+
 	test.each(['input', 'textarea', 'select'])('skips while a %s is focused', (tag) => {
 		setEnv({ standaloneMedia: true, webkitTouchCallout: true });
 		setScroll(0, 59);
@@ -187,6 +282,25 @@ describe('setupIosPwaViewportFix', () => {
 		expect(window.document.activeElement).toBe(el);
 		return el;
 	}
+
+	test('waits for focusout and the full-height viewport after resuming during input', () => {
+		setEnv({ standaloneMedia: true, webkitTouchCallout: true });
+		const viewport = setScroll(0, 0, 40);
+		viewport.height = 350;
+		dispose = setupIosPwaViewportFix();
+		const input = focusNewInput();
+
+		changeVisibility('visible');
+		vi.advanceTimersByTime(400);
+		expect(scrollTo).not.toHaveBeenCalled();
+		input.blur();
+		vi.advanceTimersByTime(200);
+		expect(scrollTo).not.toHaveBeenCalled();
+		viewport.height = 600;
+		vi.advanceTimersByTime(200);
+
+		expect(scrollTo).toHaveBeenCalledOnce();
+	});
 
 	test('normalizes once on focusout when the rotation happened while an input was focused', () => {
 		setEnv({ standaloneMedia: true, webkitTouchCallout: true });

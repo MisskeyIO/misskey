@@ -158,10 +158,18 @@ export const DEFAULT_POLICIES: RolePolicies = {
 	watermarkAvailable: true,
 };
 
+type RoleAssignmentsByUser = Map<MiUser['id'], MiRoleAssignment[]>;
+type RoleAssignmentChange = MiRoleAssignment | Pick<MiRoleAssignment, 'expiresAt' | 'memo'> | null;
+
 @Injectable()
 export class RoleService implements OnApplicationShutdown, OnModuleInit {
 	private rolesCache: MemorySingleCache<MiRole[]>;
 	private roleAssignmentByUserIdCache: MemoryKVCache<MiRoleAssignment[]>;
+	private readonly pendingRoleAssignments = new Map<MiUser['id'], {
+		result: Promise<RoleAssignmentsByUser>;
+		isBatch: boolean;
+		changes?: Map<MiRoleAssignment['id'], RoleAssignmentChange>;
+	}>();
 	private inlinePoliciesByUserIdCache: MemoryKVCache<MiUserInlinePolicy[]>;
 	private notificationService: NotificationService;
 
@@ -249,23 +257,33 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 					}
 					break;
 				}
-				case 'userRoleAssigned': {
+				case 'userRoleAssigned':
+				case 'userRoleAssignmentUpdated':
+				case 'userRoleUnassigned': {
 					const cached = this.roleAssignmentByUserIdCache.get(body.userId);
-					if (cached) {
-						cached.push({ // TODO: このあたりのデシリアライズ処理は各modelファイル内に関数としてexportしたい
+					const pending = this.pendingRoleAssignments.get(body.userId);
+					if (!cached && !pending) break;
+					let assignment: RoleAssignmentChange = null;
+					if (type === 'userRoleAssigned') {
+						assignment = {
 							...body,
 							createdAt: new Date(body.createdAt),
 							expiresAt: body.expiresAt ? new Date(body.expiresAt) : null,
-							user: null, // joinなカラムは通常取ってこないので
-							role: null, // joinなカラムは通常取ってこないので
-						});
+							user: null,
+							role: null,
+						};
+					} else if (type === 'userRoleAssignmentUpdated') {
+						// 取得中に受け取った付与は引き継ぎ、解除された割当は復活させない。
+						const previous = cached ? undefined : pending?.changes?.get(body.id);
+						if (previous === null) break;
+						assignment = { ...previous, expiresAt: body.expiresAt ? new Date(body.expiresAt) : null, memo: body.memo };
 					}
-					break;
-				}
-				case 'userRoleUnassigned': {
-					const cached = this.roleAssignmentByUserIdCache.get(body.userId);
 					if (cached) {
-						this.roleAssignmentByUserIdCache.set(body.userId, cached.filter(x => x.id !== body.id));
+						this.applyAssignmentChange(cached, body.id, assignment);
+						if (assignment == null) this.roleAssignmentByUserIdCache.set(body.userId, cached);
+					} else if (pending) {
+						// 取得中に届いた通知は割当ごとに最後の状態だけを反映する。
+						(pending.changes ??= new Map()).set(body.id, assignment);
 					}
 					break;
 				}
@@ -374,13 +392,79 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 		return roles;
 	}
 
+	private applyAssignmentChange(assignments: MiRoleAssignment[], id: MiRoleAssignment['id'], assignment: RoleAssignmentChange) {
+		const index = assignments.findIndex(a => a.id === id);
+		if (assignment == null) {
+			if (index !== -1) assignments.splice(index, 1);
+		} else if (index !== -1) {
+			assignments[index] = { ...assignments[index], ...assignment };
+		} else if ('roleId' in assignment) {
+			assignments.push(assignment);
+		}
+	}
+
+	private loadRoleAssignments(userIds: MiUser['id'] | MiUser['id'][]) {
+		const isBatch = Array.isArray(userIds);
+		const ids = isBatch ? userIds : [userIds];
+		const userId = isBatch ? In(userIds) : userIds;
+		// 個別・一括のどちらからでも同じ取得を待てるよう、問い合わせの開始前に全員分を登録する。
+		const result = Promise.resolve().then(async () => {
+			const rows = await this.roleAssignmentsRepository.findBy({ userId });
+			const byUser = Map.groupBy(rows, row => row.userId);
+			for (const id of ids) {
+				const assignments = byUser.get(id) ?? [];
+				const changes = this.pendingRoleAssignments.get(id)?.changes;
+				if (changes) {
+					for (const [assignmentId, assignment] of changes) this.applyAssignmentChange(assignments, assignmentId, assignment);
+				}
+				byUser.set(id, assignments);
+				this.roleAssignmentByUserIdCache.set(id, assignments);
+			}
+			return byUser;
+		}).finally(() => {
+			for (const id of ids) this.pendingRoleAssignments.delete(id);
+		});
+		for (const id of ids) this.pendingRoleAssignments.set(id, { result, isBatch });
+		return result;
+	}
+
+	private async fetchUserAssignments(userId: MiUser['id']) {
+		const pending = this.pendingRoleAssignments.get(userId);
+		let byUser: RoleAssignmentsByUser;
+		try {
+			byUser = await (pending?.result ?? this.loadRoleAssignments(userId));
+		} catch (error) {
+			if (!pending?.isBatch) throw error;
+			// 一括取得に合流していた個別取得だけが一度再試行する。先に始まった再取得も共有する。
+			const cached = this.roleAssignmentByUserIdCache.get(userId);
+			if (cached) return cached;
+			byUser = await (this.pendingRoleAssignments.get(userId)?.result ?? this.loadRoleAssignments(userId));
+		}
+		return byUser.get(userId) ?? [];
+	}
+
 	@bindThis
 	public async getUserAssigns(userId: MiUser['id']) {
+		const assigns = this.roleAssignmentByUserIdCache.get(userId) ?? await this.fetchUserAssignments(userId);
 		const now = Date.now();
-		let assigns = await this.roleAssignmentByUserIdCache.fetch(userId, () => this.roleAssignmentsRepository.findBy({ userId }));
 		// 期限切れのロールを除外
-		assigns = assigns.filter(a => a.expiresAt == null || (a.expiresAt.getTime() > now));
-		return assigns;
+		return assigns.filter(a => a.expiresAt == null || (a.expiresAt.getTime() > now));
+	}
+
+	// Populate the same cache as getUserAssigns. Expiry and badge visibility are checked at read time.
+	@bindThis
+	public async prefetchBadgeRoles(userIds: MiUser['id'][]) {
+		if (userIds.length === 0) return;
+		const missing: MiUser['id'][] = [];
+		const pending = new Set<Promise<RoleAssignmentsByUser>>();
+		for (const id of new Set(userIds)) {
+			if (this.roleAssignmentByUserIdCache.get(id)) continue;
+			const load = this.pendingRoleAssignments.get(id);
+			if (load) pending.add(load.result);
+			else missing.push(id);
+		}
+		if (missing.length > 0) pending.add(this.loadRoleAssignments(missing));
+		await Promise.all([this.getRoles(), ...pending]);
 	}
 
 	@bindThis
@@ -392,7 +476,8 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 	public async getUserRoles(userId: MiUser['id']) {
 		const roles = await this.rolesCache.fetch(() => this.rolesRepository.findBy({}));
 		const assigns = await this.getUserAssigns(userId);
-		const assignedRoles = roles.filter(r => assigns.map(x => x.roleId).includes(r.id));
+		const assignedIds = new Set(assigns.map(x => x.roleId));
+		const assignedRoles = roles.filter(r => assignedIds.has(r.id));
 		const user = roles.some(r => r.target === 'conditional') ? await this.cacheService.findUserById(userId) : null;
 		const matchedCondRoles = roles.filter(r => user !== null && r.target === 'conditional' && this.evalCond(user, assignedRoles, r.condFormula));
 		return [...assignedRoles, ...matchedCondRoles];
@@ -403,12 +488,10 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 	 */
 	@bindThis
 	public async getUserBadgeRoles(userId: MiUser['id'], publicOnly: boolean) {
-		const now = Date.now();
-		let assigns = await this.roleAssignmentByUserIdCache.fetch(userId, () => this.roleAssignmentsRepository.findBy({ userId }));
-		// 期限切れのロールを除外
-		assigns = assigns.filter(a => a.expiresAt == null || (a.expiresAt.getTime() > now));
-		const roles = await this.rolesCache.fetch(() => this.rolesRepository.findBy({}));
-		const assignedRoles = roles.filter(r => assigns.map(x => x.roleId).includes(r.id));
+		const assigns = await this.getUserAssigns(userId);
+		const roles = await this.getRoles();
+		const assignedIds = new Set(assigns.map(x => x.roleId));
+		const assignedRoles = roles.filter(r => assignedIds.has(r.id));
 		const assignedBadgeRoles = assignedRoles.filter(r => r.asBadge);
 		const badgeCondRoles = roles.filter(r => r.asBadge && (r.target === 'conditional'));
 		if (badgeCondRoles.length > 0) {
@@ -688,13 +771,16 @@ export class RoleService implements OnApplicationShutdown, OnModuleInit {
 				memo: memo,
 			});
 		} else if (existing.expiresAt?.getTime() !== expiresAt?.getTime() || existing.memo !== memo) {
-			await this.roleAssignmentsRepository.update(existing.id, {
+			const result = await this.roleAssignmentsRepository.update(existing.id, {
 				expiresAt: expiresAt,
 				memo: memo,
 			});
 
 			if (existing.expiresAt && (existing.expiresAt.getTime() < now)) {
 				created = await this.roleAssignmentsRepository.findOneByOrFail({ id: existing.id });
+			} else if (result.affected === 1) {
+				// 旧プロセスは userRoleAssigned を常に追加するので、有効な割当の変更は別イベントで送る。
+				this.globalEventService.publishInternalEvent('userRoleAssignmentUpdated', { id: existing.id, userId, expiresAt, memo });
 			}
 		} else {
 			throw new IdentifiableError('67d8689c-25c6-435f-8ced-631e4b81fce1', 'User is already assigned to this role.');

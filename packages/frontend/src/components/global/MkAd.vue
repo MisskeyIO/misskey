@@ -195,6 +195,12 @@ watch([excludeSensitive, chosen], () => {
 	}
 }, { immediate: true });
 
+watch(excludeSensitive, excluded => {
+	if (excluded || props.specify != null || chosen.value != null || shouldHide.value) return;
+	chosen.value = choseAd();
+	reportLegacyView();
+});
+
 function reduceFrequency(): void {
 	if (chosen.value == null) return;
 	if (store.s.mutedAds.includes(chosen.value.id)) return;
@@ -219,10 +225,12 @@ async function showHiddenSensitiveAd(): Promise<void> {
 	if (!hideSensitive.value || !ad?.isSensitive || excludeSensitive.value) return;
 
 	if (sensitiveContentConsent.value !== true) {
-		const display = displayOfSensitiveAds.value;
-		const opener = revealButton.value;
-		const allowed = await requestSensitiveContentConsent();
-		if (chosen.value !== ad || displayOfSensitiveAds.value !== display || revealButton.value !== opener) return;
+		const request = { display: displayOfSensitiveAds.value, opener: revealButton.value, revealedByDialog: false };
+		const allowed = await requestSensitiveContentConsent(() => {
+			request.revealedByDialog = request.opener != null && revealButton.value === request.opener && displayOfSensitiveAds.value === 'always';
+		});
+		if (chosen.value !== ad || showMenu.value) return;
+		if (!request.revealedByDialog && (displayOfSensitiveAds.value !== request.display || revealButton.value !== request.opener)) return;
 		if (!allowed) {
 			if (props.specify == null) {
 				chosen.value = choseAd();
@@ -240,7 +248,7 @@ async function showHiddenSensitiveAd(): Promise<void> {
 	}
 }
 
-onMounted(() => {
+function reportLegacyView(): void {
 	if (shouldHide.value || chosen.value == null) return;
 	usageReport({
 		t: Math.floor(Date.now() / 1000),
@@ -248,17 +256,10 @@ onMounted(() => {
 		i: chosen.value.id,
 		a: 'v',
 	});
-});
+}
 
-onActivated(() => {
-	if (shouldHide.value || chosen.value == null) return;
-	usageReport({
-		t: Math.floor(Date.now() / 1000),
-		e: 'a',
-		i: chosen.value.id,
-		a: 'v',
-	});
-});
+onMounted(reportLegacyView);
+onActivated(reportLegacyView);
 </script>
 
 <style lang="scss" module>

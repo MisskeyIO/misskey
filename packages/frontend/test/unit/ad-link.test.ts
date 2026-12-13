@@ -10,6 +10,7 @@ import { url as local } from '@@/js/config.js';
 import type { ComponentProps } from 'vue-component-type-helpers';
 import MkAd from '@/components/global/MkAd.vue';
 import { i18n } from '@/i18n.js';
+import { instance } from '@/instance.js';
 import { prefer } from '@/preferences.js';
 import { usageReport } from '@/utility/usage-report.js';
 import { requestSensitiveContentConsent, sensitiveContentConsent } from '@/utility/sensitive-content-consent.js';
@@ -34,22 +35,22 @@ vi.mock('@/utility/sensitive-content-consent.js', async () => {
 type Ad = NonNullable<ComponentProps<typeof MkAd>['specify']>;
 const externalUrl = 'https://advertiser.example.test/landing';
 
+function createAd(overrides: Partial<Ad> = {}): Ad {
+	return {
+		id: 'ad-1',
+		url: externalUrl,
+		imageUrl: '',
+		imageBlurhash: null,
+		place: 'horizontal',
+		ratio: 1,
+		dayOfWeek: 0,
+		isSensitive: false,
+		...overrides,
+	};
+}
+
 function renderAd(overrides: Partial<Ad> = {}) {
-	return render(MkAd, {
-		props: {
-			specify: {
-				id: 'ad-1',
-				url: externalUrl,
-				imageUrl: '',
-				imageBlurhash: null,
-				place: 'horizontal',
-				ratio: 1,
-				dayOfWeek: 0,
-				isSensitive: false,
-				...overrides,
-			},
-		},
-	});
+	return render(MkAd, { props: { specify: createAd(overrides) } });
 }
 
 function observeNavigation(link: HTMLElement, type: 'click' | 'auxclick', init: MouseEventInit, clickReports = 1) {
@@ -66,6 +67,7 @@ function observeNavigation(link: HTMLElement, type: 'click' | 'auxclick', init: 
 describe('MkAd link interactions', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		instance.ads.length = 0;
 		sensitiveContentConsent.value = null;
 		prefer.r.displayOfSensitiveAds.value = 'hidden';
 	});
@@ -182,6 +184,35 @@ describe('MkAd link interactions', () => {
 		prefer.r.displayOfSensitiveAds.value = 'hidden';
 		await waitFor(() => getByRole('button', { name: new RegExp(i18n.ts.clickToShow) }));
 		expect(queryByRole('link')).toBeNull();
+	});
+
+	test('fills an empty slot after the only available ad becomes eligible', async () => {
+		instance.ads.push(createAd({ isSensitive: true }));
+		prefer.r.displayOfSensitiveAds.value = 'filtered';
+		sensitiveContentConsent.value = true;
+		const { queryByRole, findByRole } = render(MkAd);
+		expect(queryByRole('link')).toBeNull();
+		expect(usageReport).not.toHaveBeenCalled();
+
+		prefer.r.displayOfSensitiveAds.value = 'always';
+		const link = await findByRole('link');
+		expect(link.getAttribute('href')).toBe(externalUrl);
+		expect(usageReport).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ i: 'ad-1', a: 'v' }));
+	});
+
+	test('focuses the link when the reveal dialog itself selects always', async () => {
+		vi.mocked(requestSensitiveContentConsent).mockImplementationOnce(async (onDecided) => {
+			sensitiveContentConsent.value = true;
+			prefer.r.displayOfSensitiveAds.value = 'always';
+			onDecided?.();
+			return true;
+		});
+		const { getByRole, findByRole } = renderAd({ isSensitive: true });
+		const reveal = getByRole('button', { name: new RegExp(i18n.ts.clickToShow) });
+		reveal.focus();
+		await fireEvent.click(reveal, { detail: 0 });
+		const link = await findByRole('link');
+		await waitFor(() => expect(document.activeElement).toBe(link));
 	});
 
 	test('leaves focus alone when the display setting reveals the ad during the consent prompt', async () => {

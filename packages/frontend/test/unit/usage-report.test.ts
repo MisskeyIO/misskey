@@ -9,7 +9,10 @@ import { miLocalStorage } from '@/local-storage.js';
 
 vi.mock('@/instance.js', () => ({ instance: { googleAnalyticsId: 'test' } }));
 vi.mock('@/utility/misskey-api.js', () => ({ generateClientTransactionId: () => 'test' }));
-vi.mock('@/local-storage.js', () => ({ miLocalStorage: { getItemAsJson: vi.fn() } }));
+vi.mock('@/local-storage.js', () => ({
+	miLocalStorage: { getItemAsJson: vi.fn() },
+	onGtagConsentChange: vi.fn(),
+}));
 
 const view = { t: 1, e: 'a', i: 'ad-1', a: 'v' };
 const click = { ...view, a: 'c' };
@@ -166,6 +169,25 @@ describe('ad usage reports during navigation', () => {
 		await vi.advanceTimersByTimeAsync(0);
 		expect(postMessage).not.toHaveBeenCalled();
 		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	test('keeps at most one batch waiting when service worker activation is delayed', async () => {
+		const postMessage = vi.fn();
+		const ready = Promise.withResolvers<{ active: { postMessage: typeof postMessage } }>();
+		vi.stubGlobal('navigator', { serviceWorker: { controller: null, ready: ready.promise } });
+		const { usageReport } = await import('@/utility/usage-report.js');
+		const laterView = { ...view, t: 2 };
+		usageReport(view);
+		vi.advanceTimersByTime(1000);
+		usageReport(laterView);
+		vi.advanceTimersByTime(1000);
+		expect(fetch).toHaveBeenCalledExactlyOnceWith('/api/usage', expect.objectContaining({
+			body: JSON.stringify([laterView]),
+		}));
+		ready.resolve({ active: { postMessage } });
+		await vi.advanceTimersByTimeAsync(0);
+		expect(postMessage).toHaveBeenCalledExactlyOnceWith({ type: 'usage-report', payload: [view] });
+		expect(fetch).toHaveBeenCalledOnce();
 	});
 
 	test('sends a buffered view once the service worker is ready while consent remains granted', async () => {

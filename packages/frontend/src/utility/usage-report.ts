@@ -8,7 +8,7 @@
 
 import type { GtagConsentParams } from '@/types/gtag.js';
 import { generateClientTransactionId } from '@/utility/misskey-api.js';
-import { miLocalStorage } from '@/local-storage.js';
+import { miLocalStorage, onGtagConsentChange } from '@/local-storage.js';
 import { instance } from '@/instance.js';
 
 export interface UsageReport {
@@ -22,18 +22,37 @@ const analyticsEnabled = !!instance.googleAnalyticsId;
 
 const USAGE_REPORT_BUFFER_MS = 1000;
 const usageReportBuffer: UsageReport[] = [];
+let pendingUsageReport: UsageReport[] | null = null;
 let usageReportBufferTimer: number | null = null;
 
-function isUsageReportAllowed(): boolean {
-	if (!analyticsEnabled) return false;
+function hasAdUserDataConsent(readConsent: () => GtagConsentParams | undefined): boolean {
 	try {
-		const gtagConsent = miLocalStorage.getItemAsJson('gtagConsent') as GtagConsentParams | undefined;
-		return gtagConsent?.ad_user_data === 'granted';
+		return readConsent()?.ad_user_data === 'granted';
 	} catch (error) {
 		// Invalid or inaccessible consent must not interrupt ad display or navigation.
 		if (error instanceof SyntaxError || (error instanceof DOMException && error.name === 'SecurityError')) return false;
 		throw error;
 	}
+}
+
+function isUsageReportAllowed(): boolean {
+	return analyticsEnabled && hasAdUserDataConsent(() => miLocalStorage.getItemAsJson('gtagConsent') as GtagConsentParams | undefined);
+}
+
+function clearUsageReportTimer(): void {
+	if (usageReportBufferTimer !== null) window.clearTimeout(usageReportBufferTimer);
+	usageReportBufferTimer = null;
+}
+
+if (analyticsEnabled) {
+	onGtagConsentChange(value => {
+		if (value !== null && hasAdUserDataConsent(() => JSON.parse(value) as GtagConsentParams)) return;
+
+		clearUsageReportTimer();
+		usageReportBuffer.length = 0;
+		if (pendingUsageReport) pendingUsageReport.length = 0;
+		pendingUsageReport = null;
+	});
 }
 
 export function usageReport(data: UsageReport) {
@@ -51,8 +70,7 @@ export function usageReport(data: UsageReport) {
 export function sendUsageReport(beforeNavigation = false) {
 	if (usageReportBuffer.length === 0) return;
 	const payload = usageReportBuffer.splice(0, usageReportBuffer.length);
-	if (usageReportBufferTimer !== null) window.clearTimeout(usageReportBufferTimer);
-	usageReportBufferTimer = null;
+	clearUsageReportTimer();
 
 	if (!isUsageReportAllowed()) return;
 
@@ -79,14 +97,17 @@ export function sendUsageReport(beforeNavigation = false) {
 			return;
 		}
 
-		if (beforeNavigation) {
+		// ready may never resolve. Avoid queuing another batch behind it.
+		if (beforeNavigation || pendingUsageReport != null) {
 			fallback();
 			return;
 		}
 
+		pendingUsageReport = payload;
+		const canSend = () => payload.length > 0 && isUsageReportAllowed();
 		navigator.serviceWorker.ready
 			.then(registration => {
-				if (!isUsageReportAllowed()) return;
+				if (!canSend()) return;
 
 				if (!registration.active) {
 					fallback();
@@ -99,7 +120,10 @@ export function sendUsageReport(beforeNavigation = false) {
 				});
 			})
 			.catch(() => {
-				if (isUsageReportAllowed()) fallback();
+				if (canSend()) fallback();
+			})
+			.finally(() => {
+				if (pendingUsageReport === payload) pendingUsageReport = null;
 			});
 		return;
 	}

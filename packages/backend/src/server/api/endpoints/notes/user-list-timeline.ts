@@ -250,6 +250,50 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		}
 		//#endregion
 
+		// 直近1分の更新確認では、狭いID範囲をそのまま検索し、メンバー別の先読みを避ける。
+		if (!ps.sinceId || ps.untilId || ps.withFiles || this.idService.parse(ps.sinceId).date.getTime() > Date.now() - 60 * 1000) {
+			return await query.limit(ps.limit).getMany();
+		}
+
+		// 複合インデックス (userId, id) からメンバーごとに新着IDを取り、リスト全体の先頭2ページに絞る。
+		// 全体の先頭に入る投稿は、各メンバーの先頭にも必ず含まれる。
+		const candidateLimit = ps.limit * 2;
+		const candidates = this.newerNoteIds(list.id, ps.sinceId, candidateLimit);
+
+		// メンバー変更やレプリカの遅延で新着を飛ばさないよう、候補と本文を同じSQLで取得する。
+		const { entities, raw } = await query.clone()
+			.addCommonTableExpression(candidates, 'candidates')
+			.andWhere('note.id = ANY(ARRAY(SELECT "candidateId" FROM candidates))')
+			.addSelect('(SELECT COUNT(*) FROM candidates)', 'candidateCount')
+			.limit(ps.limit)
+			.getRawAndEntities<{ candidateCount: string }>();
+
+		if (entities.length === ps.limit) return entities;
+		if (raw.length > 0) {
+			if (Number(raw[0].candidateCount) < candidateLimit) return entities;
+		} else {
+			// 表示可能な行がないと候補数も返らない。新着自体がなければ、全投稿を検索する必要はない。
+			const candidatesForCheck = await this.newerNoteIds(list.id, ps.sinceId, 1).getRawMany();
+			if (candidatesForCheck.length === 0) return [];
+		}
+
+		// 公開範囲やミュート等で不足した場合は、異なる時点の結果を混ぜずに一括で取り直す。
 		return await query.limit(ps.limit).getMany();
+	}
+
+	private newerNoteIds(listId: MiUserList['id'], sinceId: string, limit: number) {
+		const notes = this.notesRepository.createQueryBuilder('candidate')
+			.select('candidate.id')
+			.where('candidate.userId = "membership"."userId"')
+			.andWhere('candidate.id > :sinceId', { sinceId })
+			.orderBy('candidate.id', 'ASC')
+			.limit(limit);
+
+		return this.userListMembershipsRepository.createQueryBuilder('membership')
+			.select(`unnest(ARRAY(${notes.getQuery()}))`, 'candidateId')
+			.where('membership.userListId = :listId', { listId })
+			.setParameters(notes.getParameters())
+			.orderBy('"candidateId"', 'ASC')
+			.limit(limit);
 	}
 }

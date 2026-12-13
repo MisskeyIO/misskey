@@ -2269,6 +2269,51 @@ describe('Timelines', () => {
 		});
 
 		describe('User List TL', () => {
+			test('リストの新着は表示可能なノートを投稿者をまたいで古い順に返す', async () => {
+				const [viewer, first, second, outsider] = await Promise.all([signup(), signup(), signup(), signup()]);
+				const list = await createList('list', viewer);
+				await pushList(list.id, [first.id, second.id], viewer);
+				const start = await post(first, { text: 'start' });
+				const unrelated = await post(outsider, { text: 'other' });
+				await post(first, { text: 'private', visibility: 'followers' });
+				const one = await post(second, { text: 'one' });
+				await post(first, { text: 'reply', replyId: unrelated.id });
+				const two = await post(first, { text: 'two', visibility: 'home' });
+				const three = await post(second, { text: 'three' });
+
+				const newer = (sinceId: string, untilId?: string) => api('notes/user-list-timeline', { listId: list.id, sinceId, untilId, limit: 2 }, viewer);
+				const firstPage = await api('notes/user-list-timeline', { listId: list.id, sinceDate: Date.now() - 5 * 60 * 1000, limit: 2 }, viewer);
+				assert.strictEqual(firstPage.status, 200);
+				assert.deepStrictEqual(firstPage.body.map(n => n.id), [start.id, one.id]);
+
+				const page = await newer(start.id);
+				assert.strictEqual(page.status, 200);
+				assert.deepStrictEqual(page.body.map(n => n.id), [one.id, two.id]);
+				assert.deepStrictEqual((await newer(two.id)).body.map(n => n.id), [three.id]);
+				assert.deepStrictEqual((await newer(three.id)).body, []);
+				assert.deepStrictEqual((await newer(start.id, three.id)).body.map(n => n.id), [two.id, one.id]);
+			});
+
+			test('新着の先頭が公開範囲やリノートの条件で除外されても、後の該当ノートを返す', async () => {
+				const [viewer, member, other] = await Promise.all([signup(), signup(), signup()]);
+				const list = await createList('list', viewer);
+				await pushList(list.id, [member.id], viewer);
+				const start = await post(other, { text: 'start' });
+				for (let i = 0; i < 3; i++) {
+					await post(member, { text: 'private', visibility: 'followers' });
+				}
+				const shared = await renote(start.id, member);
+				const one = await post(member, { text: 'one' });
+				const two = await post(member, { text: 'two' });
+
+				// 直近の更新確認を除き、候補を先読みする経路でページの補充を検証する。
+				const params = { listId: list.id, sinceDate: Date.now() - 5 * 60 * 1000, limit: 2 };
+				const all = await api('notes/user-list-timeline', params, viewer);
+				assert.deepStrictEqual(all.body.map(n => n.id), [shared.id, one.id]);
+				const originals = await api('notes/user-list-timeline', { ...params, withRenotes: false }, viewer);
+				assert.deepStrictEqual(originals.body.map(n => n.id), [one.id, two.id]);
+			});
+
 			test('リスインしているフォローしていないユーザーのノートが含まれる', async () => {
 				const [alice, bob] = await Promise.all([signup(), signup()]);
 

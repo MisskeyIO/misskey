@@ -26,11 +26,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 		<img
 			v-show="!hide"
 			key="img"
-			ref="img"
 			:height="height"
 			:width="width"
 			:class="$style.img"
-			:src="src ?? undefined"
+			:src="src || undefined"
 			:title="title ?? undefined"
 			:alt="alt ?? undefined"
 			:data-marker="marker ?? undefined"
@@ -39,13 +38,15 @@ SPDX-License-Identifier: AGPL-3.0-only
 			draggable="false"
 			tabindex="-1"
 			style="-webkit-user-drag: none;"
+			@load="onImageLoad"
+			@error="onImageError"
 		/>
 	</TransitionGroup>
 </div>
 </template>
 
 <script lang="ts" setup>
-import { computed, nextTick, useTemplateRef, watch, ref } from 'vue';
+import { computed, watch, ref } from 'vue';
 import { prefer } from '@/preferences.js';
 import MkBlurhash from '@/components/MkBlurhash.vue';
 
@@ -81,28 +82,28 @@ const props = withDefaults(defineProps<{
 	onlyAvgColor: false,
 });
 
-const img = useTemplateRef('img');
+const emit = defineEmits<{
+	(event: 'error', error: Event): void;
+}>();
+
 const loaded = ref(false);
 const hide = computed(() => !loaded.value || props.forceBlurhash);
 
-function waitForDecode() {
-	if (props.src != null && props.src !== '') {
-		nextTick()
-			.then(() => img.value?.decode())
-			.then(() => {
-				loaded.value = true;
-			}, error => {
-				console.log('Error occurred during decoding image', img.value, error);
-			});
-	} else {
-		loaded.value = false;
-	}
+function onImageLoad(event: Event) {
+	const image = event.currentTarget as HTMLImageElement;
+	if (!props.src || image.getAttribute('src') !== props.src || image.currentSrc !== image.src) return;
+	loaded.value = true;
+}
+
+function onImageError(event: Event) {
+	const image = event.currentTarget as HTMLImageElement;
+	if (!props.src || image.getAttribute('src') !== props.src) return;
+	loaded.value = false;
+	emit('error', event);
 }
 
 watch(() => props.src, () => {
-	waitForDecode();
-}, {
-	immediate: true,
+	loaded.value = false;
 });
 </script>
 

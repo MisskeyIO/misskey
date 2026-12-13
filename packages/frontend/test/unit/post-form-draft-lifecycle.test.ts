@@ -402,6 +402,9 @@ test('指名返信で下書きへ保存しても、返信先の宛先を保つ',
 	await fireEvent.update(form.textarea, 'Draft 1');
 	await form.saveDraft();
 	await waitFor(() => expect(form.textarea.value).toBe(''));
+	expect(os.apiWithDialog).toHaveBeenCalledWith('notes/drafts/create', expect.objectContaining({
+		text: 'Draft 1', replyId: 'target-note', visibility: 'specified', visibleUserIds: ['friend', 'author'],
+	}));
 
 	await fireEvent.update(form.textarea, 'Next reply');
 	await form.post();

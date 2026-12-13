@@ -7,8 +7,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 <canvas
 	v-show="show"
 	ref="canvas"
-	:width="canvasWidth"
-	:height="canvasHeight"
+	width="0"
+	height="0"
 	draggable="false"
 	tabindex="-1"
 	style="-webkit-user-drag: none;"
@@ -47,7 +47,6 @@ const props = withDefaults(defineProps<{
 	onlyAvgColor?: boolean;
 	width?: number;
 	height?: number;
-	// v-showが何故か動作しないため
 	show?: boolean;
 }>(), {
 	onlyAvgColor: false,
@@ -66,11 +65,33 @@ const aspectRatio = computed(() => {
 const canvasWidth = computed(() => Math.round(64 * Math.max(1, aspectRatio.value)));
 const canvasHeight = computed(() => Math.round(64 * Math.max(1, 1 / aspectRatio.value)));
 
-watch([() => props.blurhash, () => props.onlyAvgColor, canvasWidth, canvasHeight], draw, { flush: 'post' });
+let releaseObserver: MutationObserver | null = null;
+let drawnHash: string | null | undefined;
+let drawnOnlyAvgColor = false;
+let needsDecode = false;
+
+watch([() => props.show, () => props.blurhash, () => props.onlyAvgColor, canvasWidth, canvasHeight], updateCanvas, { flush: 'post' });
+
+function stopObserving() {
+	releaseObserver?.disconnect();
+	releaseObserver = null;
+}
+
+function releaseHiddenCanvas(element: HTMLCanvasElement) {
+	if (props.show || element.style.display !== 'none') return;
+
+	stopObserving();
+	if (element.width !== 0) element.width = 0;
+	if (element.height !== 0) element.height = 0;
+	drawnHash = undefined;
+	needsDecode = false;
+}
 
 function drawDecoded(hash: string, pixels: Uint8ClampedArray<ArrayBuffer> | null) {
 	// 復号を待つ間に表示内容が変わっていたら古い結果は描かない
-	if (pixels == null || hash !== props.blurhash || props.onlyAvgColor) return;
+	if (!props.show || hash !== props.blurhash || props.onlyAvgColor) return;
+	needsDecode = false;
+	if (pixels == null) return;
 
 	try {
 		const ctx = canvas.value?.getContext('2d');
@@ -83,35 +104,58 @@ function drawDecoded(hash: string, pixels: Uint8ClampedArray<ArrayBuffer> | null
 	}
 }
 
-function drawAvg() {
-	if (!canvas.value) return;
+function drawAvg(element: HTMLCanvasElement, hash: string | null) {
+	if (isTest && hash == null) return;
 
-	const color = (props.blurhash != null && extractAvgColorFromBlurhash(props.blurhash)) || '#888';
-
-	const ctx = canvas.value.getContext('2d');
+	const ctx = element.getContext('2d');
 	if (!ctx) return;
 
 	// avgColorでお茶をにごす
 	ctx.beginPath();
-	ctx.fillStyle = color;
-	ctx.fillRect(0, 0, canvasWidth.value, canvasHeight.value);
+	ctx.fillStyle = (hash != null && extractAvgColorFromBlurhash(hash)) || '#888';
+	ctx.fillRect(0, 0, element.width, element.height);
 }
 
-function draw() {
-	if (isTest && props.blurhash == null) return;
+function updateCanvas() {
+	const element = canvas.value;
+	if (!element) return;
 
-	drawAvg();
+	if (!props.show) {
+		decoder.cancel(viewId);
+		if (element.style.display === 'none') {
+			releaseHiddenCanvas(element);
+		} else if (releaseObserver == null) {
+			// v-show は退場トランジションの完了後に display: none を設定する。
+			releaseObserver = new MutationObserver(() => releaseHiddenCanvas(element));
+			releaseObserver.observe(element, { attributes: true, attributeFilter: ['style'] });
+		}
+		return;
+	}
 
-	if (props.blurhash == null) return;
+	stopObserving();
+	const hash = props.blurhash;
+	const width = canvasWidth.value;
+	const height = canvasHeight.value;
+	const resized = element.width !== width || element.height !== height;
 
-	if (props.onlyAvgColor) return;
+	// 退場が取り消されても描画済みのぼかしを平均色に戻さない。
+	if (resized || drawnHash !== hash || drawnOnlyAvgColor !== props.onlyAvgColor) {
+		if (element.width !== width) element.width = width;
+		if (element.height !== height) element.height = height;
+		drawAvg(element, hash);
+		drawnHash = hash;
+		drawnOnlyAvgColor = props.onlyAvgColor;
+		needsDecode = hash != null && !props.onlyAvgColor;
+		if (!needsDecode) decoder.cancel(viewId);
+	}
 
-	decoder.decode(viewId, props.blurhash, drawDecoded);
+	if (hash != null && needsDecode) decoder.decode(viewId, hash, drawDecoded);
 }
 
-onMounted(draw);
+onMounted(updateCanvas);
 
 onUnmounted(() => {
+	stopObserving();
 	decoder.cancel(viewId);
 });
 </script>

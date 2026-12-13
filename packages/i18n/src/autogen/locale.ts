@@ -6688,6 +6688,10 @@ export interface Locale extends ILocale {
          */
         "uiAnimations": string;
         /**
+         * UIのアニメーションをオフにしても、誕生日のユーザーのプロフィールで紙吹雪を表示する
+         */
+        "showBirthdayConfettiWithoutUiAnimations": string;
+        /**
          * ナビゲーションバーに副ボタンを表示
          */
         "showNavbarSubButtons": string;

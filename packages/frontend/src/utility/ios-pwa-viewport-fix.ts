@@ -4,13 +4,13 @@
  */
 
 /*
- * iOS のスタンドアロン PWA で、画面回転後に描画がずれてタップ位置と一致しなくなる不具合への緩和策。
- * 回転が落ち着いた頃合いで、ずれていれば window のスクロール位置を 0 に戻し、同期レイアウトを一度強制する。
+ * iOS のスタンドアロン PWA の描画のずれに対する緩和策。
+ * 回転や画面への復帰後、スクロール範囲がない文書でビューポートがずれていれば window のスクロール位置を 0 に戻す。
  * これで不具合が解消するかは WebKit の挙動次第で、単体テストでは確認できない。
  * Misskey の UI シェルは内側のコンテナで本文をスクロールするため、window を 0 に戻しても本文の位置は変わらない。
  */
 
-// 回転アニメーションの完了タイミングは端末によってまちまちなので、複数回試みる
+// 回転や復帰の直後はビューポートが変化するため、時間をおいて確認する
 const SETTLE_DELAYS_MS = [150, 350] as const;
 
 export function isIosStandalonePwa(): boolean {
@@ -27,17 +27,25 @@ function isEditableFocused(): boolean {
 }
 
 function normalizeViewport(): void {
-	const viewportOffsetTop = window.visualViewport?.offsetTop ?? 0;
+	const documentElement = window.document.documentElement;
+	const viewport = window.visualViewport;
+	const viewportOffsetTop = viewport?.offsetTop ?? 0;
 	if (window.scrollX !== 0 || window.scrollY !== 0 || viewportOffsetTop !== 0) {
+		// 拡大中やキーボードが閉じきっていない間は、表示領域がレイアウトより小さくなり得る。
+		if (viewport && (viewport.scale !== 1 || Math.ceil(viewport.height) < documentElement.clientHeight)) return;
+
+		const scrollingElement = window.document.scrollingElement;
+		if (!scrollingElement || scrollingElement.scrollHeight > scrollingElement.clientHeight || scrollingElement.scrollWidth > scrollingElement.clientWidth) return;
+
 		window.scrollTo({ left: 0, top: 0, behavior: 'instant' });
 	}
 
 	// レイアウト値を読み出して、未反映の変更があれば同期的に再計算させる
-	void window.document.documentElement.offsetHeight;
+	void documentElement.offsetHeight;
 }
 
 /**
- * iOS スタンドアロン PWA で画面回転後にビューポートを正規化する処理を登録する。
+ * iOS スタンドアロン PWA で画面回転・復帰後にビューポートを正規化する処理を登録する。
  * 対象外の環境では何もしない。戻り値で登録を解除できる。
  */
 export function setupIosPwaViewportFix(): () => void {
@@ -57,13 +65,14 @@ export function setupIosPwaViewportFix(): () => void {
 	};
 
 	const normalizeUnlessEditing = () => {
+		if (window.document.visibilityState !== 'visible') return;
 		// ソフトウェアキーボード表示中にスクロール位置を触るとキーボードや入力位置が乱れるので、フォーカスが外れるまで見送る
 		skippedForFocus = isEditableFocused();
 		if (!skippedForFocus) normalizeViewport();
 	};
 
 	const scheduleNormalize = () => {
-		// orientationchange と screen.orientation の change が両方飛んでくることもあるので、前回分は捨てる
+		// 同じ回転・復帰で複数のイベントが届いた場合は、最後のイベントから待ち直す。
 		cancelPending();
 
 		rafId = window.requestAnimationFrame(() => {
@@ -84,17 +93,30 @@ export function setupIosPwaViewportFix(): () => void {
 		scheduleNormalize();
 	};
 
+	const onVisibilityChange = () => {
+		if (window.document.visibilityState === 'visible') scheduleNormalize();
+		else cancelPending();
+	};
+
+	const onPageShow = (event: PageTransitionEvent) => {
+		if (event.persisted && window.document.visibilityState === 'visible') scheduleNormalize();
+	};
+
 	// 古い iOS には screen.orientation が無い
 	const screenOrientation: ScreenOrientation | undefined = window.screen.orientation;
 
 	window.addEventListener('orientationchange', scheduleNormalize);
 	screenOrientation?.addEventListener('change', scheduleNormalize);
 	window.addEventListener('focusout', onFocusOut);
+	window.document.addEventListener('visibilitychange', onVisibilityChange);
+	window.addEventListener('pageshow', onPageShow);
 
 	return () => {
 		cancelPending();
 		window.removeEventListener('orientationchange', scheduleNormalize);
 		screenOrientation?.removeEventListener('change', scheduleNormalize);
 		window.removeEventListener('focusout', onFocusOut);
+		window.document.removeEventListener('visibilitychange', onVisibilityChange);
+		window.removeEventListener('pageshow', onPageShow);
 	};
 }

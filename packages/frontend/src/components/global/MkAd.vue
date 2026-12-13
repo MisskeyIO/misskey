@@ -225,12 +225,16 @@ async function showHiddenSensitiveAd(): Promise<void> {
 	if (!hideSensitive.value || !ad?.isSensitive || excludeSensitive.value) return;
 
 	if (sensitiveContentConsent.value !== true) {
-		const request = { display: displayOfSensitiveAds.value, opener: revealButton.value, revealedByDialog: false };
+		const opener = revealButton.value;
+		const request = { display: displayOfSensitiveAds.value, revealedByDialog: false };
 		const allowed = await requestSensitiveContentConsent(() => {
-			request.revealedByDialog = request.opener != null && revealButton.value === request.opener && displayOfSensitiveAds.value === 'always';
+			if (opener == null || revealButton.value !== opener) return;
+			// The dialog can save either display mode before Vue updates the reveal button.
+			request.display = displayOfSensitiveAds.value;
+			request.revealedByDialog = request.display === 'always';
 		});
-		if (chosen.value !== ad || showMenu.value) return;
-		if (!request.revealedByDialog && (displayOfSensitiveAds.value !== request.display || revealButton.value !== request.opener)) return;
+		if (chosen.value !== ad || showMenu.value || displayOfSensitiveAds.value !== request.display) return;
+		if (!request.revealedByDialog && revealButton.value !== opener) return;
 		if (!allowed) {
 			if (props.specify == null) {
 				chosen.value = choseAd();

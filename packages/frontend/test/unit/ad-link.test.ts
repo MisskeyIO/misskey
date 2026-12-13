@@ -200,10 +200,14 @@ describe('MkAd link interactions', () => {
 		expect(usageReport).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ i: 'ad-1', a: 'v' }));
 	});
 
-	test('focuses the link when the reveal dialog itself selects always', async () => {
+	test.each([
+		['hidden', 'always'],
+		['always', 'hidden'],
+	] as const)('opens the selected ad when the consent dialog changes %s to %s', async (before, after) => {
+		prefer.r.displayOfSensitiveAds.value = before;
 		vi.mocked(requestSensitiveContentConsent).mockImplementationOnce(async (onDecided) => {
 			sensitiveContentConsent.value = true;
-			prefer.r.displayOfSensitiveAds.value = 'always';
+			prefer.r.displayOfSensitiveAds.value = after;
 			onDecided?.();
 			return true;
 		});
@@ -213,6 +217,12 @@ describe('MkAd link interactions', () => {
 		await fireEvent.click(reveal, { detail: 0 });
 		const link = await findByRole('link');
 		await waitFor(() => expect(document.activeElement).toBe(link));
+		expect(prefer.r.displayOfSensitiveAds.value).toBe(after);
+		if (after === 'hidden') {
+			const other = renderAd({ id: 'ad-2', isSensitive: true });
+			expect(other.container.querySelector('a')).toBeNull();
+			expect(getByRole('button', { name: new RegExp(i18n.ts.clickToShow) })).toBeTruthy();
+		}
 	});
 
 	test('leaves focus alone when the display setting reveals the ad during the consent prompt', async () => {

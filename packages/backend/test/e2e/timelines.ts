@@ -2299,9 +2299,7 @@ describe('Timelines', () => {
 				const list = await createList('list', viewer);
 				await pushList(list.id, [member.id], viewer);
 				const start = await post(other, { text: 'start' });
-				for (let i = 0; i < 3; i++) {
-					await post(member, { text: 'private', visibility: 'followers' });
-				}
+				await Promise.all(['private-1', 'private-2', 'private-3'].map(text => post(member, { text, visibility: 'followers' })));
 				const shared = await renote(start.id, member);
 				const one = await post(member, { text: 'one' });
 				const two = await post(member, { text: 'two' });

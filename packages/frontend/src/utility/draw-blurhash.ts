@@ -139,11 +139,13 @@ export function decodeBlurhash(hash: string, width: number, height: number, punc
 
 export type BlurhashDecodeRequest = {
 	id: string;
+	requestId: number;
 	hash: string;
 };
 
 export type BlurhashDecodeResponse = {
 	id: string;
+	requestId: number;
 	hash: string;
 	/** BLURHASH_DECODE_SIZE x BLURHASH_DECODE_SIZE の RGBA。ハッシュが不正なら null */
 	pixels: Uint8ClampedArray<ArrayBuffer> | null;
@@ -153,9 +155,11 @@ export type BlurhashDecodeResponse = {
 export function handleBlurhashDecodeRequest(data: unknown): BlurhashDecodeResponse | null {
 	if (typeof data !== 'object' || data === null) return null;
 	if (!('id' in data) || typeof data.id !== 'string') return null;
+	if (!('requestId' in data) || typeof data.requestId !== 'number') return null;
 	if (!('hash' in data) || typeof data.hash !== 'string') return null;
 	return {
 		id: data.id,
+		requestId: data.requestId,
 		hash: data.hash,
 		pixels: decodeBlurhash(data.hash, BLURHASH_DECODE_SIZE, BLURHASH_DECODE_SIZE),
 	};
@@ -164,17 +168,21 @@ export function handleBlurhashDecodeRequest(data: unknown): BlurhashDecodeRespon
 export interface BlurhashWorkerPort {
 	postMessage(message: BlurhashDecodeRequest): void;
 	onmessage: ((event: MessageEvent<BlurhashDecodeResponse>) => void) | null;
+	onerror: ((event: ErrorEvent) => void) | null;
+	onmessageerror: ((event: MessageEvent) => void) | null;
+	terminate(): void;
 }
 
 export type BlurhashDecodedCallback = (hash: string, pixels: Uint8ClampedArray<ArrayBuffer> | null) => void;
 
 /**
  * 表示中の BlurHash ごとに復号結果を届ける。
- * Worker は 1 つだけを遅延生成し、応答は viewId をキーにした Map で宛先へ振り分ける。
+ * Worker は 1 つだけを遅延生成し、各 viewId の最新の要求だけを保持する。
  * Worker を使えない環境 (createWorker が null) ではその場で復号する。
  */
 export class BlurhashDecoder {
-	private readonly callbacks = new Map<string, BlurhashDecodedCallback>();
+	private readonly pending = new Map<string, { requestId: number; callback: BlurhashDecodedCallback; }>();
+	private requestId = 0;
 	private worker: BlurhashWorkerPort | null = null;
 
 	constructor(private readonly createWorker: (() => BlurhashWorkerPort) | null) {}
@@ -185,13 +193,20 @@ export class BlurhashDecoder {
 			return;
 		}
 
-		this.callbacks.set(viewId, callback);
-		this.getWorker(this.createWorker).postMessage({ id: viewId, hash });
+		try {
+			const worker = this.getWorker(this.createWorker);
+			const requestId = ++this.requestId;
+			this.pending.set(viewId, { requestId, callback });
+			worker.postMessage({ id: viewId, requestId, hash });
+		} catch (error) {
+			if (this.worker != null) this.resetWorker(this.worker);
+			console.warn('Could not start BlurHash decoding', error);
+		}
 	}
 
 	/** 以降に届く viewId 宛ての応答を捨てる */
 	public cancel(viewId: string): void {
-		this.callbacks.delete(viewId);
+		this.pending.delete(viewId);
 	}
 
 	private getWorker(createWorker: () => BlurhashWorkerPort): BlurhashWorkerPort {
@@ -199,9 +214,26 @@ export class BlurhashDecoder {
 
 		const worker = createWorker();
 		worker.onmessage = (event) => {
-			this.callbacks.get(event.data.id)?.(event.data.hash, event.data.pixels);
+			const { id, requestId, hash, pixels } = event.data;
+			const pending = this.pending.get(id);
+			if (pending == null || pending.requestId !== requestId) return;
+			this.pending.delete(id);
+			pending.callback(hash, pixels);
 		};
+		worker.onerror = () => this.resetWorker(worker);
+		worker.onmessageerror = () => this.resetWorker(worker);
 		this.worker = worker;
 		return worker;
+	}
+
+	private resetWorker(worker: BlurhashWorkerPort): void {
+		if (this.worker !== worker) return;
+		// 待機中の表示には既に描画した平均色を残す
+		this.pending.clear();
+		this.worker = null;
+		worker.onmessage = null;
+		worker.onerror = null;
+		worker.onmessageerror = null;
+		worker.terminate();
 	}
 }

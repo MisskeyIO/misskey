@@ -38,7 +38,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 					/>
 				</div>
 			</component>
-			<button v-if="hideSensitive" type="button" class="_button" :class="$style.hiddenText" @click.stop="showHiddenSensitiveAd">
+			<button v-if="hideSensitive" ref="revealButton" type="button" class="_button" :class="$style.hiddenText" @click.stop="showHiddenSensitiveAd">
 				<span :class="$style.hiddenTextWrapper">
 					<b style="display: block;"><i class="ti ti-eye-exclamation" aria-hidden="true"></i> {{ i18n.ts.sensitiveAd }}</b>
 					<span style="display: block;">{{ i18n.ts.clickToShow }}</span>
@@ -80,6 +80,7 @@ const props = defineProps<{
 
 const showMenu = ref(false);
 const creativeLink = useTemplateRef<HTMLElement>('creativeLink');
+const revealButton = useTemplateRef('revealButton');
 const infoButton = useTemplateRef('infoButton');
 const backButton = useTemplateRef('backButton');
 
@@ -89,7 +90,8 @@ async function toggleMenu(): Promise<void> {
 	(showMenu.value ? backButton.value : infoButton.value)?.focus();
 }
 
-const excludeSensitive = computed(() => prefer.s.displayOfSensitiveAds === 'filtered' || sensitiveContentConsent.value === false);
+const displayOfSensitiveAds = prefer.r.displayOfSensitiveAds;
+const excludeSensitive = computed(() => displayOfSensitiveAds.value === 'filtered' || sensitiveContentConsent.value === false);
 
 const choseAd = (): Ad | null => {
 	if (props.specify) {
@@ -159,8 +161,7 @@ const shouldHide = computed(() => {
 
 	const ad = chosen.value;
 	if (!ad?.isSensitive) return false;
-	if (prefer.s.displayOfSensitiveAds === 'filtered') return true;
-	return sensitiveContentConsent.value === false;
+	return excludeSensitive.value;
 });
 
 const adDimensions = computed(() => {
@@ -177,16 +178,12 @@ function calcHideSensitive(): boolean {
 	const ad = chosen.value;
 	if (!ad?.isSensitive) return false;
 	if (sensitiveContentConsent.value !== true) return true;
-	return prefer.s.displayOfSensitiveAds !== 'always';
+	return displayOfSensitiveAds.value !== 'always';
 }
 
 const hideSensitive = ref(calcHideSensitive());
 
-watch(chosen, () => {
-	hideSensitive.value = calcHideSensitive();
-});
-
-watch([() => prefer.s.displayOfSensitiveAds, () => sensitiveContentConsent.value], () => {
+watch([chosen, displayOfSensitiveAds, sensitiveContentConsent], () => {
 	hideSensitive.value = calcHideSensitive();
 });
 
@@ -204,7 +201,7 @@ function reduceFrequency(): void {
 	store.push('mutedAds', chosen.value.id);
 	os.success();
 	chosen.value = choseAd();
-	showMenu.value = false;
+	void toggleMenu();
 }
 
 function onAdClicked(): void {
@@ -217,16 +214,15 @@ function onAdClicked(): void {
 	});
 }
 
-async function showHiddenSensitiveAd() {
+async function showHiddenSensitiveAd(): Promise<void> {
 	const ad = chosen.value;
-	if (!hideSensitive.value || !ad?.isSensitive) return;
-
-	// `displayOfSensitiveAds` is the "master" switch; when filtered, don't allow revealing.
-	if (prefer.s.displayOfSensitiveAds === 'filtered') return;
+	if (!hideSensitive.value || !ad?.isSensitive || excludeSensitive.value) return;
 
 	if (sensitiveContentConsent.value !== true) {
+		const display = displayOfSensitiveAds.value;
+		const opener = revealButton.value;
 		const allowed = await requestSensitiveContentConsent();
-		if (chosen.value !== ad) return;
+		if (chosen.value !== ad || displayOfSensitiveAds.value !== display || revealButton.value !== opener) return;
 		if (!allowed) {
 			if (props.specify == null) {
 				chosen.value = choseAd();
@@ -236,9 +232,12 @@ async function showHiddenSensitiveAd() {
 		}
 	}
 
+	if (shouldHide.value) return;
 	hideSensitive.value = false;
 	await nextTick();
-	creativeLink.value?.focus();
+	if (chosen.value === ad && creativeLink.value instanceof HTMLAnchorElement) {
+		creativeLink.value.focus();
+	}
 }
 
 onMounted(() => {

@@ -18,14 +18,26 @@ export interface UsageReport {
 	a: string;
 }
 
-let disableUsageReport = !instance.googleAnalyticsId;
+const analyticsEnabled = !!instance.googleAnalyticsId;
 
 const USAGE_REPORT_BUFFER_MS = 1000;
 const usageReportBuffer: UsageReport[] = [];
 let usageReportBufferTimer: number | null = null;
 
+function isUsageReportAllowed(): boolean {
+	if (!analyticsEnabled) return false;
+	try {
+		const gtagConsent = miLocalStorage.getItemAsJson('gtagConsent') as GtagConsentParams | undefined;
+		return gtagConsent?.ad_user_data === 'granted';
+	} catch (error) {
+		// Invalid or inaccessible consent must not interrupt ad display or navigation.
+		if (error instanceof SyntaxError || (error instanceof DOMException && error.name === 'SecurityError')) return false;
+		throw error;
+	}
+}
+
 export function usageReport(data: UsageReport) {
-	if (disableUsageReport) return;
+	if (!isUsageReportAllowed()) return;
 
 	usageReportBuffer.push(data);
 	// 通常のリンク遷移でページが閉じる前に、広告クリックを送信経路へ渡す。
@@ -42,12 +54,7 @@ export function sendUsageReport(beforeNavigation = false) {
 	if (usageReportBufferTimer !== null) window.clearTimeout(usageReportBufferTimer);
 	usageReportBufferTimer = null;
 
-	const gtagConsent = miLocalStorage.getItemAsJson('gtagConsent') as GtagConsentParams | undefined;
-	if (!gtagConsent || gtagConsent.ad_user_data !== 'granted') {
-		console.log('Usage report is not sent because the user has not consented to sharing data about ad interactions.');
-		disableUsageReport = true;
-		return;
-	}
+	if (!isUsageReportAllowed()) return;
 
 	const fallback = () => {
 		window.fetch('/api/usage', {
@@ -79,6 +86,8 @@ export function sendUsageReport(beforeNavigation = false) {
 
 		navigator.serviceWorker.ready
 			.then(registration => {
+				if (!isUsageReportAllowed()) return;
+
 				if (!registration.active) {
 					fallback();
 					return;
@@ -90,7 +99,7 @@ export function sendUsageReport(beforeNavigation = false) {
 				});
 			})
 			.catch(() => {
-				fallback();
+				if (isUsageReportAllowed()) fallback();
 			});
 		return;
 	}

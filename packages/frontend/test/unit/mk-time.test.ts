@@ -170,8 +170,8 @@ test('updates mounted relative times after confirmation and preserves other mode
 		return getTimeElement(render(MkTime, { props: { time: timestamp, ...props } }).container);
 	}
 
-	function observeServerTime() {
-		const response = new Response(null, { headers: { Date: new Date(Date.now() + sevenMinutes).toUTCString() } });
+	function observeServerTime(offset = sevenMinutes) {
+		const response = new Response(null, { headers: { Date: new Date(Date.now() + offset).toUTCString() } });
 		Object.defineProperty(response, 'url', { value: window.location.origin + '/api/meta' });
 		observeApiPostDate(response, readClock());
 	}
@@ -203,6 +203,14 @@ test('updates mounted relative times after confirmation and preserves other mode
 	expect(future.textContent).toBe(futureMinutes(14));
 
 	vi.setSystemTime(Date.now() + sevenMinutes);
+	// A POST can clear the offset before the next shared clock tick.
+	observeServerTime(0);
+	await nextTick();
+	expect(first.textContent).toBe(i18n.ts._ago.justNow);
+	expect(second.textContent).toBe(i18n.ts._ago.justNow);
+	expect(withOrigin.textContent).toBe(futureMinutes(7));
+	expect(absolute.textContent).toBe(dateTimeFormat.format(serverNow));
+	expect(detail.textContent).toBe(`${dateTimeFormat.format(scheduled)} (${futureMinutes(5)})`);
 	await vi.advanceTimersByTimeAsync(updateInterval);
 	expect(first.textContent).toBe(i18n.tsx._ago.secondsAgo({ n: 10 }));
 	expect(second.textContent).toBe(i18n.ts._ago.justNow);

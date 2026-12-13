@@ -47,12 +47,11 @@ const timestamp = computed(() => props.time == null ? NaN : getDateSafe(props.ti
 const invalid = computed(() => Number.isNaN(timestamp.value));
 const absolute = computed(() => invalid.value ? i18n.ts._ago.invalid : dateTimeFormat.format(timestamp.value));
 
-const actualNow = useLowresTime(timestamp);
-const now = computed(() => {
-	if (props.origin) return props.origin.getTime();
-	// detail は予約日時などにも使用されるため、端末時刻で表示する。
-	return props.mode === 'relative' ? actualNow.value + getRelativeTimeOffset() : actualNow.value;
-});
+// 予約日時などの detail 表示や基準時刻の指定にはサーバー補正を使わない。
+const offset = computed(() => props.origin == null && props.mode === 'relative' ? getRelativeTimeOffset() : 0);
+// 端末時計の修正で補正が解除されたら、次の共有タイマーを待たずに端末時刻も取り直す。
+const actualNow = useLowresTime(computed(() => [timestamp.value, offset.value]));
+const now = computed(() => props.origin?.getTime() ?? actualNow.value + offset.value);
 
 const ago = computed(() => (now.value - timestamp.value) / 1000/*ms*/);
 

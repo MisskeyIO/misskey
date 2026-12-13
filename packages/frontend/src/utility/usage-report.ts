@@ -28,16 +28,18 @@ export function usageReport(data: UsageReport) {
 	if (disableUsageReport) return;
 
 	usageReportBuffer.push(data);
-	if (usageReportBufferTimer === null) {
-		usageReportBufferTimer = window.setTimeout(() => {
-			sendUsageReport();
-		}, USAGE_REPORT_BUFFER_MS);
+	// 通常のリンク遷移でページが閉じる前に、広告クリックを送信経路へ渡す。
+	if (data.e === 'a' && data.a === 'c') {
+		sendUsageReport(true);
+		return;
 	}
+	usageReportBufferTimer ??= window.setTimeout(() => sendUsageReport(), USAGE_REPORT_BUFFER_MS);
 }
 
-export function sendUsageReport() {
+export function sendUsageReport(beforeNavigation = false) {
 	if (usageReportBuffer.length === 0) return;
 	const payload = usageReportBuffer.splice(0, usageReportBuffer.length);
+	if (usageReportBufferTimer !== null) window.clearTimeout(usageReportBufferTimer);
 	usageReportBufferTimer = null;
 
 	const gtagConsent = miLocalStorage.getItemAsJson('gtagConsent') as GtagConsentParams | undefined;
@@ -67,6 +69,11 @@ export function sendUsageReport() {
 				type: 'usage-report',
 				payload,
 			});
+			return;
+		}
+
+		if (beforeNavigation) {
+			fallback();
 			return;
 		}
 

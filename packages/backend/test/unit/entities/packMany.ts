@@ -26,21 +26,38 @@ describe('UserEntityService.packMany', () => {
 			getMany: vi.fn().mockResolvedValue([{ userId: 'first', id: 'pin' }]),
 		};
 		const createQueryBuilder = vi.fn().mockReturnValue(pins);
+		const roles = { isModerator: vi.fn().mockResolvedValue(false), prefetchBadgeRoles: vi.fn().mockResolvedValue(undefined) };
+		const meta = { showRoleBadgesOfRemoteUsers: false };
 		const service = new UserEntityService(
-			{} as never, {} as never, {} as never, {} as never,
+			{ get: (name: string) => name === 'RoleService' ? roles : undefined } as never, {} as never, meta as never, {} as never,
 			{ findBy: findUsers } as never,
 			{} as never, {} as never, {} as never, {} as never, {} as never, {} as never,
 			{ createQueryBuilder } as never, { findBy: findProfiles } as never,
 			{} as never, { findBy: findMemos } as never,
 		);
+		service.onModuleInit();
 		const relations = new Map([['first', { isFollowing: true }]]);
 		const getRelations = vi.spyOn(service, 'getRelations').mockResolvedValue(relations as never);
 		const pack = vi.spyOn(service, 'pack').mockImplementation(async user => {
 			if (typeof user === 'string' || user.id === 'rejected') throw new Error('Cannot pack user');
 			return { id: user.id } as never;
 		});
-		return { service, findUsers, findProfiles, findMemos, pins, createQueryBuilder, relations, getRelations, pack };
+		return { service, findUsers, findProfiles, findMemos, pins, createQueryBuilder, relations, getRelations, pack, roles, meta };
 	}
+
+	test('skips remote badges when disabled and only checks the viewer for nonempty batches', async () => {
+		const { service, roles, meta } = setup();
+		const users = [{ id: 'remote', host: 'remote.example' } as MiUser, { id: 'local', host: null } as MiUser];
+		await service.packMany([], me);
+		expect(roles.isModerator).not.toHaveBeenCalled();
+		await service.packMany(users, me);
+		expect(roles.isModerator).toHaveBeenCalledExactlyOnceWith(me);
+		expect(roles.prefetchBadgeRoles).toHaveBeenCalledExactlyOnceWith(['local']);
+		meta.showRoleBadgesOfRemoteUsers = true;
+		await service.packMany(users, null);
+		expect(roles.prefetchBadgeRoles).toHaveBeenLastCalledWith(['remote', 'local']);
+		expect(roles.isModerator).toHaveBeenCalledTimes(1);
+	});
 
 	test('defaults to UserLite, deduplicates ID lookups, and keeps input order and duplicates', async () => {
 		const { service, findUsers, findProfiles, findMemos, createQueryBuilder, getRelations, pack } = setup();
@@ -164,6 +181,8 @@ describe('NoteEntityService.packMany', () => {
 		expect(perNote.flat()).toContain('deep');
 		expect(perNote.flat()).not.toContain('first');
 		expect(perNote.flat()).not.toContain('second');
+		expect(perNote.flat()).not.toContain('reply');
+		expect(perNote.flat()).not.toContain('renote');
 	});
 });
 

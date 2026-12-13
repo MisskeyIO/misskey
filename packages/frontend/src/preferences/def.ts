@@ -216,6 +216,9 @@ export const PREF_DEF = definePreferences({
 	animation: {
 		default: !prefersReducedMotion,
 	},
+	showBirthdayConfettiWithoutUiAnimations: {
+		default: false,
+	},
 	animatedMfm: {
 		default: !prefersReducedMotion,
 	},

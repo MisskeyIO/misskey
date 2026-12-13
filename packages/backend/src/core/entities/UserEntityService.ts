@@ -60,6 +60,9 @@ import { toArray } from '@/misc/prelude/array.js';
 const Ajv = _Ajv.default;
 const ajv = new Ajv();
 
+// Only packMany can supply the viewer check for its own batch.
+const batchViewerIsModerator = Symbol('batchViewerIsModerator');
+
 function isLocalUser(user: MiUser): user is MiLocalUser;
 function isLocalUser<T extends { host: MiUser['host'] }>(user: T): user is (T & { host: null; });
 
@@ -431,6 +434,7 @@ export class UserEntityService implements OnModuleInit {
 			userRelations?: Map<MiUser['id'], UserRelation>,
 			userMemos?: Map<MiUser['id'], string | null>,
 			pinNotes?: Map<MiUser['id'], MiUserNotePining[]>,
+			[batchViewerIsModerator]?: boolean,
 		},
 	): Promise<Packed<S>> {
 		const opts = Object.assign({
@@ -443,7 +447,7 @@ export class UserEntityService implements OnModuleInit {
 		const isDetailed = opts.schema !== 'UserLite';
 		const meId = me ? me.id : null;
 		const isMe = meId === user.id;
-		const iAmModerator = me ? await this.roleService.isModerator(me as MiUser) : false;
+		const iAmModerator = me ? opts[batchViewerIsModerator] ?? await this.roleService.isModerator(me) : false;
 		if (user.isSuspended && !iAmModerator) throw new IdentifiableError('85ab9bd7-3a41-4530-959d-f07073900109', `User ${user.id} has been suspended.`);
 
 		const profile = isDetailed
@@ -704,6 +708,20 @@ export class UserEntityService implements OnModuleInit {
 		let userMemos: Map<MiUser['id'], string | null> = new Map();
 		let pinNotes: Map<MiUser['id'], MiUserNotePining[]> = new Map();
 
+		const batch: { [batchViewerIsModerator]?: boolean } = {};
+		if (schema === 'UserLite' && _users.length > 1) {
+			try {
+				const isModerator = me ? await this.roleService.isModerator(me) : false;
+				const badgeUserIds = _users
+					.filter(u => (!u.isSuspended || isModerator) && (this.meta.showRoleBadgesOfRemoteUsers || u.host == null))
+					.map(u => u.id);
+				await this.roleService.prefetchBadgeRoles(badgeUserIds);
+				batch[batchViewerIsModerator] = isModerator;
+			} catch {
+				// Let pack perform the original per-user checks if a batch lookup failed.
+			}
+		}
+
 		if (schema !== 'UserLite') {
 			profilesMap = await this.userProfilesRepository.findBy({ userId: In(_userIds) })
 				.then(profiles => new Map(profiles.map(p => [p.userId, p])));
@@ -736,7 +754,7 @@ export class UserEntityService implements OnModuleInit {
 			}
 		}
 
-		return (await Promise.allSettled(_users.map(u => this.pack(u, me, { ...options, schema, userProfile: profilesMap.get(u.id), userRelations: userRelations, userMemos: userMemos, pinNotes: pinNotes }))))
+		return (await Promise.allSettled(_users.map(u => this.pack(u, me, { ...options, ...batch, schema, userProfile: profilesMap.get(u.id), userRelations, userMemos, pinNotes }))))
 			.filter(result => result.status === 'fulfilled')
 			.map(result => (result as PromiseFulfilledResult<Packed<S>>).value);
 	}

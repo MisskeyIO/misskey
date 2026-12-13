@@ -60,6 +60,7 @@ function setup() {
 		createQueryBuilder: vi.fn().mockReturnValue(followingsQuery),
 	};
 	const notes = { findOneOrFail: vi.fn() };
+	const channels = { find: vi.fn(), findOneBy: vi.fn() };
 	const users = new Map<string, Packed<'UserLite'>>();
 	const userFollowingsCache = { get: vi.fn(), fetch: vi.fn() };
 	const packUser = (id: string) => users.get(id) ?? packedUser(id);
@@ -85,6 +86,7 @@ function setup() {
 		CacheService: {
 			noteDimensionCache: { get: vi.fn() },
 			userLanguageCache: { fetch: vi.fn().mockResolvedValue(null) },
+			noteLanguageCache: { fetch: vi.fn().mockResolvedValue(null) },
 			userFollowingsCache,
 		},
 	};
@@ -98,13 +100,89 @@ function setup() {
 		{} as never,
 		{} as never,
 		{} as never,
-		{} as never,
+		channels as never,
 	);
 	service.onModuleInit();
-	return { service, followings, followingsQuery, notes, users, userFollowingsCache };
+	return { service, followings, followingsQuery, notes, users, channels, ...dependencies.CacheService };
 }
 
 describe('NoteEntityService visibility', () => {
+	test('shares viewer and author languages only within a batch and preserves each language decision', async () => {
+		const { service, userLanguageCache, noteLanguageCache } = setup();
+		const config = { viewingLangs: ['ja'], showHashtagsInAllLanguages: true, showMediaInAllLanguages: true };
+		userLanguageCache.fetch.mockImplementation(async (id: string) => id === viewer.id ? config : { postingLang: 'ja-JP' });
+		noteLanguageCache.fetch.mockImplementation(async (id: string) => id === 'other' ? 'en' : null);
+		const local = (id: string, fields: Partial<MiNote> = {}) => note(id, 'author', { visibility: 'public', ...fields });
+		const input = [
+			local('one'), local('other'), local('two'), local('remote', { userHost: 'remote.example' }),
+			local('tag', { tags: ['tag'] }), local('media', { fileIds: ['file-a'] }),
+			local('mention', { mentions: [viewer.id] }), local('direct', { visibility: 'specified', visibleUserIds: [viewer.id] }),
+		];
+		const singles = await Promise.allSettled(input.map(item => service.pack(item, viewer)));
+		userLanguageCache.fetch.mockClear();
+		noteLanguageCache.fetch.mockClear();
+		const result = await service.packMany(input, viewer);
+		expect(result).toEqual(singles.flatMap(item => item.status === 'fulfilled' ? [item.value] : []));
+		expect(result.map(item => item.id)).toEqual(['one', 'two', 'tag', 'media', 'mention', 'direct']);
+		expect(userLanguageCache.fetch.mock.calls).toEqual([[viewer.id], ['author']]);
+		expect(noteLanguageCache.fetch.mock.calls).toEqual([['one'], ['other'], ['two']]);
+
+		userLanguageCache.fetch.mockResolvedValue({ viewingLangs: ['en'] });
+		expect((await service.packMany(input.slice(0, 3), viewer)).map(item => item.id)).toEqual(['other']);
+		userLanguageCache.fetch.mockClear();
+		await service.packMany(input.slice(-2), viewer);
+		await service.packMany(input, null);
+		const reply = local('reply');
+		const [parent] = await service.packMany([local('parent', { mentions: [viewer.id], replyId: reply.id, reply })], viewer);
+		expect(parent.reply?.id).toBe(reply.id);
+		expect(userLanguageCache.fetch).not.toHaveBeenCalled();
+	});
+
+	test('a rejected language read still allows independent checks and explicit mentions', async () => {
+		const { service, userLanguageCache } = setup();
+		userLanguageCache.fetch.mockRejectedValueOnce(new Error('read failed'));
+		const input = [note('failed', 'author'), note('available', 'author'), note('mention', 'author', { mentions: [viewer.id] })];
+		const packed = await service.packMany(input, viewer);
+		expect(packed.map(item => item.id)).toEqual(['available', 'mention']);
+		expect(userLanguageCache.fetch).toHaveBeenCalledTimes(2);
+		userLanguageCache.fetch.mockRejectedValue(new Error('unavailable'));
+		expect((await service.packMany(input, viewer)).map(item => item.id)).toEqual(['mention']);
+	});
+
+	test('loads missing channel IDs once for roots, replies and renotes, preserving joined and deleted channels', async () => {
+		const { service, channels } = setup();
+		const channel = { id: 'channel-a', name: 'Channel A' };
+		const reply = note('reply', 'author', { channelId: channel.id });
+		const renote = note('renote', 'author', { channelId: 'gone' });
+		const root = note('root', 'author', { channelId: channel.id, reply, replyId: reply.id, renote, renoteId: renote.id });
+		const joined = note('joined', 'author', { channelId: channel.id, channel: { ...channel, name: 'Joined' } as MiNote['channel'] });
+		channels.find.mockResolvedValue([channel]);
+		const packed = await service.packMany([root, joined, root], null);
+		expect(channels.find).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ where: { id: In([channel.id, 'gone']) } }));
+		expect(channels.findOneBy).not.toHaveBeenCalled();
+		expect(packed.map(item => item.channel?.name)).toEqual(['Channel A', 'Joined', 'Channel A']);
+		expect(packed[0].reply?.channel?.name).toBe('Channel A');
+		expect(packed[0].renote?.channel).toBeUndefined();
+		expect(packed[0].renote?.channelId).toBe('gone');
+		channels.find.mockClear();
+		await service.packMany([joined, note('plain', 'author', { replyId: reply.id, reply })], null, { detail: false });
+		expect(channels.find).not.toHaveBeenCalled();
+	});
+
+	test('retries a failed channel query individually and drops only the failed note', async () => {
+		const { service, channels } = setup();
+		channels.find.mockRejectedValue(new Error('batch unavailable'));
+		channels.findOneBy.mockResolvedValueOnce({ id: 'channel-a' }).mockRejectedValueOnce(new Error('channel unavailable'));
+		const packed = await service.packMany([
+			note('first', 'author', { channelId: 'channel-a' }),
+			note('second', 'author', { channelId: 'channel-b' }),
+			note('third', 'author'),
+		], null);
+		expect(packed.map(item => item.id)).toEqual(['first', 'third']);
+		expect(packed[0].channel?.id).toBe('channel-a');
+		expect(channels.findOneBy).toHaveBeenCalledTimes(2);
+	});
+
 	test.each([
 		{ rule: 'public', note: packedNote({ visibility: 'public' }), me: null, hidden: false },
 		{ rule: 'home', note: packedNote({ visibility: 'home' }), me: null, hidden: false },

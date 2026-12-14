@@ -26,6 +26,7 @@ import { UserBlockingService } from '@/core/UserBlockingService.js';
 import { CacheService } from '@/core/CacheService.js';
 import type { Config } from '@/config.js';
 import { AccountMoveService } from '@/core/AccountMoveService.js';
+import { RoleService } from '@/core/RoleService.js';
 import { UtilityService } from '@/core/UtilityService.js';
 import type { ThinUser } from '@/queue/types.js';
 import { LoggerService } from '@/core/LoggerService.js';
@@ -85,6 +86,7 @@ export class UserFollowingService implements OnModuleInit {
 		private webhookService: UserWebhookService,
 		private apRendererService: ApRendererService,
 		private accountMoveService: AccountMoveService,
+		private roleService: RoleService,
 		private perUserFollowingChart: PerUserFollowingChart,
 		private instanceChart: InstanceChart,
 	) {
@@ -122,6 +124,10 @@ export class UserFollowingService implements OnModuleInit {
 		if (this.userEntityService.isRemoteUser(follower) && this.userEntityService.isRemoteUser(followee)) {
 			// What?
 			throw new Error('Remote user cannot follow remote user.');
+		}
+
+		if (this.userEntityService.isLocalUser(follower) && !(await this.roleService.getUserPolicies(follower.id)).canFollow) {
+			throw new IdentifiableError('2115c783-108a-407d-bebf-068f8ff65c5a', 'User has no permission to follow.');
 		}
 
 		// check blocking

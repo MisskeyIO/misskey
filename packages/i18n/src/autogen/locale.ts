@@ -8823,6 +8823,10 @@ export interface Locale extends ILocale {
              */
             "canDeleteContent": string;
             /**
+             * ユーザーのフォロー
+             */
+            "canFollow": string;
+            /**
              * 完全なアカウントの削除
              */
             "canPurgeAccount": string;

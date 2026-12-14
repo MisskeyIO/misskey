@@ -5,7 +5,7 @@
 
 import * as Misskey from 'misskey-js';
 import { selectDriveFolder } from './drive.js';
-import type { MenuItem } from '@/types/menu.js';
+import type { MenuAction, MenuItem } from '@/types/menu.js';
 import { i18n } from '@/i18n.js';
 import { copyToClipboard } from '@/utility/copy-to-clipboard.js';
 import * as os from '@/os.js';
@@ -25,7 +25,7 @@ function rename(file: Misskey.entities.DriveFile) {
 			name: name,
 		}).then(updated => {
 			globalEvents.emit('driveFilesUpdated', [updated]);
-		});
+		}).catch(err => os.apiErrorHandler(err, 'drive/files/update'));
 	});
 }
 
@@ -96,8 +96,14 @@ async function deleteFile(file: Misskey.entities.DriveFile) {
 	globalEvents.emit('driveFilesDeleted', [file]);
 }
 
+/** 複数選択中のファイルを一括で操作するときに、メニュー項目の既定の単体操作を置き換える */
+export type DriveFileMenuActions = {
+	move?: MenuAction;
+	rename?: MenuAction;
+};
+
 /** 自分のドライブファイルを操作する際のメニュー */
-export function getDriveFileMenu(file: Misskey.entities.DriveFile, folder?: Misskey.entities.DriveFolder | null): MenuItem[] {
+export function getDriveFileMenu(file: Misskey.entities.DriveFile, actions: DriveFileMenuActions = {}): MenuItem[] {
 	const _isImage = file.type.startsWith('image/');
 
 	const menuItems: MenuItem[] = [];
@@ -110,11 +116,11 @@ export function getDriveFileMenu(file: Misskey.entities.DriveFile, folder?: Miss
 	}, { type: 'divider' }, {
 		text: i18n.ts.rename,
 		icon: 'ti ti-forms',
-		action: () => rename(file),
+		action: actions.rename ?? (() => rename(file)),
 	}, {
 		text: i18n.ts.move,
 		icon: 'ti ti-folder-symlink',
-		action: () => move(file),
+		action: actions.move ?? (() => move(file)),
 	}, {
 		text: file.isSensitive ? i18n.ts.unmarkAsSensitive : i18n.ts.markAsSensitive,
 		icon: file.isSensitive ? 'ti ti-eye' : 'ti ti-eye-exclamation',

@@ -40,7 +40,7 @@ import { i18n } from '@/i18n.js';
 import { $i } from '@/i.js';
 import { store } from '@/store.js';
 import { deepMerge } from '@/utility/merge.js';
-import { selectDimension } from '@/utility/dimension.js';
+import { isDimensionEnabled, selectDimension } from '@/utility/dimension.js';
 import { claimAchievement } from '@/utility/achievements.js';
 import { prefer } from '@/preferences.js';
 import MkStreamingNotesTimeline from '@/components/MkStreamingNotesTimeline.vue';
@@ -123,10 +123,10 @@ const headerTabs = computed(() => [{
 const headerActions = computed(() => {
 	const headerItems: PageHeaderItem[] = [];
 
-	if (tab.value === 'timeline' && visible.value && $i) {
+	if (tab.value === 'timeline' && visible.value && $i && isDimensionEnabled.value) {
 		headerItems.push({
 			icon: 'ti ti-cube',
-			label: dimension.value,
+			label: String(dimension.value),
 			text: i18n.tsx.dimensionWithNumber({ dimension: dimension.value }),
 			handler: pickDimension,
 		});

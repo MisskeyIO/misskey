@@ -4,6 +4,7 @@
  */
 
 import * as fs from 'node:fs';
+import { once } from 'node:events';
 import * as os from 'node:os';
 import cluster from 'node:cluster';
 import chalk from 'chalk';
@@ -15,8 +16,9 @@ import { configureLogging, shutdownLogging } from '@/logging/logging-runtime.js'
 import type { LogFormat } from '@/logging/types.js';
 import { envOption } from '@/env.js';
 import { initTelemetry, shutdownTelemetry } from '@/core/telemetry/telemetry-registry.js';
-import { initExtraThreadPool, jobQueue, server } from './common.js';
+import { hasDedicatedServer, initExtraThreadPool, jobQueue, launchDedicatedServer, server } from './common.js';
 import { installShutdownSignalHandlers } from './shutdown-handler.js';
+import type { ShutdownTask } from './shutdown-handler.js';
 
 const logger = new Logger('core', 'cyan');
 const bootLogger = logger.createSubLogger('boot', 'magenta');
@@ -86,38 +88,52 @@ export async function masterMain() {
 		bootLogger.error(e instanceof Error ? e : new Error(String(e)), null, true);
 		process.exit(1);
 	}
+	let dedicatedServer: Promise<ShutdownTask> | undefined;
 	installShutdownSignalHandlers({
-		shutdownTasks: [shutdownTelemetry, shutdownLogging],
+		shutdownTasks: [
+			async () => {
+				if (dedicatedServer) {
+					await (await dedicatedServer)();
+				} else if (hasDedicatedServer && !envOption.disableClustering) {
+					await Promise.all(Object.values(cluster.workers ?? {}).map(async worker => {
+						if (!worker || worker.isDead()) return;
+						const exited = once(worker, 'exit');
+						worker.process.kill('SIGTERM');
+						await exited;
+					}));
+				}
+			},
+			shutdownTelemetry,
+			shutdownLogging,
+		],
 		onRegistered: message => bootLogger.info(message),
 	});
 
 	bootLogger.info(
-		`mode: [disableClustering: ${envOption.disableClustering}, onlyServer: ${envOption.onlyServer}, onlyQueue: ${envOption.onlyQueue}]`,
+		`mode: [disableClustering: ${envOption.disableClustering}, onlyServer: ${envOption.onlyServer}, onlyQueue: ${envOption.onlyQueue}, onlyStreaming: ${envOption.onlyStreaming}]`,
 	);
 
-	if (envOption.disableClustering) {
-		if (envOption.onlyServer) {
-			await server();
-		} else if (envOption.onlyQueue) {
-			await jobQueue();
+	try {
+		if (envOption.disableClustering) {
+			if (hasDedicatedServer) {
+				dedicatedServer = launchDedicatedServer(config);
+				await dedicatedServer;
+			} else {
+				if (!envOption.onlyQueue) await server();
+				if (!envOption.onlyServer) await jobQueue();
+			}
 		} else {
-			await server();
-			await jobQueue();
+			if (!envOption.onlyServer && !envOption.onlyQueue && !envOption.onlyStreaming) await server();
+			if (envOption.onlyStreaming && config.socket) fs.rmSync(config.socket, { force: true });
+			await spawnWorkers(config.clusterLimit);
 		}
-	} else {
-		if (envOption.onlyServer) {
-			// nop
-		} else if (envOption.onlyQueue) {
-			// nop
-		} else {
-			await server();
-		}
-
-		await spawnWorkers(config.clusterLimit);
+	} catch (error) {
+		bootLogger.error(error as Error, null, true);
+		process.exit(1);
 	}
 
 	if (envOption.onlyQueue) {
-		bootLogger.succ('Queue started', null, true);
+		bootLogger.succ(envOption.healthCheckPort === undefined ? 'Queue started' : `Queue started with health checks on port ${envOption.healthCheckPort}`, null, true);
 	} else {
 		bootLogger.succ(config.socket ? `Now listening on socket ${config.socket} on ${config.url}` : `Now listening on port ${config.port} on ${config.url}`, null, true);
 	}
@@ -152,7 +168,7 @@ function loadConfigBoot(): Config {
 		if (typeof exception === 'string') {
 			configLogger.error(exception, null, true);
 			process.exit(1);
-		} else if ((exception as any).code === 'ENOENT') {
+		} else if ((exception as NodeJS.ErrnoException | null | undefined)?.code === 'ENOENT') {
 			configLogger.error('Configuration file not found', null, true);
 			process.exit(1);
 		}
@@ -192,7 +208,7 @@ function spawnWorker(): Promise<void> {
 		const worker = cluster.fork();
 		worker.on('message', message => {
 			if (message === 'listenFailed') {
-				bootLogger.error('The server Listen failed due to the previous error.');
+				bootLogger.error('A worker failed to start. See the worker logs for details.');
 				process.exit(1);
 			}
 			if (message !== 'ready') return;

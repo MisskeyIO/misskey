@@ -5,7 +5,6 @@
 
 import { URL } from 'node:url';
 import { Inject, Injectable, OnApplicationShutdown } from '@nestjs/common';
-import httpSignature from '@peertube/http-signature';
 import * as Bull from 'bullmq';
 import type Logger from '@/logger.js';
 import { FederatedInstanceService } from '@/core/FederatedInstanceService.js';
@@ -31,6 +30,9 @@ import { DI } from '@/di-symbols.js';
 import { MiMeta } from '@/models/Meta.js';
 import { QueueLoggerService } from '../QueueLoggerService.js';
 import type { InboxJobData } from '../types.js';
+
+type HttpSignature = typeof import('@peertube/http-signature');
+let httpSignatureModule: Promise<HttpSignature> | undefined;
 
 type UpdateInstanceJob = {
 	latestRequestReceivedAt: Date,
@@ -67,11 +69,11 @@ export class InboxProcessorService implements OnApplicationShutdown {
 		const signature = job.data.signature;	// HTTP-signature
 		let activity = job.data.activity;
 
-		//#region Log
-		const info = Object.assign({}, activity);
-		delete info['@context'];
-		this.logger.debug(JSON.stringify(info, null, 2));
-		//#endregion
+		if (this.logger.isLevelEnabled('debug')) {
+			const info = Object.assign({}, activity);
+			delete info['@context'];
+			this.logger.debug(JSON.stringify(info, null, 2));
+		}
 
 		const host = this.utilityService.toPuny(new URL(signature.keyId).hostname);
 
@@ -132,6 +134,11 @@ export class InboxProcessorService implements OnApplicationShutdown {
 			throw new Bull.UnrecoverableError(`skip: failed to resolve user publicKey ${getApId(activity.actor)}`);
 		}
 
+		const signatureModule = await (httpSignatureModule ??= import('@peertube/http-signature').catch(err => {
+			httpSignatureModule = undefined;
+			throw err;
+		}));
+		const { default: httpSignature } = signatureModule as HttpSignature & { default: HttpSignature };
 		// HTTP-Signatureの検証
 		const httpSignatureValidated = httpSignature.verifySignature(signature, authUser.key.keyPem);
 
@@ -174,11 +181,11 @@ export class InboxProcessorService implements OnApplicationShutdown {
 				} catch (error) {
 					throw new Bull.UnrecoverableError(`skip: ${error}`);
 				}
-				//#region Log
-				const compactedInfo = Object.assign({}, activity);
-				delete compactedInfo['@context'];
-				this.logger.debug(`compacted: ${JSON.stringify(compactedInfo, null, 2)}`);
-				//#endregion
+				if (this.logger.isLevelEnabled('debug')) {
+					const compactedInfo = Object.assign({}, activity);
+					delete compactedInfo['@context'];
+					this.logger.debug(`compacted: ${JSON.stringify(compactedInfo, null, 2)}`);
+				}
 
 				activity.signature = activitySignature;
 
@@ -215,7 +222,7 @@ export class InboxProcessorService implements OnApplicationShutdown {
 
 		// activity.idがあればホストが署名者のホストであることを確認する
 		if (typeof activity.id === 'string') {
-			const signerHost = this.utilityService.extractHost(authUser.user.uri!);
+			const signerHost = this.utilityService.extractHost(authUser.user.uri);
 			const activityIdHost = this.utilityService.extractHost(activity.id);
 			if (signerHost !== activityIdHost) {
 				throw new Bull.UnrecoverableError(`skip: signerHost(${signerHost}) !== activity.id host(${activityIdHost}`);
@@ -304,7 +311,7 @@ export class InboxProcessorService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	async onApplicationShutdown(signal?: string) {
+	async onApplicationShutdown(_signal?: string) {
 		await this.dispose();
 	}
 }

@@ -269,6 +269,7 @@ window.document.documentElement.style.scrollBehavior = 'auto';
 	flex-direction: column;
 	height: 100dvh;
 	box-sizing: border-box;
+	padding-top: var(--MI-safeAreaTop);
 	flex: 1;
 	background: var(--MI_THEME-navBg);
 }

@@ -225,6 +225,7 @@ export const rolePolicies = [
 	'canCreateContent',
 	'canUpdateContent',
 	'canDeleteContent',
+	'canFollow',
 	'canPurgeAccount',
 	'canUpdateAvatar',
 	'canUpdateBanner',

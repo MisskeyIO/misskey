@@ -51,6 +51,7 @@ const endpointAllowlist = process.env.MK_ENDPOINT_ALLOWLIST
 export const envOption = {
 	...flags,
 	healthCheckPort,
+	logMemory: process.env.MK_LOG_MEMORY === 'true',
 	disableStreaming: process.env.MK_DISABLE_STREAMING === 'true',
 	endpointAllowlist: endpointAllowlist && new Set(endpointAllowlist),
 };

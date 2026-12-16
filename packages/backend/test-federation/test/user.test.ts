@@ -220,49 +220,42 @@ describe('User', () => {
 			]);
 		});
 
+		// Follow, Accept and Undo are delivered asynchronously. Retry only while the lists disagree with the expected state.
+		async function checkFollowState(expected: boolean) {
+			const deadline = performance.now() + 5000;
+			for (;;) {
+				const [following, followers] = await Promise.all([
+					alice.client.request('users/following', { userId: alice.id }),
+					bob.client.request('users/followers', { userId: bob.id }),
+				]);
+				const inFollowing = following.some(v => v.followeeId === bobInA.id);
+				const inFollowers = followers.some(v => v.followerId === aliceInB.id);
+				if ((inFollowing === expected && inFollowers === expected) || performance.now() >= deadline) {
+					strictEqual(inFollowing, expected, 'users/following on a.test');
+					strictEqual(inFollowers, expected, 'users/followers on b.test');
+					return;
+				}
+				await sleep(100);
+			}
+		}
+
 		describe('Follow a.test ==> b.test', () => {
 			beforeAll(async () => {
 				await alice.client.request('following/create', { userId: bobInA.id });
-
-				await sleep();
 			});
 
 			test('Check consistency with `users/following` and `users/followers` endpoints', async () => {
-				await Promise.all([
-					strictEqual(
-						(await alice.client.request('users/following', { userId: alice.id }))
-							.some(v => v.followeeId === bobInA.id),
-						true,
-					),
-					strictEqual(
-						(await bob.client.request('users/followers', { userId: bob.id }))
-							.some(v => v.followerId === aliceInB.id),
-						true,
-					),
-				]);
+				await checkFollowState(true);
 			});
 		});
 
 		describe('Unfollow a.test ==> b.test', () => {
 			beforeAll(async () => {
 				await alice.client.request('following/delete', { userId: bobInA.id });
-
-				await sleep();
 			});
 
 			test('Check consistency with `users/following` and `users/followers` endpoints', async () => {
-				await Promise.all([
-					strictEqual(
-						(await alice.client.request('users/following', { userId: alice.id }))
-							.some(v => v.followeeId === bobInA.id),
-						false,
-					),
-					strictEqual(
-						(await bob.client.request('users/followers', { userId: bob.id }))
-							.some(v => v.followerId === aliceInB.id),
-						false,
-					),
-				]);
+				await checkFollowState(false);
 			});
 		});
 	});

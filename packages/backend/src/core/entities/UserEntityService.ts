@@ -367,13 +367,13 @@ export class UserEntityService implements OnModuleInit {
 		if (!latestReadNotificationId) {
 			response.unreadCount = await this.redisClient.xlen(`notificationTimeline:${userId}`);
 		} else {
-			const latestNotificationIdsRes = await this.redisClient.xrevrange(
+			const unreadNotifications = await this.redisClient.xrevrange(
 				`notificationTimeline:${userId}`,
 				'+',
-				latestReadNotificationId,
+				`(${latestReadNotificationId}`,
 			);
 
-			response.unreadCount = (latestNotificationIdsRes.length - 1 >= 0) ? latestNotificationIdsRes.length - 1 : 0;
+			response.unreadCount = unreadNotifications.length;
 		}
 
 		if (response.unreadCount > 0) {

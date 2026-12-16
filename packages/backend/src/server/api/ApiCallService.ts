@@ -395,7 +395,7 @@ export class ApiCallService implements OnApplicationShutdown {
 			header,
 			value,
 		}) => request.headers[header] === value) ?? false;
-		if (ep.meta.limit && !bypassRateLimit) {
+		if (ep.meta.limit && !bypassRateLimit && (!ep.meta.limit.anonymousOnly || user == null)) {
 			let limitActor: string | null = null;
 			if (user) {
 				limitActor = user.id;
@@ -475,18 +475,16 @@ export class ApiCallService implements OnApplicationShutdown {
 			}
 		}
 
-		if (ep.meta.requiredRolePolicy != null) {
-			if (user == null) throw new TypeError('Endpoint role policy requires an authenticated user');
-			if (meta.rootUserId !== user.id) {
-				const myRoles = await this.roleService.getUserRoles(user.id);
-				const policies = await this.roleService.getUserPolicies(user.id);
-				if (!policies[ep.meta.requiredRolePolicy] && !myRoles.some(r => r.isAdministrator)) {
-					throw new ApiError({
-						message: 'You are not assigned to a required role.',
-						code: 'ROLE_PERMISSION_DENIED',
-						id: '7f86f06f-7e15-4057-8561-f4b6d4ac755a',
-					});
-				}
+		const isRoot = meta.rootUserId != null && user?.id === meta.rootUserId;
+		if (ep.meta.requiredRolePolicy != null && !isRoot) {
+			const myRoles = user == null ? [] : await this.roleService.getUserRoles(user.id);
+			const policies = await this.roleService.getUserPolicies(user?.id ?? null);
+			if (!policies[ep.meta.requiredRolePolicy] && !myRoles.some(r => r.isAdministrator)) {
+				throw new ApiError({
+					message: 'You are not assigned to a required role.',
+					code: 'ROLE_PERMISSION_DENIED',
+					id: '7f86f06f-7e15-4057-8561-f4b6d4ac755a',
+				});
 			}
 		}
 

@@ -647,7 +647,7 @@ describe('cleanup-follow-notifications on Redis', () => {
 		await redis.xadd(timeline, oldId, 'data', follow());
 		const cancelled = Promise.withResolvers<void>();
 		const control = redis.duplicate({ lazyConnect: true });
-		vi.spyOn(redis, 'duplicate').mockReturnValueOnce(control);
+		const duplicate = vi.spyOn(redis, 'duplicate').mockReturnValueOnce(control);
 		const disconnect = control.disconnect.bind(control);
 		vi.spyOn(control, 'disconnect').mockImplementation(() => {
 			disconnect();
@@ -669,6 +669,11 @@ describe('cleanup-follow-notifications on Redis', () => {
 		try {
 			await expect(cleanupFollowNotifications(redis, db, apply(backupPath), abort.signal)).rejects.toMatchObject({ name: 'AbortError' });
 			expect(control.disconnect).toHaveBeenCalledOnce();
+			// A cancellation must not reconnect after the original write expires.
+			expect(duplicate).toHaveBeenCalledOnce();
+			const [options] = duplicate.mock.calls[0];
+			expect(options?.retryStrategy?.(1)).toBeNull();
+			expect(options?.sentinelRetryStrategy?.(1)).toBeNull();
 			expect(mutation).toBe(-2);
 			expect(ttl).toBeGreaterThan(0);
 			expect(ttl).toBeLessThanOrEqual(1000);

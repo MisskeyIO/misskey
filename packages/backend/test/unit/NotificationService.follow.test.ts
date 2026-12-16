@@ -10,7 +10,9 @@ import { IdService } from '@/core/IdService.js';
 import { LoggerService } from '@/core/LoggerService.js';
 import { NotificationService } from '@/core/NotificationService.js';
 import { PushNotificationService } from '@/core/PushNotificationService.js';
+import { logManager } from '@/logging/logging-runtime.js';
 import { loadWebPush } from '@/misc/lazy-runtime-libraries.js';
+import { allSettled } from '@/misc/promise-tracker.js';
 import type { Config } from '@/config.js';
 import type { CacheService } from '@/core/CacheService.js';
 import type { GlobalEventService } from '@/core/GlobalEventService.js';
@@ -233,6 +235,12 @@ test('opens a fresh reader after a timeout and disposes it without closing the w
 	await vi.advanceTimersByTimeAsync(1001);
 	await expect(pending).resolves.toMatchObject({ type: 'follow' });
 	expect(reader.disconnect).toHaveBeenCalledOnce();
+	// Only the service may retry, on a fresh socket with a new deadline.
+	const [options] = redis.duplicate.mock.calls[0];
+	expect(options?.autoResendUnfulfilledCommands).toBe(false);
+	expect(options?.retryStrategy?.(1)).toBeNull();
+	expect(options?.sentinelRetryStrategy?.(1)).toBeNull();
+	expect(options?.reconnectOnError?.(new ReplyError('READONLY'))).toBe(false);
 	expect(next.eval).toHaveBeenCalledOnce();
 	stalled.resolve(1);
 	service.dispose();
@@ -296,6 +304,28 @@ test.for(['setup', 'client-timeout'])('replaces a failed verification reader aft
 	expect(redis.eval).toHaveBeenCalledOnce();
 	expect(redis.disconnect).not.toHaveBeenCalled();
 	expect(events.publishMainStream).toHaveBeenCalledOnce();
+});
+
+test('a failed background follow write logs one warning without the Redis payload or a second write', async ({ onTestFinished }) => {
+	const { service, push, redis, events, packer } = setup();
+	onTestFinished(() => {
+		service.dispose();
+		push.dispose();
+	});
+	const write = vi.spyOn(logManager, 'write').mockImplementation(() => {});
+	redis.eval.mockRejectedValueOnce(new Error('Command timed out: dummy-notification-data'));
+	service.createNotification(recipient, 'follow', {}, sender);
+	await allSettled();
+
+	expect(redis.eval).toHaveBeenCalledOnce();
+	expect(packer.pack).not.toHaveBeenCalled();
+	expect(events.publishMainStream).not.toHaveBeenCalled();
+	expect(write).toHaveBeenCalledOnce();
+	const [entry] = write.mock.calls[0];
+	expect(entry).toMatchObject({ level: 'warn', message: 'Failed to create a notification.' });
+	expect(entry.error).toBeUndefined();
+	expect(entry.attributes).toBeUndefined();
+	expect(entry.compatibility?.data).toBeUndefined();
 });
 
 test('limits retries for repeated temporary refusals and never retries an ambiguous timeout', async ({ onTestFinished }) => {

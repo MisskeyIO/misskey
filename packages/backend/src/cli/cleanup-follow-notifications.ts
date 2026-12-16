@@ -31,6 +31,12 @@ const decodeNotification = String.raw`
 			return notification
 		end
 	end
+	-- Node validates createdAt on the original bytes. Only legacy entries need the ID time.
+	local function withinStreamCutoff(notification, id, cutoff)
+		if notification.createdAt ~= nil then return true end
+		local ms = string.match(id, '^(%d+)-%d+$')
+		return ms and tonumber(ms) <= tonumber(cutoff)
+	end
 `;
 
 const scanNotificationPage = `
@@ -53,7 +59,7 @@ const scanNotificationPage = `
 		local notification = dataIndex and decodeNotification(fields[dataIndex])
 		if not notification then
 			malformed = malformed + 1
-		elseif notification.type == 'follow' and notification.notifierId == target then
+		elseif notification.type == 'follow' and notification.notifierId == target and withinStreamCutoff(notification, row[1], ARGV[6]) then
 			if includeBackup then
 				candidates[#candidates + 1] = { row[1], fields, dataIndex - 1 }
 			else
@@ -62,14 +68,18 @@ const scanNotificationPage = `
 		end
 	end
 	local lastId = #rows == count and rows[#rows][1] or ''
+	if lastId ~= '' and upper == '+' then
+		-- Bound later pages to this stream's original tail, including IDs retried after the cutoff.
+		local tail = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1)
+		return { lastId, malformed, candidates, tail[1][1] }
+	end
 	return { lastId, malformed, candidates }
 `;
 
 const deleteIfUnchanged = `
 	${decodeNotification}
 	local id, target = ARGV[1], ARGV[2]
-	local ms = string.match(id, '^(%d+)-%d+$')
-	if not ms or tonumber(ms) > tonumber(ARGV[3]) then return 0 end
+	if not string.match(id, '^%d+-%d+$') then return 0 end
 	local rows = redis.call('XRANGE', KEYS[1], id, id, 'COUNT', 1)
 	if #rows == 0 then return 0 end
 	local fields = rows[1][2]
@@ -85,6 +95,7 @@ const deleteIfUnchanged = `
 	if not data then return 0 end
 	local notification = decodeNotification(data)
 	if not notification or notification.type ~= 'follow' or notification.notifierId ~= target then return 0 end
+	if not withinStreamCutoff(notification, id, ARGV[3]) then return 0 end
 	return redis.call('XDEL', KEYS[1], id)
 `;
 
@@ -242,7 +253,7 @@ function readCandidateTimestamp(data: Buffer, target: string): number | null {
 }
 
 type NotificationCandidate = [data: Buffer] | [id: Buffer, fields: Buffer[], dataOffset: number];
-type NotificationPage = [lastId: Buffer, malformed: number, candidates: NotificationCandidate[]];
+type NotificationPage = [lastId: Buffer, malformed: number, candidates: NotificationCandidate[], tail?: Buffer];
 
 async function readNotificationPage(
 	redis: Redis,
@@ -253,7 +264,7 @@ async function readNotificationPage(
 	options: CleanupOptions,
 	includeBackup: boolean,
 ): Promise<NotificationPage> {
-	const args = [key, lower, upper, rangeCount, options.userId, includeBackup ? '1' : '0'];
+	const args = [key, lower, upper, rangeCount, options.userId, includeBackup ? '1' : '0', options.cutoffMs];
 	try {
 		return await redis.callBuffer('evalsha', scriptId, 1, ...args) as NotificationPage;
 	} catch (error) {
@@ -305,16 +316,24 @@ async function* notificationPages(
 	if (typeof scriptId !== 'string' || !scriptId) {
 		throw new CleanupFollowNotificationsError('Redis did not return a script identifier.');
 	}
-	const upper = `${options.cutoffMs}-${maxSequence}`;
 	for await (const key of notificationKeys(redis, scratch, signal)) {
+		let upper = '+';
 		let lower: string | undefined = '-';
 		while (lower !== undefined) {
 			signal.throwIfAborted();
-			const [lastId, malformed, candidates] = await readNotificationPage(redis, scriptId, key, lower, upper, options, includeBackup);
+			const [lastId, malformed, candidates, tail] = await readNotificationPage(redis, scriptId, key, lower, upper, options, includeBackup);
+			if (tail) upper = tail.toString();
 			yield { key, malformed, candidates };
 			lower = nextStreamId(lastId.toString(), upper);
 		}
 	}
+}
+
+function matchCandidate(candidate: NotificationCandidate, options: CleanupOptions): 'matched' | 'malformed' | null {
+	const data = candidate.length === 1 ? candidate[0] : candidate[1][candidate[2]];
+	const createdAt = readCandidateTimestamp(data, options.userId);
+	if (createdAt === null || createdAt > options.cutoffMs) return null;
+	return Number.isNaN(createdAt) ? 'malformed' : 'matched';
 }
 
 async function scanNotifications(
@@ -329,17 +348,10 @@ async function scanNotifications(
 		counts.malformed += malformed;
 		for (const candidate of candidates) {
 			signal.throwIfAborted();
-			const data = candidate.length === 1 ? candidate[0] : candidate[1][candidate[2]];
-			const createdAt = readCandidateTimestamp(data, options.userId);
-			if (createdAt === null) continue;
-			if (Number.isNaN(createdAt)) {
-				counts.malformed++;
-				continue;
-			}
-			if (createdAt > options.cutoffMs) continue;
-
-			counts.matched++;
-			if (onMatch && candidate.length === 3) {
+			const result = matchCandidate(candidate, options);
+			if (result === null) continue;
+			counts[result]++;
+			if (result === 'matched' && onMatch && candidate.length === 3) {
 				const [id, fields] = candidate;
 				await onMatch({ key, id: id.toString(), fields: fields.map(field => field.toString('base64')) });
 			}

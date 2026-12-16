@@ -127,17 +127,17 @@ describe('cleanup-follow-notifications primary check and scan', () => {
 		vi.mocked(redis.script).mockResolvedValue('loaded-script-id');
 		vi.mocked(redis.callBuffer)
 			.mockRejectedValueOnce(new Error('NOSCRIPT No matching script.'))
-			.mockResolvedValueOnce([Buffer.from(`${cutoffMs - 1}-${maxSequence}`), 0, fullPage])
+			.mockResolvedValueOnce([Buffer.from(`${cutoffMs - 1}-${maxSequence}`), 0, fullPage, Buffer.from(`${cutoffMs}-${maxSequence}`)])
 			.mockResolvedValueOnce([Buffer.alloc(0), 0, [[data]]]);
 		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 129, malformed: 0 });
 		expect(redis.scan).toHaveBeenNthCalledWith(2, cursor, 'MATCH', '\\*test\\?:notificationTimeline:*', 'COUNT', 256);
 		expect(redis.script).toHaveBeenCalledExactlyOnceWith('LOAD', expect.stringContaining('XRANGE'));
 		expect(redis.callBuffer).toHaveBeenNthCalledWith(1, 'evalsha', 'loaded-script-id', 1,
-			'notificationTimeline:old-recipient', '-', `${cutoffMs}-${maxSequence}`, 128, userId, '0');
+			'notificationTimeline:old-recipient', '-', '+', 128, userId, '0', cutoffMs);
 		expect(redis.callBuffer).toHaveBeenNthCalledWith(2, 'eval', expect.stringContaining('XRANGE'), 1,
-			'notificationTimeline:old-recipient', '-', `${cutoffMs}-${maxSequence}`, 128, userId, '0');
+			'notificationTimeline:old-recipient', '-', '+', 128, userId, '0', cutoffMs);
 		expect(redis.callBuffer).toHaveBeenNthCalledWith(3, 'evalsha', 'loaded-script-id', 1,
-			'notificationTimeline:old-recipient', `${cutoffMs}-0`, `${cutoffMs}-${maxSequence}`, 128, userId, '0');
+			'notificationTimeline:old-recipient', `${cutoffMs}-0`, `${cutoffMs}-${maxSequence}`, 128, userId, '0', cutoffMs);
 		expect(redis.callBuffer).toHaveBeenCalledTimes(3);
 		expect(redis.xrangeBuffer).not.toHaveBeenCalled();
 		expect(redis.eval).not.toHaveBeenCalled();
@@ -205,7 +205,7 @@ describe('cleanup-follow-notifications on Redis', () => {
 		await redis.xadd(timeline, `${cutoffMs - 1}-7`, 'data', 'null');
 		await redis.xadd(timeline, `${cutoffMs - 1}-8`, 'data', follow(userId, new Date(cutoffMs + 1).toISOString()));
 		await redis.xadd(timeline, boundaryId, 'data', data);
-		await redis.xadd(timeline, nextId, 'data', data);
+		await redis.xadd(timeline, nextId, 'data', follow(userId, new Date(cutoffMs + 1).toISOString()));
 		await redis.xadd('notificationTimeline:second-old-recipient', oldId, 'data', data);
 		await redis.set('latestReadNotification:old-recipient', boundaryId);
 		const otherNamespace = redis.duplicate({ keyPrefix: prefix + 'unrelated:' });
@@ -246,6 +246,27 @@ describe('cleanup-follow-notifications on Redis', () => {
 		}
 	});
 
+	test('uses creation time across a retried Stream ID and preserves newer and undated late notifications', async () => {
+		const { db } = primary();
+		const retry = follow(userId, new Date(cutoffMs - 1).toISOString());
+		const undated = JSON.stringify({ type: 'follow', notifierId: userId });
+		await redis.xadd(timeline, oldId, 'data', undated);
+		await redis.xadd(timeline, nextId, 'data', retry);
+		await redis.xadd(timeline, `${cutoffMs + 1}-2`, 'data', follow(userId, new Date(cutoffMs + 1).toISOString()));
+		await redis.xadd(timeline, `${cutoffMs + 1}-3`, 'data', undated);
+		await redis.xadd(timeline, `${cutoffMs + 1}-4`, 'data', follow(userId, 'invalid'));
+
+		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 2, malformed: 1 });
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).resolves.toMatchObject({
+			matched: 2, deleted: 2, remaining: 0, malformedRemaining: 1,
+		});
+		const saved = (await readFile(backupPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line).id);
+		expect(saved).toEqual([oldId, nextId]);
+		expect((await redis.xrange(timeline, '-', '+')).map(([id]) => id)).toEqual([
+			`${cutoffMs + 1}-2`, `${cutoffMs + 1}-3`, `${cutoffMs + 1}-4`,
+		]);
+	});
+
 	test('pages a real Redis stream across the maximum sequence at a millisecond boundary', async () => {
 		const { db } = primary();
 		const maxSequence = 18446744073709551615n;
@@ -254,9 +275,10 @@ describe('cleanup-follow-notifications on Redis', () => {
 		}
 		await redis.xadd(timeline, boundaryId, 'data', follow());
 		await redis.xadd(timeline, nextId, 'data', follow());
+		await redis.xadd(timeline, `${cutoffMs + 1}-2`, 'data', follow(userId, new Date(cutoffMs + 1).toISOString()));
 
-		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 257, malformed: 0 });
-		expect(await redis.xlen(timeline)).toBe(258);
+		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 258, malformed: 0 });
+		expect(await redis.xlen(timeline)).toBe(259);
 	});
 
 	test('transfers only candidate data during dry-run and verification, and strictly validates it before backup', async () => {
@@ -380,7 +402,7 @@ describe('cleanup-follow-notifications on Redis', () => {
 		expect(await redis.xlen(otherTimeline)).toBe(1);
 	});
 
-	test('does not process rows appended to the backup after the snapshot', async () => {
+	test('reports a late retry but does not process rows appended to the backup after the snapshot', async () => {
 		const { db, runner } = primary();
 		const otherTimeline = 'notificationTimeline:other-recipient';
 		const data = follow();
@@ -394,7 +416,7 @@ describe('cleanup-follow-notifications on Redis', () => {
 			return [eligible];
 		});
 		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal))
-			.resolves.toMatchObject({ matched: 1, deleted: 1, changedOrMissing: 0 });
+			.rejects.toMatchObject({ counts: { matched: 1, deleted: 1, changedOrMissing: 0, remaining: 1 } });
 		expect(evalSpy.mock.calls.flat()).not.toContain(otherTimeline);
 		expect(await redis.xlen(otherTimeline)).toBe(1);
 	});

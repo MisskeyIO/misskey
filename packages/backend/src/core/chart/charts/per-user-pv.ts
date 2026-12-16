@@ -21,6 +21,8 @@ import type { KVs } from '../core.js';
  */
 @Injectable()
 export default class PerUserPvChart extends Chart<typeof schema> { // eslint-disable-line import/no-default-export
+	private pendingExclusions?: Promise<string[] | null>;
+
 	constructor(
 		@Inject(DI.db)
 		private db: DataSource,
@@ -66,10 +68,31 @@ export default class PerUserPvChart extends Chart<typeof schema> { // eslint-dis
 			.getRawMany<{ userId: string, count: number }>();
 	}
 
+	// Keep a single in-flight read even after the deadline. A stalled Redis socket
+	// must not accumulate a new pending command for each Explore request.
+	private readExclusions(): Promise<string[] | null> {
+		if (this.pendingExclusions) return this.pendingExclusions;
+
+		const timeout = Promise.withResolvers<null>();
+		const deadline = setTimeout(() => timeout.resolve(null), 1000);
+		const read = this.redisClient.zrangebyscore('explore:pvExclusions', `(${Date.now()}`, '+inf')
+			.catch(() => null)
+			.finally(() => {
+				this.pendingExclusions = undefined;
+			});
+		this.pendingExclusions = Promise.race([read, timeout.promise]).then(ids => {
+			clearTimeout(deadline);
+			if (ids === null) this.chartLoggerService.logger.warn('Unable to verify Explore PV exclusions. Hiding popular users for this request.');
+			return ids;
+		});
+		return this.pendingExclusions;
+	}
+
 	@bindThis
 	public async getExploreRankingQuery() {
 		const query = this.createUsersRankingQuery('hour', 12, null);
-		const excludedUserIds = await this.redisClient.zrangebyscore('explore:pvExclusions', `(${Date.now()}`, '+inf');
+		const excludedUserIds = await this.readExclusions();
+		if (excludedUserIds === null) return query.andWhere('1 = 0');
 		if (excludedUserIds.length > 0) {
 			query.andWhere('"group" <> ALL(CAST(:excludedUserIds AS varchar[]))', { excludedUserIds });
 		}

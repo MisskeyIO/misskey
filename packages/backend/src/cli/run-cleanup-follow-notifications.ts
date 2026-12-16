@@ -13,6 +13,11 @@ import type { Redis } from 'ioredis';
 
 const timeoutMs = 10_000;
 
+function boundedTimeout(value: unknown): number {
+	const configured = Number(value);
+	return Number.isSafeInteger(configured) && configured > 0 ? Math.min(configured, timeoutMs) : timeoutMs;
+}
+
 export async function runCleanupFollowNotifications(options: CleanupOptions, signal: AbortSignal) {
 	let stage = 'loading the configuration';
 	try {
@@ -26,13 +31,20 @@ export async function runCleanupFollowNotifications(options: CleanupOptions, sig
 			user: config.db.user,
 			password: config.db.pass,
 			database: config.db.db,
-			connectionTimeoutMillis: timeoutMs,
-			statement_timeout: timeoutMs,
-			query_timeout: timeoutMs,
 			...config.db.extra,
+			connectionTimeoutMillis: boundedTimeout(config.db.extra?.connectionTimeoutMillis),
+			statement_timeout: boundedTimeout(config.db.extra?.statement_timeout),
+			query_timeout: boundedTimeout(config.db.extra?.query_timeout),
 		});
 		// Idle connection errors can contain server details. Queries report their own failures.
 		client.on('error', () => {});
+
+		const disconnected = Promise.withResolvers<void>();
+		const forceDisconnect = () => {
+			client.connection.stream.destroy();
+			disconnected.resolve();
+		};
+		using _abortDatabase = addAbortListener(signal, forceDisconnect);
 
 		let redis: Redis | undefined;
 		const disconnectRedis = () => {
@@ -43,7 +55,7 @@ export async function runCleanupFollowNotifications(options: CleanupOptions, sig
 		let summary: Awaited<ReturnType<typeof cleanupFollowNotifications>>;
 		let closeResults: PromiseSettledResult<unknown>[];
 		try {
-			await client.connect();
+			await Promise.race([client.connect(), disconnected.promise]);
 			signal.throwIfAborted();
 
 			stage = 'connecting to the notification Redis';
@@ -75,10 +87,16 @@ export async function runCleanupFollowNotifications(options: CleanupOptions, sig
 				}),
 			}, options, signal);
 		} finally {
-			closeResults = await Promise.allSettled([
-				Promise.resolve().then(disconnectRedis),
-				Promise.resolve().then(() => client.end()),
-			]);
+			// pg waits for the peer to close its socket after sending Terminate.
+			const deadline = setTimeout(forceDisconnect, timeoutMs);
+			try {
+				closeResults = await Promise.allSettled([
+					Promise.resolve().then(disconnectRedis),
+					Promise.resolve().then(() => Promise.race([client.end(), disconnected.promise])),
+				]);
+			} finally {
+				clearTimeout(deadline);
+			}
 		}
 		stage = 'closing the cleanup connections';
 		const failure = closeResults.find(result => result.status === 'rejected');

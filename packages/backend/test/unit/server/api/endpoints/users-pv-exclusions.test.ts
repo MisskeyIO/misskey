@@ -36,7 +36,8 @@ async function setup() {
 
 	const redis = mock<ConstructorParameters<typeof PerUserPvChart>[1]>();
 	redis.zrangebyscore.mockResolvedValue([]);
-	const chart = new PerUserPvChart(db, redis, mock<ConstructorParameters<typeof PerUserPvChart>[2]>());
+	const logger = mock<ConstructorParameters<typeof PerUserPvChart>[2]['logger']>();
+	const chart = new PerUserPvChart(db, redis, mock<ConstructorParameters<typeof PerUserPvChart>[2]>({ logger }));
 	const usersRepository = db.getRepository(MiUser).extend(miRepository as MiRepository<MiUser>);
 	const queryService = new QueryService(
 		mock(),
@@ -52,7 +53,7 @@ async function setup() {
 	const userEntityService = mock<ConstructorParameters<typeof UsersEndpoint>[2]>();
 	userEntityService.packMany.mockResolvedValue([]);
 	const endpoint = new UsersEndpoint(usersRepository, chart, userEntityService, queryService);
-	return { endpoint, chart, redis, runner };
+	return { endpoint, chart, redis, runner, logger };
 }
 
 test.each([
@@ -105,6 +106,47 @@ test('ranks without an exclusion predicate when Redis returns no active exclusio
 	const [sql, parameters] = runner.query.mock.calls[0];
 	expect(sql).not.toContain('ALL(');
 	expect(parameters).toHaveLength(2);
+});
+
+test('returns no popular accounts if exclusions cannot be checked, then retries on the next read', async () => {
+	const { endpoint, redis, runner, logger } = await setup();
+	redis.zrangebyscore.mockRejectedValueOnce(new Error('unavailable'));
+	await expect(endpoint.exec({ sort: '+pv' }, null, null)).resolves.toEqual([]);
+	expect(runner.query.mock.calls[0][0]).toContain('1 = 0');
+	expect(logger.warn).toHaveBeenCalledOnce();
+	await endpoint.exec({ sort: '+pv' }, null, null);
+	expect(runner.query.mock.calls[1][0]).not.toContain('1 = 0');
+	expect(redis.zrangebyscore).toHaveBeenCalledTimes(2);
+});
+
+test('bounds late exclusions to one pending Redis read and recovers after it settles', async () => {
+	const { endpoint, redis, runner, logger } = await setup();
+	const pending = Promise.withResolvers<string[]>();
+	redis.zrangebyscore.mockReturnValueOnce(pending.promise);
+	vi.useFakeTimers();
+	try {
+		const first = endpoint.exec({ sort: '+pv' }, null, null);
+		const second = endpoint.exec({ sort: '+pv' }, null, null);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(redis.zrangebyscore).toHaveBeenCalledOnce();
+		await expect(Promise.all([first, second])).resolves.toEqual([[], []]);
+		await endpoint.exec({ sort: '+pv' }, null, null);
+		expect(redis.zrangebyscore).toHaveBeenCalledOnce();
+		expect(logger.warn).toHaveBeenCalledOnce();
+		expect(runner.query.mock.calls).toHaveLength(3);
+		for (const [sql] of runner.query.mock.calls) expect(sql).toContain('1 = 0');
+
+		pending.resolve([]);
+		await vi.advanceTimersByTimeAsync(0);
+		redis.zrangebyscore.mockResolvedValueOnce(['user-1']);
+		await endpoint.exec({ sort: '+pv' }, null, null);
+		expect(redis.zrangebyscore).toHaveBeenCalledTimes(2);
+		expect(runner.query.mock.calls[3][1]).toContainEqual(['user-1']);
+		expect(vi.getTimerCount()).toBe(0);
+	} finally {
+		pending.resolve([]);
+		vi.useRealTimers();
+	}
 });
 
 test.each(['-pv', '+follower'] as const)('leaves Redis exclusions out of the %s sort', async (sort) => {

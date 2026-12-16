@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, test, vi } from 'vitest';
 const { loadConfig, newPostgres, postgres, createRedisClient, redis, cleanupFollowNotifications } = vi.hoisted(() => ({
 	loadConfig: vi.fn(),
 	newPostgres: vi.fn(),
-	postgres: { connect: vi.fn(), end: vi.fn(), on: vi.fn(), query: vi.fn() },
+	postgres: { connection: { stream: { destroy: vi.fn() } }, connect: vi.fn(), end: vi.fn(), on: vi.fn(), query: vi.fn() },
 	createRedisClient: vi.fn(),
 	redis: { connect: vi.fn(), disconnect: vi.fn(), on: vi.fn() },
 	cleanupFollowNotifications: vi.fn(),
@@ -166,6 +166,61 @@ describe('cleanup CLI startup', () => {
 		});
 		expect(redis.disconnect).toHaveBeenCalledOnce();
 		expect(postgres.end).toHaveBeenCalledOnce();
+	});
+
+	test('caps disabled or excessive database timeouts and preserves shorter ones', async () => {
+		const { runCleanupFollowNotifications } = await import('@/cli/run-cleanup-follow-notifications.js');
+		const config = loadConfig();
+		loadConfig.mockReturnValue({ ...config, db: { ...config.db, extra: {
+			connectionTimeoutMillis: '0', query_timeout: '90000', statement_timeout: '5000',
+		} } });
+		await runCleanupFollowNotifications(options, new AbortController().signal);
+		expect(newPostgres).toHaveBeenCalledWith(expect.objectContaining({
+			connectionTimeoutMillis: 10000, query_timeout: 10000, statement_timeout: 5000,
+		}));
+		expect(postgres.connection.stream.destroy).not.toHaveBeenCalled();
+	});
+
+	test('cancels PostgreSQL startup before opening Redis', async () => {
+		const { runCleanupFollowNotifications } = await import('@/cli/run-cleanup-follow-notifications.js');
+		const controller = new AbortController();
+		const pending = Promise.withResolvers<void>();
+		const reason = new Error('interrupted');
+		postgres.connect.mockImplementation(() => {
+			controller.abort(reason);
+			return pending.promise;
+		});
+		postgres.connection.stream.destroy.mockImplementation(() => pending.reject(reason));
+		await expect(runCleanupFollowNotifications(options, controller.signal)).rejects.toBe(reason);
+		expect(postgres.connection.stream.destroy).toHaveBeenCalledOnce();
+		expect(createRedisClient).not.toHaveBeenCalled();
+		expect(postgres.end).toHaveBeenCalledOnce();
+	});
+
+	test.each(['timeout', 'interrupt'])('destroys a database socket that does not close on %s', async mode => {
+		const { runCleanupFollowNotifications } = await import('@/cli/run-cleanup-follow-notifications.js');
+		const controller = new AbortController();
+		const closing = Promise.withResolvers<void>();
+		const closed = Promise.withResolvers<void>();
+		postgres.end.mockImplementation(() => {
+			closing.resolve();
+			return closed.promise;
+		});
+		postgres.connection.stream.destroy.mockImplementation(() => closed.resolve());
+		vi.useFakeTimers();
+		try {
+			const result = runCleanupFollowNotifications(options, controller.signal);
+			await closing.promise;
+			expect(postgres.connection.stream.destroy).not.toHaveBeenCalled();
+			if (mode === 'interrupt') controller.abort();
+			else await vi.advanceTimersByTimeAsync(10000);
+			expect(postgres.connection.stream.destroy).toHaveBeenCalledOnce();
+			await expect(result).resolves.toEqual(summary);
+			expect(vi.getTimerCount()).toBe(0);
+			expect(redis.disconnect).toHaveBeenCalledOnce();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	test('disconnects Redis once if interrupted during its startup', async () => {

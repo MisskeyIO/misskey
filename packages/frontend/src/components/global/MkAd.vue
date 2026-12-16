@@ -4,7 +4,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 -->
 
 <template>
-<div v-if="chosen && !shouldHide">
+<div v-if="managedPending && !shouldHide" ref="slotEl" :style="reserveStyle" aria-hidden="true"></div>
+<div v-else-if="chosen && !shouldHide" ref="slotEl">
 	<div
 		v-if="!showMenu"
 		:class="[$style.main, {
@@ -22,7 +23,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 				:href="hideSensitive ? undefined : chosen.url"
 				:rel="hideSensitive || sameOrigin ? undefined : 'nofollow noopener'"
 				:target="hideSensitive || sameOrigin ? undefined : '_blank'"
-				:aria-label="hideSensitive ? undefined : i18n.ts.ads"
+				:aria-label="hideSensitive ? undefined : creativeAlt.trim() || i18n.ts.ads"
 				@click="onAdClicked"
 			>
 				<div :class="[$style.imgBox, (chosen.isSensitive && prefer.s.highlightSensitiveMedia) && $style.sensitive]">
@@ -30,6 +31,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 						:class="$style.img"
 						:hash="chosen.imageBlurhash"
 						:src="hideSensitive ? null : chosen.imageUrl"
+						:alt="creativeAlt"
 						:forceBlurhash="hideSensitive"
 						:cover="false"
 						:width="adDimensions.width"
@@ -60,6 +62,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 /* eslint-disable id-denylist */
 import { ref, computed, nextTick, onActivated, onMounted, useTemplateRef, watch } from 'vue';
 import { url as local, host } from '@@/js/config.js';
+import { getScrollContainer } from '@@/js/scroll.js';
+import type { ManagedAdView } from '@/composables/use-managed-ad.js';
 import { i18n } from '@/i18n.js';
 import { instance } from '@/instance.js';
 import MkButton from '@/components/MkButton.vue';
@@ -70,8 +74,10 @@ import { $i } from '@/i.js';
 import { prefer } from '@/preferences.js';
 import { usageReport } from '@/utility/usage-report.js';
 import { sensitiveContentConsent, requestSensitiveContentConsent } from '@/utility/sensitive-content-consent.js';
+import { isMkAdSelf, shouldBypassManagedAd, useManagedAd } from '@/composables/use-managed-ad.js';
 
 type Ad = (typeof instance)['ads'][number];
+const ALL_PLACES = ['square', 'horizontal', 'horizontal-big', 'vertical'] as const;
 
 const props = defineProps<{
 	preferForms?: string[];
@@ -144,16 +150,9 @@ const choseAd = (): Ad | null => {
 	return null;
 };
 
-const chosen = ref(choseAd());
-
-const sameOrigin = computed(() => {
-	if (chosen.value == null) return false;
-	try {
-		return new URL(chosen.value.url).origin === local;
-	} catch {
-		return false;
-	}
-});
+// useManagedAd の currentId 監視より前に宣言する
+const chosen = ref<Ad | ManagedAdView | null>(null);
+const slotEl = useTemplateRef<HTMLElement>('slotEl');
 
 const shouldHide = computed(() => {
 	const hideByPolicy = !prefer.s.forceShowAds && $i && $i.policies.canHideAds && (props.specify == null);
@@ -163,6 +162,47 @@ const shouldHide = computed(() => {
 	if (!ad?.isSensitive) return false;
 	return excludeSensitive.value;
 });
+
+function reportLegacyView(ad: Ad | ManagedAdView | null): void {
+	if (shouldHide.value || ad == null || isManaged(ad)) return;
+	usageReport({
+		t: Math.floor(Date.now() / 1000),
+		e: 'a',
+		i: ad.id,
+		a: 'v',
+	});
+}
+
+const { pending: managedPending, reserveStyle, isManaged } = useManagedAd({
+	slotEl,
+	origin: globalThis.location.origin,
+	enabled: () => !shouldBypassManagedAd({
+		specify: props.specify,
+		forceShowAds: prefer.s.forceShowAds,
+		canHideAds: Boolean($i?.policies.canHideAds),
+	}),
+	places: () => (props.preferForms && props.preferForms.length > 0 ? props.preferForms : ALL_PLACES),
+	mutedIds: () => store.s.mutedAds,
+	excludeSensitive: () => excludeSensitive.value,
+	currentId: () => chosen.value?.id,
+	scrollRoot: () => (slotEl.value ? getScrollContainer(slotEl.value) : null),
+	onResolve: (ad) => {
+		if (ad != null) {
+			chosen.value = ad;
+		} else {
+			const fallbackAd = choseAd();
+			chosen.value = fallbackAd;
+			reportLegacyView(fallbackAd);
+		}
+	},
+});
+
+if (!managedPending.value) {
+	chosen.value = choseAd();
+}
+
+const sameOrigin = computed(() => isMkAdSelf(chosen.value, local, isManaged(chosen.value)));
+const creativeAlt = computed(() => isManaged(chosen.value) ? chosen.value.alt : '');
 
 const adDimensions = computed(() => {
 	switch (chosen.value?.place) {
@@ -196,22 +236,30 @@ watch([excludeSensitive, chosen], () => {
 }, { immediate: true });
 
 watch(excludeSensitive, excluded => {
-	if (excluded || props.specify != null || chosen.value != null || shouldHide.value) return;
+	if (excluded || managedPending.value || props.specify != null || chosen.value != null || shouldHide.value) return;
 	chosen.value = choseAd();
-	reportLegacyView();
+	reportLegacyView(chosen.value);
 });
 
 function reduceFrequency(): void {
 	if (chosen.value == null) return;
-	if (store.s.mutedAds.includes(chosen.value.id)) return;
-	store.push('mutedAds', chosen.value.id);
+	const current = chosen.value;
+	const managedAd = isManaged(current) ? current : null;
+	const alreadyMuted = store.s.mutedAds.includes(current.id);
+	if (alreadyMuted && (!managedAd?.advertiserKey || store.s.mutedAds.includes(managedAd.advertiserKey))) return;
+	if (!alreadyMuted) {
+		store.push('mutedAds', current.id);
+	}
+	if (managedAd?.advertiserKey && !store.s.mutedAds.includes(managedAd.advertiserKey)) {
+		store.push('mutedAds', managedAd.advertiserKey);
+	}
 	os.success();
 	chosen.value = choseAd();
 	void toggleMenu();
 }
 
 function onAdClicked(): void {
-	if (chosen.value == null || hideSensitive.value) return;
+	if (chosen.value == null || hideSensitive.value || isManaged(chosen.value)) return;
 	usageReport({
 		t: Math.floor(Date.now() / 1000),
 		e: 'a',
@@ -252,18 +300,13 @@ async function showHiddenSensitiveAd(): Promise<void> {
 	}
 }
 
-function reportLegacyView(): void {
-	if (shouldHide.value || chosen.value == null) return;
-	usageReport({
-		t: Math.floor(Date.now() / 1000),
-		e: 'a',
-		i: chosen.value.id,
-		a: 'v',
-	});
-}
+onMounted(() => {
+	reportLegacyView(chosen.value);
+});
 
-onMounted(reportLegacyView);
-onActivated(reportLegacyView);
+onActivated(() => {
+	reportLegacyView(chosen.value);
+});
 </script>
 
 <style lang="scss" module>

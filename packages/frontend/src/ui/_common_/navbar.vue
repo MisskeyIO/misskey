@@ -8,7 +8,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 	<div :class="$style.body">
 		<div :class="$style.top">
 			<button v-tooltip.noDelay.right="instance.name ?? i18n.ts.instance" class="_button" :class="$style.instance" @click="openInstanceMenu">
-				<img v-if="kawaiiMode" src="/client-assets/kawaii/misskey.png" alt="" :class="$style.instanceIconAlt"/>
+				<img v-if="kawaiiMode" src="/client-assets/kawaii/misskey-io.png" alt="" :class="$style.instanceIconAlt"/>
 				<img v-else :src="instance.iconUrl || '/favicon.ico'" alt="" :class="$style.instanceIcon" style="view-transition-name: navbar-serverIcon;"/>
 			</button>
 			<button v-if="!iconOnly && showWidgetButton" v-tooltip.noDelay.right="i18n.ts.widgets" class="_button" :class="[$style.widget]" @click="() => emit('widgetButtonClick')">
@@ -49,6 +49,9 @@ SPDX-License-Identifier: AGPL-3.0-only
 			<MkA v-tooltip.noDelay.right="i18n.ts.settings" :class="$style.item" :activeClass="$style.active" to="/settings">
 				<i :class="$style.itemIcon" class="ti ti-settings ti-fw" style="view-transition-name: navbar-settings;"></i><span :class="$style.itemText">{{ i18n.ts.settings }}</span>
 			</MkA>
+			<button v-tooltip.noDelay.right="i18n.ts.feedback" type="button" class="_button" :class="$style.item" :aria-label="i18n.ts.feedback" @click="openIoFeedbackModal">
+				<i :class="$style.itemIcon" class="ti ti-message-report ti-fw" aria-hidden="true"></i><span :class="$style.itemText">{{ i18n.ts.feedback }}</span>
+			</button>
 		</div>
 		<div :class="$style.bottom">
 			<button v-if="iconOnly && showWidgetButton" v-tooltip.noDelay.right="i18n.ts.widgets" class="_button" :class="[$style.widget]" @click="() => emit('widgetButtonClick')">
@@ -110,6 +113,7 @@ import { prefer } from '@/preferences.js';
 import { getAccountMenu } from '@/accounts.js';
 import { $i } from '@/i.js';
 import { miLocalStorage } from '@/local-storage.js';
+import { openIoFeedbackModal } from '@/utility/io-feedback.js';
 
 const router = useRouter();
 
@@ -548,7 +552,7 @@ function menuEdit() {
 			}
 		}
 
-		&:hover, &.active, &:focus {
+		&:hover, &.active, &:focus-visible {
 			color: var(--MI_THEME-accent);
 
 			&::before {
@@ -750,7 +754,7 @@ function menuEdit() {
 			}
 		}
 
-		&:hover, &.active, &:focus {
+		&:hover, &.active, &:focus-visible {
 			text-decoration: none;
 			color: var(--MI_THEME-accent);
 

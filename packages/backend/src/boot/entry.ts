@@ -80,10 +80,11 @@ if (!envOption.disableClustering) {
 	ev.mount();
 }
 
+const clusterRole = cluster.isPrimary ? 'primary' : 'worker';
 installNodeMemoryLogging({
 	enabled: envOption.logMemory,
 	logger: logger.createSubLogger('memory'),
-	processRole: envOption.disableClustering ? 'standalone' : cluster.isPrimary ? 'primary' : 'worker',
+	processRole: envOption.disableClustering ? 'standalone' : clusterRole,
 });
 
 process.on('message', msg => {

@@ -395,7 +395,7 @@ export class ApiCallService implements OnApplicationShutdown {
 			header,
 			value,
 		}) => request.headers[header] === value) ?? false;
-		if (ep.meta.limit && !bypassRateLimit) {
+		if (ep.meta.limit && !bypassRateLimit && (!ep.meta.limit.anonymousOnly || user == null)) {
 			let limitActor: string | null = null;
 			if (user) {
 				limitActor = user.id;
@@ -475,7 +475,8 @@ export class ApiCallService implements OnApplicationShutdown {
 			}
 		}
 
-		if (ep.meta.requiredRolePolicy != null && (user == null || meta.rootUserId !== user.id)) {
+		const isRoot = meta.rootUserId != null && user?.id === meta.rootUserId;
+		if (ep.meta.requiredRolePolicy != null && !isRoot) {
 			const myRoles = user == null ? [] : await this.roleService.getUserRoles(user.id);
 			const policies = await this.roleService.getUserPolicies(user?.id ?? null);
 			if (!policies[ep.meta.requiredRolePolicy] && !myRoles.some(r => r.isAdministrator)) {

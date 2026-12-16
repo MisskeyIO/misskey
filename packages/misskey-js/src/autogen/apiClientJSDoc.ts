@@ -4709,7 +4709,7 @@ declare module '../api.js' {
     ): Promise<SwitchCaseResponseType<E, P>>;
 
     /**
-     * Search for users.
+     * Search for users. When IP rate limiting is enabled, anonymous searches are limited to 60 requests per minute per IPv4 address or IPv6 /64 prefix.
      *
      * **Credential required**: *No*
      */

@@ -10,8 +10,8 @@ import type { QueryRunner } from 'typeorm';
 import type { QueryResultCache } from 'typeorm/cache/QueryResultCache.js';
 import StatsEndpoint, { meta } from '@/server/api/endpoints/stats.js';
 
-vi.mock('@/core/chart/charts/notes.js', () => ({ default: class {} }));
-vi.mock('@/core/chart/charts/users.js', () => ({ default: class {} }));
+vi.mock('@/core/chart/charts/notes.js', () => ({ default: vi.fn() }));
+vi.mock('@/core/chart/charts/users.js', () => ({ default: vi.fn() }));
 
 describe('stats reaction count', () => {
 	const instances = mockDeep<ConstructorParameters<typeof StatsEndpoint>[0]>();

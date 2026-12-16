@@ -59,6 +59,11 @@ interface IEndpointMetaBase {
 		readonly key?: string;
 
 		/**
+		 * true の場合、未ログイン時の IP 制限だけを適用する。
+		 */
+		readonly anonymousOnly?: boolean;
+
+		/**
 		 * リミットを適用する期間(ms)
 		 * このプロパティを設定する場合、max プロパティも設定する必要があります。
 		 */

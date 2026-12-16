@@ -4053,7 +4053,7 @@ export type paths = {
     '/users/search': {
         /**
          * users/search
-         * @description Search for users.
+         * @description Search for users. When IP rate limiting is enabled, anonymous searches are limited to 60 requests per minute per IPv4 address or IPv6 /64 prefix.
          *
          *     **Credential required**: *No*
          */
@@ -38884,6 +38884,15 @@ export interface operations {
             };
             /** @description I'm Ai */
             418: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    'application/json': components['schemas']['Error'];
+                };
+            };
+            /** @description Too many requests */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

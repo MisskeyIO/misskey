@@ -317,7 +317,7 @@ describe('ユーザー', () => {
 		assert.strictEqual(response.username, 'zoe');
 		assert.strictEqual(response.host, null);
 		if (response.avatarUrl) {
-			assert.match(response.avatarUrl, /^[-a-zA-Z0-9@:%._\+~#&?=\/]+$/);
+			assert.match(response.avatarUrl, /^[-a-zA-Z0-9@:%._+~#&?=/]+$/);
 		}
 		assert.strictEqual(response.avatarBlurhash, null);
 		assert.deepStrictEqual(response.avatarDecorations, []);

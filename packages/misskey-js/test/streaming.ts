@@ -1,4 +1,4 @@
-import { describe, test, expect } from 'vitest';
+import { describe, test, expect, vi } from 'vitest';
 import WS from 'vitest-websocket-mock';
 import { Stream } from '../src/streaming.js';
 
@@ -155,6 +155,55 @@ describe('Streaming', () => {
 		}));
 
 		expect(mainChannelReceived.length).toEqual(0);
+
+		stream.close();
+		server.close();
+	});
+
+	// Servers that predate "pong" ignore the raw "ping" frame, so silence does not mean the socket is dead
+	test('does not reconnect when the server never answers ping with pong', async () => {
+		const server = new WS('wss://misskey.test/streaming');
+		const stream = new Stream('https://misskey.test', { token: 'TOKEN' });
+		let disconnected = 0;
+		stream.on('_disconnected_', () => disconnected++);
+		await server.connected;
+
+		expect(await stream.probe(20)).toBe(false);
+		await new Promise(resolve => setTimeout(resolve, 50));
+
+		expect(disconnected).toEqual(0);
+		expect(stream.state).toEqual('connected');
+
+		stream.close();
+		server.close();
+	});
+
+	test('reconnects a silent socket only while the current server has answered with pong', async () => {
+		const server = new WS('wss://misskey.test/streaming');
+		let answersPing = true;
+		let pings = 0;
+		server.on('connection', socket => {
+			socket.on('message', data => {
+				if (data !== 'ping') return;
+				pings++;
+				if (answersPing) socket.send(JSON.stringify({ type: 'pong' }));
+			});
+		});
+		const stream = new Stream('https://misskey.test', { token: 'TOKEN' });
+		let disconnected = 0;
+		stream.on('_disconnected_', () => disconnected++);
+		await vi.waitFor(() => expect(pings).toEqual(1));
+
+		answersPing = false;
+		expect(await stream.probe(20)).toBe(false);
+		await vi.waitFor(() => expect(disconnected).toEqual(1));
+
+		// The replacement socket reaches a server without pong support, e.g. during a rolling deployment
+		await vi.waitFor(() => expect(stream.state).toEqual('connected'));
+		expect(await stream.probe(20)).toBe(false);
+		await new Promise(resolve => setTimeout(resolve, 50));
+
+		expect(disconnected).toEqual(1);
 
 		stream.close();
 		server.close();

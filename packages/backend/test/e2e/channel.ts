@@ -33,4 +33,34 @@ describe('Channel', () => {
 			assert.strictEqual(castAsError(res2.body as any).error.code, 'ALREADY_FOLLOWING');
 		});
 	});
+
+	test('channels/followed preserves the query order across pages and cursor directions', async () => {
+		const follower = await signup({ username: 'user_1' });
+		const channels: misskey.entities.ChannelsCreateResponse[] = [];
+		for (const name of ['channel-1', 'channel-2', 'channel-3', 'channel-4']) {
+			const res = await api('channels/create', { name }, alice);
+			assert.strictEqual(res.status, 200);
+			channels.push(res.body);
+		}
+
+		const [oldest, older, newer, newest] = channels.sort((a, b) => a.id.localeCompare(b.id));
+		for (const channel of [newer, oldest, newest, older]) {
+			const res = await api('channels/follow', { channelId: channel.id }, follower);
+			assert.strictEqual(res.status, 204);
+		}
+
+		async function followedIds(params: misskey.Endpoints['channels/followed']['req']) {
+			const res = await api('channels/followed', params, follower);
+			assert.strictEqual(res.status, 200);
+			return res.body.map(channel => channel.id);
+		}
+
+		const firstPage = await followedIds({ limit: 2 });
+		assert.deepStrictEqual(firstPage, [newest.id, newer.id]);
+		assert.deepStrictEqual(await followedIds({ limit: 2, untilId: firstPage[1] }), [older.id, oldest.id]);
+		assert.deepStrictEqual(await followedIds({ sinceId: oldest.id, limit: 2 }), [older.id, newer.id]);
+		assert.deepStrictEqual(await followedIds({ sinceId: oldest.id, untilId: newest.id }), [newer.id, older.id]);
+		assert.deepStrictEqual(await followedIds({ sinceDate: Date.parse(oldest.createdAt) - 1, limit: 2 }), [oldest.id, older.id]);
+		assert.deepStrictEqual(await followedIds({ untilDate: Date.parse(newest.createdAt) + 1, limit: 2 }), [newest.id, newer.id]);
+	});
 });

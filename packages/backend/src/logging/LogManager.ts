@@ -21,6 +21,7 @@ import type {
 	AccessLogStatusClass,
 	LogLevel,
 	LogLevelSetting,
+	LoggerContext,
 	LogRecord,
 	LogRecordInput,
 	LogTraceContext,
@@ -185,8 +186,8 @@ function resolveConfiguration(configuration: LogManagerConfiguration | undefined
 	const level = validateLogLevel(configuration.level, 'logging.level');
 	const access = resolveAccessConfiguration(configuration.access, nodeEnv);
 	if (configuration.domains == null) return { level, domains: [], ...access };
-	if (typeof configuration.domains !== 'object' || configuration.domains === null || Array.isArray(configuration.domains)) {
-		throw new Error('logging.domains must be an object');
+	if (typeof configuration.domains !== 'object' || Array.isArray(configuration.domains)) {
+		throw new TypeError('logging.domains must be an object');
 	}
 
 	const domains = Object.entries(configuration.domains).map(([domain, value]) => {
@@ -321,10 +322,15 @@ export class LogManager {
 		return threshold === 'off' || !this.dependencies.isVerbose() ? threshold : 'debug';
 	}
 
-	private shouldWrite(input: LogRecordInput, loggerName: string): boolean {
+	private shouldWrite(level: LogLevel, loggerName: string): boolean {
 		const threshold = this.getThreshold(loggerName);
 		if (threshold === 'off') return false;
-		return logLevelOrder[input.level] >= logLevelOrder[threshold];
+		return logLevelOrder[level] >= logLevelOrder[threshold];
+	}
+
+	/** メッセージの組み立て前にログの出力条件を確認します。 */
+	public isLevelEnabled(level: LogLevel, context: readonly LoggerContext[]): boolean {
+		return !this.dependencies.isQuiet() && this.shouldWrite(level, context.map(segment => segment.name).join('.'));
 	}
 
 	/**
@@ -335,7 +341,7 @@ export class LogManager {
 		if (this.dependencies.isQuiet()) return;
 
 		const loggerName = input.context.map(segment => segment.name).join('.');
-		if (!this.shouldWrite(input, loggerName)) return;
+		if (!this.shouldWrite(input.level, loggerName)) return;
 
 		const processInfo = this.dependencies.getProcessInfo();
 		// 呼び出し側の配列を共有せず、親から末端までの順序を固定します。

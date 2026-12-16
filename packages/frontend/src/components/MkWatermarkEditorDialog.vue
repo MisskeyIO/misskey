@@ -206,26 +206,31 @@ watch(layers, async (newValue, oldValue) => {
 
 const canvasEl = useTemplateRef('canvasEl');
 
-const sampleImage_3_2 = new Image();
-sampleImage_3_2.src = '/client-assets/sample/3-2.jpg';
-const sampleImage_3_2_loading = new Promise<void>(resolve => {
-	sampleImage_3_2.onload = () => resolve();
-});
+// Loaded on demand: editing an uploaded image never shows the samples.
+const sampleImages = new Map<string, Promise<HTMLImageElement>>();
 
-const sampleImage_2_3 = new Image();
-sampleImage_2_3.src = '/client-assets/sample/2-3.jpg';
-const sampleImage_2_3_loading = new Promise<void>(resolve => {
-	sampleImage_2_3.onload = () => resolve();
-});
+function loadSampleImage(src: string) {
+	let loading = sampleImages.get(src);
+	if (loading == null) {
+		loading = new Promise<HTMLImageElement>((resolve, reject) => {
+			const img = new Image();
+			img.onload = () => resolve(img);
+			img.onerror = (err) => {
+				// Drop the failed load so that selecting the sample again retries it.
+				sampleImages.delete(src);
+				reject(err);
+			};
+			img.src = src;
+		});
+		sampleImages.set(src, loading);
+	}
+	return loading;
+}
 
 const sampleImageType = ref(props.image != null ? 'provided' : '3_2');
 watch(sampleImageType, async () => {
 	if (sampleImageType.value === 'provided') return;
-	if (renderer != null) {
-		renderer.destroy(false);
-		renderer = null;
-		initRenderer();
-	}
+	initRendererOrAlert();
 });
 
 let imageFile = props.image;
@@ -235,66 +240,71 @@ async function choiceImage() {
 	if (files.length === 0) return;
 	imageFile = files[0];
 	sampleImageType.value = 'provided';
-	if (renderer != null) {
-		renderer.destroy(false);
-		renderer = null;
-		initRenderer();
-	}
+	initRendererOrAlert();
 }
 
 let renderer: WatermarkRenderer | null = null;
-let imageBitmap: ImageBitmap | null = null;
+// Bumped whenever a pending initRenderer() must not install its renderer anymore.
+let rendererGeneration = 0;
 
-async function initRenderer() {
-	if (canvasEl.value == null) return;
-
-	if (sampleImageType.value === '3_2') {
-		renderer = new WatermarkRenderer({
-			canvas: canvasEl.value,
-			renderWidth: 1500,
-			renderHeight: 1000,
-			image: sampleImage_3_2,
-		});
-	} else if (sampleImageType.value === '2_3') {
-		renderer = new WatermarkRenderer({
-			canvas: canvasEl.value,
-			renderWidth: 1000,
-			renderHeight: 1500,
-			image: sampleImage_2_3,
-		});
-	} else if (imageFile != null) {
-		imageBitmap = await window.createImageBitmap(imageFile);
-
-		const MAX_W = 1000;
-		const MAX_H = 1000;
-		let w = imageBitmap.width;
-		let h = imageBitmap.height;
-
-		if (w > MAX_W || h > MAX_H) {
-			const scale = Math.min(MAX_W / w, MAX_H / h);
-			w = Math.floor(w * scale);
-			h = Math.floor(h * scale);
-		}
-
-		renderer = new WatermarkRenderer({
-			canvas: canvasEl.value,
-			renderWidth: w,
-			renderHeight: h,
-			image: imageBitmap,
-		});
+function disposeRenderer(disposeCanvas = true) {
+	rendererGeneration++;
+	if (renderer != null) {
+		renderer.destroy(disposeCanvas);
+		renderer = null;
 	}
-
-	await renderer!.render(layers);
 }
 
-onMounted(async () => {
-	const closeWaiting = os.waiting();
+type PreviewSource = {
+	image: HTMLImageElement | ImageBitmap;
+	renderWidth: number;
+	renderHeight: number;
+	maxWidth?: number;
+	maxHeight?: number;
+	release?: () => void;
+};
 
-	await nextTick(); // waitingがレンダリングされるまで待つ
+async function loadPreviewSource(): Promise<PreviewSource | null> {
+	if (sampleImageType.value === '3_2') {
+		return { image: await loadSampleImage('/client-assets/sample/3-2.jpg'), renderWidth: 1500, renderHeight: 1000 };
+	} else if (sampleImageType.value === '2_3') {
+		return { image: await loadSampleImage('/client-assets/sample/2-3.jpg'), renderWidth: 1000, renderHeight: 1500 };
+	} else if (imageFile != null) {
+		const imageBitmap = await window.createImageBitmap(imageFile);
+		return {
+			image: imageBitmap,
+			renderWidth: imageBitmap.width,
+			renderHeight: imageBitmap.height,
+			maxWidth: 1000,
+			maxHeight: 1000,
+			release: () => imageBitmap.close(),
+		};
+	}
+	return null;
+}
 
-	await sampleImage_3_2_loading;
-	await sampleImage_2_3_loading;
+async function initRenderer() {
+	disposeRenderer(false);
+	const generation = rendererGeneration;
 
+	const source = await loadPreviewSource();
+	if (source == null) return;
+
+	let newRenderer: WatermarkRenderer;
+	try {
+		// Another initRenderer() or closing the dialog may have happened while loading, and constructing would resize the shared canvas.
+		if (generation !== rendererGeneration || canvasEl.value == null) return;
+		newRenderer = new WatermarkRenderer({ canvas: canvasEl.value, ...source });
+	} finally {
+		// The renderer keeps a copy downscaled to the preview size, so a full-resolution bitmap can go right away.
+		source.release?.();
+	}
+	renderer = newRenderer;
+
+	await newRenderer.render(layers);
+}
+
+async function initRendererOrAlert() {
 	try {
 		await initRenderer();
 	} catch (err) {
@@ -304,19 +314,20 @@ onMounted(async () => {
 			text: i18n.ts._watermarkEditor.failedToLoadImage,
 		});
 	}
+}
+
+onMounted(async () => {
+	const closeWaiting = os.waiting();
+
+	await nextTick(); // waitingがレンダリングされるまで待つ
+
+	await initRendererOrAlert();
 
 	closeWaiting();
 });
 
 onUnmounted(() => {
-	if (renderer != null) {
-		renderer.destroy();
-		renderer = null;
-	}
-	if (imageBitmap != null) {
-		imageBitmap.close();
-		imageBitmap = null;
-	}
+	disposeRenderer();
 });
 
 async function save() {
@@ -330,10 +341,7 @@ async function save() {
 		preset.name = name || '';
 
 		dialog.value?.close();
-		if (renderer != null) {
-			renderer.destroy();
-			renderer = null;
-		}
+		disposeRenderer();
 
 		emit('presetOk', {
 			...preset,
@@ -341,10 +349,8 @@ async function save() {
 		});
 	} else {
 		dialog.value?.close();
-		if (renderer != null) {
-			renderer.destroy();
-			renderer = null;
-		}
+		// Free the preview's GPU memory before the uploader allocates its own renderer.
+		disposeRenderer();
 
 		emit('ok', layers);
 	}

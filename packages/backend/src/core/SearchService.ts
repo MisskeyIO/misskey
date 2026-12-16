@@ -15,10 +15,9 @@ import { isUserRelated } from '@/misc/is-user-related.js';
 import { CacheService } from '@/core/CacheService.js';
 import { QueryService } from '@/core/QueryService.js';
 import { IdService } from '@/core/IdService.js';
-import type Logger from '@/logger.js';
 import { LoggerService } from '@/core/LoggerService.js';
+import type { OpenSearchProvider } from '@/GlobalModule.js';
 import type { Index, Meilisearch } from 'meilisearch';
-import type { Client as OpenSearch } from '@opensearch-project/opensearch';
 
 type K = string;
 type V = string | number | boolean;
@@ -83,7 +82,6 @@ export class SearchService {
 	private readonly meilisearchNoteIndex: Index | null = null;
 	private readonly opensearchNoteIndex: string;
 	private readonly opensearchIdField: string;
-	private readonly logger: Logger;
 	private readonly provider: FulltextSearchProvider;
 	constructor(
 		@Inject(DI.config)
@@ -93,7 +91,7 @@ export class SearchService {
 		private meilisearch: Meilisearch | null,
 
 		@Inject(DI.opensearch)
-		private opensearch: OpenSearch | null,
+		private opensearch: OpenSearchProvider | null,
 
 		@Inject(DI.notesRepository)
 		private notesRepository: NotesRepository,
@@ -103,8 +101,6 @@ export class SearchService {
 		private idService: IdService,
 		private loggerService: LoggerService,
 	) {
-		this.logger = this.loggerService.getLogger('note:search');
-
 		if (this.meilisearch) {
 			this.meilisearchNoteIndex = this.meilisearch.index(`${config.meilisearch!.index}---notes`);
 			if (config.meilisearch?.scope) {
@@ -135,58 +131,13 @@ export class SearchService {
 		} else if (this.opensearch) {
 			this.opensearchNoteIndex = `${config.opensearch!.index}`;
 			this.opensearchIdField = `${config.host}_id`;
-			/* 外部からindexさせるのでこの処理は不要
-			this.opensearch.indices.exists({
-				index: this.opensearchNoteIndex,
-			}).then((indexExists) => {
-				if (!indexExists) {
-					this.opensearch?.indices.create(
-						{
-							index: this.opensearchNoteIndex + `-${new Date().toISOString().slice(0, 7).replace(/-/g, '')}`,
-							mappings: {
-								properties: {
-									text: { type: 'text' },
-									cw: { type: 'text' },
-									createdAt: { type: 'long' },
-									userId: { type: 'keyword' },
-									userHost: { type: 'keyword' },
-									channelId: { type: 'keyword' },
-									tags: { type: 'keyword' },
-								},
-							},
-							settings: {
-								index: {
-									analysis: {
-										tokenizer: {
-											kuromoji: {
-												type: 'kuromoji_tokenizer',
-												mode: 'search',
-											},
-										},
-										analyzer: {
-											kuromoji_analyzer: {
-												type: 'custom',
-												tokenizer: 'kuromoji',
-											},
-										},
-									},
-								},
-							},
-						},
-					).catch((error) => {
-						this.logger.error(error);
-					});
-				}
-			}).catch((error) => {
-				this.logger.error('Error while checking if index exists', error);
-			});
-			*/
 		}
 
 		this.provider = config.fulltextSearch?.provider ?? 'sqlLike';
 		this.loggerService.getLogger('SearchService').info(`-- Provider: ${this.provider}`);
 	}
 
+	// OpenSearch indexing and removal are handled externally.
 	@bindThis
 	public async indexNote(note: MiNote): Promise<void> {
 		if (note.text == null && note.cw == null) return;
@@ -220,25 +171,6 @@ export class SearchService {
 			}], {
 				primaryKey: 'id',
 			});
-		}	else if (this.opensearch) {
-			/* 外部からindexさせるのでこの処理は不要
-			const body = {
-				createdAt: createdAt.getTime(),
-				userId: note.userId,
-				userHost: note.userHost,
-				channelId: note.channelId,
-				cw: note.cw,
-				text: note.text,
-				tags: note.tags,
-			};
-			await this.opensearch.index({
-				index: `${this.opensearchNoteIndex}-${createdAt.toISOString().slice(0, 7).replace(/-/g, '')}`,
-				id: note.id,
-				body: body,
-			}).catch((error) => {
-				this.logger.error(error);
-			});
-			*/
 		}
 	}
 
@@ -248,15 +180,6 @@ export class SearchService {
 
 		if (this.meilisearch) {
 			await this.meilisearchNoteIndex!.deleteDocument(note.id);
-		} else if (this.opensearch) {
-			/* 外部からindexさせるのでこの処理は不要
-			await this.opensearch.delete({
-				index: `${this.opensearchNoteIndex}-${this.idService.parse(note.id).date.toISOString().slice(0, 7).replace(/-/g, '')}`,
-				id: note.id,
-			}).catch((error) => {
-				this.logger.error(error);
-			});
-			*/
 		}
 	}
 

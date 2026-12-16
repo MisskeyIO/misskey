@@ -8,6 +8,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import type { NotesRepository } from '@/models/_.js';
 import { safeForSql } from '@/misc/safe-for-sql.js';
 import { normalizeForSearch } from '@/misc/normalize-for-search.js';
+import { unique } from '@/misc/prelude/array.js';
 import { Endpoint } from '@/server/api/endpoint-base.js';
 import { QueryService } from '@/core/QueryService.js';
 import { NoteEntityService } from '@/core/entities/NoteEntityService.js';
@@ -91,6 +92,9 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		private queryService: QueryService,
 	) {
 		super(meta, paramDef, async (ps, me) => {
+			const tagGroups = ('tag' in ps ? [[ps.tag]] : ps.query).map(tags => tags.map(normalizeForSearch));
+			if (tagGroups.some(tags => tags.some(tag => !safeForSql(tag)))) return [];
+
 			const query = this.queryService.makePaginationQuery(this.notesRepository.createQueryBuilder('note'), ps.sinceId, ps.untilId, ps.sinceDate, ps.untilDate)
 				.innerJoinAndSelect('note.user', 'user')
 				.leftJoinAndSelect('note.reply', 'reply')
@@ -98,28 +102,23 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				.leftJoinAndSelect('reply.user', 'replyUser')
 				.leftJoinAndSelect('renote.user', 'renoteUser');
 
-			this.queryService.generateVisibilityQuery(query, me);
-			this.queryService.generateBaseNoteFilteringQuery(query, me);
+			const isFirstTagPage = 'tag' in ps && !('query' in ps)
+				&& ps.sinceId === undefined && ps.untilId === undefined
+				&& ps.sinceDate === undefined && ps.untilDate === undefined;
 
-			try {
-				if ('tag' in ps) {
-					if (!safeForSql(normalizeForSearch(ps.tag))) throw new Error('Injection');
-					query.andWhere(':tag <@ note.tags', { tag: [normalizeForSearch(ps.tag)] });
-				} else {
-					query.andWhere(new Brackets(qb => {
-						for (const tags of ps.query) {
-							qb.orWhere(new Brackets(qb => {
-								for (const tag of tags) {
-									if (!safeForSql(normalizeForSearch(tag))) throw new Error('Injection');
-									qb.andWhere(':tag <@ note.tags', { tag: [normalizeForSearch(tag)] });
-								}
-							}));
-						}
-					}));
-				}
-			} catch (e) {
-				if (e === 'Injection') return [];
-				throw e;
+			this.queryService.generateVisibilityQuery(query, me);
+			this.queryService.generateBaseNoteFilteringQuery(query, me, { useBlockedHostSubquery: isFirstTagPage });
+
+			if ('tag' in ps) {
+				query.setParameter('tag', tagGroups[0]);
+				if (!isFirstTagPage) query.andWhere(':tag <@ note.tags');
+			} else {
+				query.andWhere(new Brackets(qb => {
+					for (const [i, tags] of tagGroups.entries()) {
+						const param = `tags${i}`;
+						qb.orWhere(`:${param} <@ note.tags`, { [param]: unique(tags) });
+					}
+				}));
 			}
 
 			if (ps.local != null) {
@@ -154,8 +153,37 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				}
 			}
 
-			// Search notes
-			const notes = await query.limit(ps.limit).getMany();
+			query.limit(ps.limit);
+			let notes;
+			if (isFirstTagPage) {
+				// 候補ごとにIDを単要素配列で比較し、本文側の広い先行走査を避けて主キーで取得できるようにする。
+				const noteIdMatch = 'note.id = ANY(ARRAY[tagged.id])';
+				// 最新16,384件に絞ってから、タグや可視性などの条件を適用する。
+				const recentCandidates = this.notesRepository.createQueryBuilder('candidate')
+					.select('candidate.id', 'id')
+					.addSelect('candidate.tags', 'tags')
+					.orderBy('candidate.id', 'DESC')
+					.limit(16384);
+				notes = await query.clone()
+					.innerJoin(`(${recentCandidates.getQuery()})`, 'tagged', `${noteIdMatch} AND :tag <@ tagged.tags`)
+					.orderBy('tagged.id', 'DESC')
+					.getMany();
+
+				if (notes.length < ps.limit) {
+					// GINで絞ったIDを先に並べ、可視性などの条件を適用してページ全体を取り直す。
+					const taggedCandidates = this.notesRepository.createQueryBuilder('candidate')
+						.select('candidate.id', 'id')
+						.addSelect('CONCAT(candidate.id)', 'sort_key')
+						.where(':tag <@ candidate.tags')
+						.orderBy('sort_key', 'DESC');
+					notes = await query
+						.innerJoin(`(${taggedCandidates.getQuery()})`, 'tagged', noteIdMatch)
+						.orderBy('tagged.sort_key', 'DESC')
+						.getMany();
+				}
+			} else {
+				notes = await query.getMany();
+			}
 
 			return await this.noteEntityService.packMany(notes, me);
 		});

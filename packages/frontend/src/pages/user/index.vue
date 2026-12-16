@@ -33,6 +33,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 <script lang="ts" setup>
 import { defineAsyncComponent, computed, watch, ref } from 'vue';
 import * as Misskey from 'misskey-js';
+import type { AsyncComponentLoader, Component } from 'vue';
+import XTabLoadError from './index.tab-load-error.vue';
 import { acct as getAcct } from '@/filters/user.js';
 import { misskeyApi } from '@/utility/misskey-api.js';
 import { definePage } from '@/page.js';
@@ -42,18 +44,25 @@ import MkUserNotFound from "@/components/MkUserNotFound.vue";
 import MkUserSuspended from "@/components/MkUserSuspended.vue";
 import { serverContext, assertServerContext } from '@/server-context.js';
 
-const XHome = defineAsyncComponent(() => import('./home.vue'));
-const XNotes = defineAsyncComponent(() => import('./notes.vue'));
-const XFiles = defineAsyncComponent(() => import('./files.vue'));
-const XActivity = defineAsyncComponent(() => import('./activity.vue'));
-const XAchievements = defineAsyncComponent(() => import('./achievements.vue'));
-const XReactions = defineAsyncComponent(() => import('./reactions.vue'));
-const XClips = defineAsyncComponent(() => import('./clips.vue'));
-const XLists = defineAsyncComponent(() => import('./lists.vue'));
-const XPages = defineAsyncComponent(() => import('./pages.vue'));
-const XFlashs = defineAsyncComponent(() => import('./flashs.vue'));
-const XGallery = defineAsyncComponent(() => import('./gallery.vue'));
-const XRaw = defineAsyncComponent(() => import('./raw.vue'));
+function profileTab<T extends Component>(loader: AsyncComponentLoader<T>): T {
+	return defineAsyncComponent({
+		loader,
+		errorComponent: XTabLoadError,
+	});
+}
+
+const XHome = profileTab(() => import('./home.vue'));
+const XNotes = profileTab(() => import('./notes.vue'));
+const XFiles = profileTab(() => import('./files.vue'));
+const XActivity = profileTab(() => import('./activity.vue'));
+const XAchievements = profileTab(() => import('./achievements.vue'));
+const XReactions = profileTab(() => import('./reactions.vue'));
+const XClips = profileTab(() => import('./clips.vue'));
+const XLists = profileTab(() => import('./lists.vue'));
+const XPages = profileTab(() => import('./pages.vue'));
+const XFlashs = profileTab(() => import('./flashs.vue'));
+const XGallery = profileTab(() => import('./gallery.vue'));
+const XRaw = profileTab(() => import('./raw.vue'));
 
 // contextは非ログイン状態の情報しかないためログイン時は利用できない
 const CTX_USER = !$i && assertServerContext(serverContext, 'user') ? serverContext.user : null;

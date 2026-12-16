@@ -73,15 +73,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				query.andWhere('user.host = :hostname', { hostname: ps.hostname.toLowerCase() });
 			}
 
-			let pvRankedUsers: { userId: string; count: number; }[] | undefined = undefined;
-			if (ps.sort?.endsWith('pv')) {
-				// 直近12時間のPVランキングを取得
-				pvRankedUsers = await this.perUserPvChart.getUsersRanking(
-					'hour', ps.sort.startsWith('+') ? 'DESC' : 'ASC',
-					12, null, ps.limit, ps.offset,
-				);
-			}
-
+			let pvRankedUsers: { userId: string; count: number; }[] | undefined;
 			switch (ps.sort) {
 				case '+follower': query.orderBy('user.followersCount', 'DESC'); break;
 				case '-follower': query.orderBy('user.followersCount', 'ASC'); break;
@@ -89,28 +81,30 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				case '-createdAt': query.orderBy('user.id', 'ASC'); break;
 				case '+updatedAt': query.andWhere('user.updatedAt IS NOT NULL').orderBy('user.updatedAt', 'DESC'); break;
 				case '-updatedAt': query.andWhere('user.updatedAt IS NOT NULL').orderBy('user.updatedAt', 'ASC'); break;
-				case '+pv': query.andWhere((pvRankedUsers?.length ?? 0) > 0 ? 'user.id IN (:...userIds)' : '1 = 0', { userIds: pvRankedUsers?.map(user => user.userId) ?? [] }); break;
-				case '-pv': query.andWhere((pvRankedUsers?.length ?? 0) > 0 ? 'user.id IN (:...userIds)' : '1 = 0', { userIds: pvRankedUsers?.map(user => user.userId) ?? [] }); break;
+				case '+pv': {
+					const ranking = await this.perUserPvChart.getExploreRankingQuery();
+					query.innerJoin(`(${ranking.getQuery()})`, 'pv_ranking', 'pv_ranking."userId" = user.id', ranking.getParameters())
+						.orderBy('pv_ranking.count', 'DESC')
+						.addOrderBy('user.id', 'ASC');
+					break;
+				}
+				case '-pv': {
+					pvRankedUsers = await this.perUserPvChart.getUsersRanking('hour', 'ASC', 12, null, ps.limit, ps.offset);
+					const userIds = pvRankedUsers.map(user => user.userId);
+					query.andWhere(userIds.length > 0 ? 'user.id IN (:...userIds)' : '1 = 0', { userIds });
+					break;
+				}
 				default: query.orderBy('user.id', 'ASC'); break;
 			}
 
 			if (me) this.queryService.generateMutedUserQueryForUsers(query, me);
 			if (me) this.queryService.generateBlockQueryForUsers(query, me);
 
-			query.limit(ps.limit);
-			query.offset(ps.offset);
-
-			const users = await query.getMany();
-			if (ps.sort === '+pv') {
+			const users = await query.limit(ps.limit).offset(ps.offset).getMany();
+			if (pvRankedUsers) {
 				users.sort((a, b) => {
-					const aPv = pvRankedUsers?.find(u => u.userId === a.id)?.count ?? 0;
-					const bPv = pvRankedUsers?.find(u => u.userId === b.id)?.count ?? 0;
-					return bPv - aPv;
-				});
-			} else if (ps.sort === '-pv') {
-				users.sort((a, b) => {
-					const aPv = pvRankedUsers?.find(u => u.userId === a.id)?.count ?? 0;
-					const bPv = pvRankedUsers?.find(u => u.userId === b.id)?.count ?? 0;
+					const aPv = pvRankedUsers.find(u => u.userId === a.id)?.count ?? 0;
+					const bPv = pvRankedUsers.find(u => u.userId === b.id)?.count ?? 0;
 					return aPv - bPv;
 				});
 			}

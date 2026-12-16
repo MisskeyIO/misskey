@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { EventEmitter } from 'node:events';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
 const { loadConfig, newPostgres, postgres, createRedisClient, redis, cleanupFollowNotifications } = vi.hoisted(() => ({
@@ -30,15 +31,26 @@ vi.mock('@/cli/cleanup-follow-notifications.js', async importOriginal => ({
 	...await importOriginal<typeof import('@/cli/cleanup-follow-notifications.js')>(),
 	cleanupFollowNotifications,
 }));
+const { loadCommandModule, createApplicationContext } = vi.hoisted(() => ({
+	loadCommandModule: vi.fn(),
+	createApplicationContext: vi.fn(),
+}));
+vi.mock('@nestjs/core', () => ({ NestFactory: { createApplicationContext } }));
+vi.mock('@/NestLogger.js', () => ({ NestLogger: class {} }));
 vi.mock('@/cli/CommandModule.js', () => {
-	throw new Error('The server command module was loaded');
+	loadCommandModule();
+	return { CommandModule: class {} };
 });
+vi.mock('@/cli/CommandService.js', () => ({ CommandService: class {} }));
 
 const args = ['cleanup-follow-notifications', '--user-id', 'user1', '--cutoff', '2020-01-01T00:00:00Z'];
 const options = { userId: 'user1', cutoffMs: Date.parse('2020-01-01T00:00:00Z') };
 const summary = { matched: 2, malformed: 1 };
 
 async function invokeCli(input: string[]) {
+	const title = process.title;
+	const stackLimit = Error.stackTraceLimit;
+	const maxListeners = EventEmitter.defaultMaxListeners;
 	const argv = process.argv;
 	const exitCode = process.exitCode;
 	const log = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -49,6 +61,9 @@ async function invokeCli(input: string[]) {
 		await import('@/boot/cli.js');
 		return { exitCode: process.exitCode, stdout: log.mock.calls, stderr: error.mock.calls };
 	} finally {
+		process.title = title;
+		Error.stackTraceLimit = stackLimit;
+		EventEmitter.defaultMaxListeners = maxListeners;
 		process.argv = argv;
 		process.exitCode = exitCode;
 		log.mockRestore();
@@ -60,6 +75,9 @@ describe('cleanup CLI startup', () => {
 	beforeEach(() => {
 		vi.resetModules();
 		vi.resetAllMocks();
+		loadCommandModule.mockImplementation(() => {
+			throw new Error('The server command module was loaded');
+		});
 		loadConfig.mockReturnValue({
 			db: {
 				host: 'primary.example.test',
@@ -95,6 +113,44 @@ describe('cleanup CLI startup', () => {
 		expect(createRedisClient).not.toHaveBeenCalled();
 	});
 
+	test('reports remaining counts and exits unsuccessfully if verification fails', async () => {
+		const { CleanupFollowNotificationsError } = await import('@/cli/cleanup-follow-notifications.js');
+		const counts = { ...summary, deleted: 1, changedOrMissing: 1, remaining: 1, malformedRemaining: 1 };
+		cleanupFollowNotifications.mockRejectedValue(new CleanupFollowNotificationsError('Matching notifications remain after apply.', counts));
+		await expect(invokeCli(args)).resolves.toEqual({
+			exitCode: 1,
+			stdout: [[JSON.stringify(counts)]],
+			stderr: [['Matching notifications remain after apply.']],
+		});
+	});
+
+	test('interrupts only the running command and removes its signal handlers', async () => {
+		const original = process.listeners('SIGTERM');
+		const interrupts = process.listeners('SIGINT');
+		cleanupFollowNotifications.mockImplementation(async () => {
+			const handler = process.listeners('SIGTERM').find(listener => !original.includes(listener));
+			handler?.('SIGTERM');
+			return summary;
+		});
+		await expect(invokeCli(args)).resolves.toEqual({
+			exitCode: 1, stdout: [], stderr: [['Follow notification cleanup interrupted.']],
+		});
+		expect(process.listeners('SIGTERM')).toEqual(original);
+		expect(process.listeners('SIGINT')).toEqual(interrupts);
+		expect(postgres.end).toHaveBeenCalledOnce();
+	});
+
+	test('reports a command loading failure without exposing the underlying exception', async () => {
+		vi.doMock('@/cli/run-cleanup-follow-notifications.js', () => { throw new Error('dummy configuration'); });
+		try {
+			await expect(invokeCli(args)).resolves.toEqual({
+				exitCode: 1, stdout: [], stderr: [['Follow notification cleanup failed while loading the cleanup command.']],
+			});
+		} finally {
+			vi.doUnmock('@/cli/run-cleanup-follow-notifications.js');
+		}
+	});
+
 	test('uses only the primary database and notification Redis and returns the cleanup summary', async () => {
 		const rows = [{ host: null, hasFollowing: false, hasFollowers: false }];
 		postgres.query.mockResolvedValue({ rows });
@@ -126,6 +182,9 @@ describe('cleanup CLI startup', () => {
 			keyPrefix: 'test:',
 			lazyConnect: true,
 		}));
+		const [redisOptions] = createRedisClient.mock.calls[0];
+		expect(redisOptions.retryStrategy(1)).toBeNull();
+		expect(redisOptions.sentinelRetryStrategy(1)).toBeNull();
 		expect(redis.disconnect).toHaveBeenCalledOnce();
 		expect(postgres.end).toHaveBeenCalledOnce();
 	});
@@ -224,6 +283,14 @@ describe('cleanup CLI startup', () => {
 		expect(postgres.end).toHaveBeenCalledOnce();
 	});
 
+	test('returns an error if closing the connection fails after the scan', async () => {
+		postgres.end.mockRejectedValue(new Error('dummy-password'));
+		await expect(invokeCli(args)).resolves.toEqual({
+			exitCode: 1, stdout: [], stderr: [['Follow notification cleanup failed while closing the cleanup connections.']],
+		});
+		expect(redis.disconnect).toHaveBeenCalledOnce();
+	});
+
 	test('caps disabled or excessive database timeouts and preserves shorter ones', async () => {
 		const { runCleanupFollowNotifications } = await import('@/cli/run-cleanup-follow-notifications.js');
 		const config = loadConfig();
@@ -294,5 +361,36 @@ describe('cleanup CLI startup', () => {
 		expect(cleanupFollowNotifications).not.toHaveBeenCalled();
 		expect(redis.disconnect).toHaveBeenCalledOnce();
 		expect(postgres.end).toHaveBeenCalledOnce();
+	});
+});
+
+describe('existing CLI commands', () => {
+	beforeEach(() => {
+		vi.resetModules();
+		vi.resetAllMocks();
+	});
+
+	test('rejects an unknown command without connecting', async () => {
+		const result = await invokeCli(['unknown-command']);
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContainEqual(['Unrecognized command: unknown-command']);
+		expect(loadConfig).not.toHaveBeenCalled();
+	});
+
+	test.each(['ping', 'reset-captcha'])('uses the existing command service for %s', async command => {
+		const service = { ping: vi.fn(), resetCaptcha: vi.fn() };
+		const get = vi.fn().mockReturnValue(service);
+		createApplicationContext.mockResolvedValue({ get });
+		const exit = vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('test exit'); });
+		try {
+			await expect(invokeCli([command])).rejects.toThrow('test exit');
+			expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+			expect(createApplicationContext).toHaveBeenCalledOnce();
+			expect(service.ping).toHaveBeenCalledTimes(command === 'ping' ? 1 : 0);
+			expect(service.resetCaptcha).toHaveBeenCalledTimes(command === 'reset-captcha' ? 1 : 0);
+			expect(cleanupFollowNotifications).not.toHaveBeenCalled();
+		} finally {
+			exit.mockRestore();
+		}
 	});
 });

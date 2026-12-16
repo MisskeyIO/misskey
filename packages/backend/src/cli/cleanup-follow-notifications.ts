@@ -147,6 +147,12 @@ interface ApplyCounts extends Counts {
 	malformedRemaining: number;
 }
 
+interface NotificationBackup {
+	readonly file: FileHandle;
+	readonly bytes: number;
+	readonly lines: number;
+}
+
 interface BackupEntry {
 	key: string;
 	id: string;
@@ -391,18 +397,16 @@ async function deleteBackedUpNotifications(
 	db: CleanupDatabase,
 	options: CleanupOptions,
 	signal: AbortSignal,
-	backup: FileHandle,
-	backupBytes: number,
+	backup: NotificationBackup,
 	scratch: DatabaseSync,
-	matched: number,
 ): Promise<{ deleted: number; changedOrMissing: number }> {
 	let deleted = 0;
 	let changedOrMissing = 0;
-	if (!matched) return { deleted, changedOrMissing };
+	if (!backup.lines) return { deleted, changedOrMissing };
 
 	const getDigest = scratch.prepare('SELECT digest FROM backup_lines WHERE line = ?');
 	// Read only the original bytes and check each line against the private snapshot before using it.
-	const input = backup.createReadStream({ start: 0, end: backupBytes - 1, autoClose: false });
+	const input = backup.file.createReadStream({ start: 0, end: backup.bytes - 1, autoClose: false });
 	let stage = 'reading the notification backup';
 	const batch: BackupEntry[] = [];
 
@@ -412,6 +416,12 @@ async function deleteBackedUpNotifications(
 		// when a slow Redis command consumes the rest of the current time budget.
 		while (index < batch.length) {
 			signal.throwIfAborted();
+			// The stream may already have buffered rows from a truncated or unlinked file.
+			stage = 'checking the notification backup before deletion';
+			const { size, nlink } = await backup.file.stat();
+			if (nlink === 0 || size < backup.bytes) {
+				throw new CleanupFollowNotificationsError('The notification backup was removed or truncated.');
+			}
 			stage = 'rechecking the target before notification deletion';
 			await confirmTarget(db, options.userId, async () => {
 				const deadline = performance.now() + deleteBatchMs;
@@ -445,14 +455,14 @@ async function deleteBackedUpNotifications(
 			batch.push(JSON.parse(line));
 			if (batch.length === deleteBatchSize) await flush();
 		}
+		if (deleted + changedOrMissing + batch.length !== backup.lines) {
+			throw new CleanupFollowNotificationsError('Could not read all backed-up notifications.');
+		}
 		await flush();
 	} catch (error) {
 		stageError(error, stage, signal);
 	} finally {
 		input.destroy();
-	}
-	if (deleted + changedOrMissing !== matched) {
-		throw new CleanupFollowNotificationsError('Could not read all backed-up notifications.');
 	}
 	return { deleted, changedOrMissing };
 }
@@ -520,7 +530,7 @@ export async function cleanupFollowNotifications(
 
 		stage = 'reading the notification backup';
 		const { deleted, changedOrMissing } = await deleteBackedUpNotifications(
-			redis, db, options, signal, backup, backupBytes, scratch, counts.matched,
+			redis, db, options, signal, { file: backup, bytes: backupBytes, lines: backupLines }, scratch,
 		);
 
 		stage = 'verifying remaining notifications in Redis';

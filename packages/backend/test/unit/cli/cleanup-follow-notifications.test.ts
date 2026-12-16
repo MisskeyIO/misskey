@@ -46,6 +46,14 @@ describe('cleanup-follow-notifications arguments', () => {
 		expect(parseCleanupFollowNotificationsArgs(dryArgs, cutoffMs)).toEqual({ userId, cutoffMs });
 	});
 
+	test.each(['', 'invalid id', 'a'.repeat(33)])('rejects an invalid target ID %j', id => {
+		expect(() => parseCleanupFollowNotificationsArgs(['--user-id', id, '--cutoff', cutoff])).toThrow('--user-id');
+	});
+
+	test('requires the cutoff even in count-only mode', () => {
+		expect(() => parseCleanupFollowNotificationsArgs(['--user-id', userId])).toThrow('--cutoff');
+	});
+
 	test('accepts midnight UTC at cutoff zero', () => {
 		expect(parseCleanupFollowNotificationsArgs(['--user-id', userId, '--cutoff', '1970-01-01T09:00:00+09:00'], 0))
 			.toEqual({ userId, cutoffMs: 0 });
@@ -109,6 +117,23 @@ describe('cleanup-follow-notifications primary check and scan', () => {
 		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).rejects.toThrow('script identifier');
 		expect(redis.scan).not.toHaveBeenCalled();
 		expect(redis.callBuffer).not.toHaveBeenCalled();
+		expect(redis.eval).not.toHaveBeenCalled();
+	});
+
+	test('validates candidates again and does not retry an ordinary scan error', async () => {
+		const { db } = primary();
+		const redis = mock<Redis>({ options: { keyPrefix: '' } });
+		const key = 'notificationTimeline:recipient';
+		vi.mocked(redis.script).mockResolvedValue('loaded-script-id');
+		vi.mocked(redis.scan).mockResolvedValue(['0', [key]]);
+		const candidates = ['null', follow('other'), JSON.stringify({ type: 'follow', notifierId: userId, createdAt: null }), follow()];
+		vi.mocked(redis.callBuffer)
+			.mockResolvedValueOnce([Buffer.alloc(0), 0, candidates.map(data => [Buffer.from(data)])])
+			.mockRejectedValueOnce(new Error('connection interrupted'));
+
+		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 1, malformed: 2 });
+		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).rejects.toThrow('scanning notification streams');
+		expect(redis.callBuffer).toHaveBeenCalledTimes(2);
 		expect(redis.eval).not.toHaveBeenCalled();
 	});
 
@@ -432,6 +457,73 @@ describe('cleanup-follow-notifications on Redis', () => {
 		expect(runner.startTransaction).toHaveBeenCalledOnce();
 		expect(runner.commitTransaction).toHaveBeenCalledOnce();
 		expect(runner.rollbackTransaction).not.toHaveBeenCalled();
+	});
+
+	test('refuses to apply if a matching entry was returned without its backup fields', async () => {
+		const { db } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		vi.spyOn(redis, 'callBuffer').mockResolvedValueOnce([Buffer.alloc(0), 0, [[Buffer.from(follow())]]]);
+
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('write all matching notifications');
+		expect(await redis.exists(exclusion)).toBe(0);
+		expect(await redis.xlen(timeline)).toBe(1);
+	});
+
+	test('does not delete a partial batch if the backup was truncated at a line boundary', async () => {
+		const { db, runner } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		await redis.xadd(timeline, boundaryId, 'data', follow());
+		vi.mocked(runner.commitTransaction).mockImplementationOnce(async () => {
+			const [first] = (await readFile(backupPath, 'utf8')).split('\n');
+			await writeFile(backupPath, first + '\n');
+		});
+
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('read all backed-up notifications');
+		expect(await redis.xlen(timeline)).toBe(2);
+	});
+
+	test.each(['truncated', 'removed'])('checks for a %s backup before deleting a complete batch', async change => {
+		const { db, runner } = primary();
+		for (let i = 0; i < 33; i++) await redis.xadd(timeline, `${cutoffMs}-${i}`, 'data', follow());
+		vi.mocked(runner.commitTransaction).mockImplementationOnce(async () => {
+			if (change === 'removed') {
+				await rm(backupPath);
+			} else {
+				const lines = (await readFile(backupPath, 'utf8')).split('\n');
+				await writeFile(backupPath, lines.slice(0, 32).join('\n') + '\n');
+			}
+		});
+
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('removed or truncated');
+		expect(runner.startTransaction).toHaveBeenCalledOnce();
+		expect(await redis.xlen(timeline)).toBe(33);
+	});
+
+	test('keeps the backup and notification if Redis cannot confirm the PV exclusion', async () => {
+		const { db, runner } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		const writes = vi.spyOn(redis, 'eval').mockResolvedValueOnce(0);
+
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('PV exclusion expiration');
+		expect(writes).toHaveBeenCalledOnce();
+		expect(runner.rollbackTransaction).toHaveBeenCalledOnce();
+		expect(await readFile(backupPath, 'utf8')).toContain(oldId);
+		expect(await redis.xlen(timeline)).toBe(1);
+	});
+
+	test('stops on an unexpected deletion result instead of treating it as success', async () => {
+		const { db, runner } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		await redis.xadd(timeline, boundaryId, 'data', follow());
+		const evalScript = redis.eval.bind(redis);
+		const writes = vi.spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<Redis['eval']>) => {
+			return args.includes(oldId) ? 2 : evalScript(...args);
+		});
+
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('Unexpected response');
+		expect(writes).toHaveBeenCalledTimes(2);
+		expect(runner.rollbackTransaction).toHaveBeenCalledOnce();
+		expect(await redis.xlen(timeline)).toBe(2);
 	});
 
 	test('rejects a backup row changed to reference a different stream', async () => {

@@ -30,7 +30,7 @@ async function setup() {
 		entities: [entity.hour, entity.day, MiBlocking, MiDriveFile, MiDriveFolder, MiMuting, MiUser],
 	});
 	await db.buildMetadatas();
-	const runner = mock<QueryRunner>();
+	const runner = mock<QueryRunner>({ broadcaster: mock<QueryRunner['broadcaster']>() });
 	runner.query.mockResolvedValue({ records: [] });
 	vi.spyOn(db, 'createQueryRunner').mockReturnValue(runner);
 
@@ -53,7 +53,7 @@ async function setup() {
 	const userEntityService = mock<ConstructorParameters<typeof UsersEndpoint>[2]>();
 	userEntityService.packMany.mockResolvedValue([]);
 	const endpoint = new UsersEndpoint(usersRepository, chart, userEntityService, queryService);
-	return { endpoint, chart, redis, runner, logger };
+	return { endpoint, chart, redis, runner, logger, userEntityService };
 }
 
 test.each([
@@ -94,6 +94,28 @@ test('binds active exclusions and Explore filters before applying pagination onc
 		new Date(now - 5 * 24 * 60 * 60 * 1000),
 		viewer.id, viewer.id, viewer.id,
 	]);
+});
+
+test('keeps an empty ascending PV ranking empty without reading Explore exclusions', async () => {
+	const { endpoint, chart, redis, runner } = await setup();
+	const ranking = vi.spyOn(chart, 'getUsersRanking').mockResolvedValue([]);
+	await expect(endpoint.exec({ sort: '-pv', limit: 2, offset: 1 }, null, null)).resolves.toEqual([]);
+	expect(ranking).toHaveBeenCalledExactlyOnceWith('hour', 'ASC', 12, null, 2, 1);
+	expect(redis.zrangebyscore).not.toHaveBeenCalled();
+	expect(runner.query.mock.calls[0][0]).toContain('1 = 0');
+});
+
+test('restores ascending PV order when the user lookup returns a different order', async () => {
+	const { endpoint, chart, redis, runner, userEntityService } = await setup();
+	vi.spyOn(chart, 'getUsersRanking').mockResolvedValue([
+		{ userId: 'user-1', count: 1 },
+		{ userId: 'user-2', count: 5 },
+	]);
+	runner.query.mockResolvedValue({ records: [{ user_id: 'user-2' }, { user_id: 'user-1' }] });
+	await endpoint.exec({ sort: '-pv', limit: 2 }, null, null);
+	const [users] = userEntityService.packMany.mock.calls[0];
+	expect(users).toMatchObject([{ id: 'user-1' }, { id: 'user-2' }]);
+	expect(redis.zrangebyscore).not.toHaveBeenCalled();
 });
 
 test('ranks without an exclusion predicate when Redis returns no active exclusions', async () => {

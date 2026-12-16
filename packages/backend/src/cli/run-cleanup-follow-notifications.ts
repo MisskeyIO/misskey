@@ -36,15 +36,21 @@ export async function runCleanupFollowNotifications(options: CleanupOptions, sig
 			statement_timeout: boundedTimeout(config.db.extra?.statement_timeout),
 			query_timeout: boundedTimeout(config.db.extra?.query_timeout),
 		});
-		// Idle connection errors can contain server details. Queries report their own failures.
-		client.on('error', () => {});
+		// Losing the database connection also loses any row lock held during apply.
+		const connectionLost = new AbortController();
+		client.on('error', () => connectionLost.abort());
+		client.on('end', () => connectionLost.abort());
 
 		const disconnected = Promise.withResolvers<void>();
 		const forceDisconnect = () => {
 			client.connection.stream.destroy();
 			disconnected.resolve();
 		};
-		using _abortDatabase = addAbortListener(signal, forceDisconnect);
+		let applying = false;
+		using _abortDatabase = addAbortListener(signal, () => {
+			// Let an in-flight Redis mutation finish before releasing its database lock.
+			if (!applying) forceDisconnect();
+		});
 
 		let redis: Redis | undefined;
 		const disconnectRedis = () => {
@@ -63,7 +69,7 @@ export async function runCleanupFollowNotifications(options: CleanupOptions, sig
 				...config.redis,
 				lazyConnect: true,
 				connectTimeout: config.redis.connectTimeout ?? timeoutMs,
-				commandTimeout: config.redis.commandTimeout ?? timeoutMs,
+				commandTimeout: boundedTimeout(config.redis.commandTimeout),
 				sentinelCommandTimeout: config.redis.sentinelCommandTimeout ?? timeoutMs,
 				retryStrategy: () => null,
 				sentinelRetryStrategy: () => null,
@@ -79,14 +85,19 @@ export async function runCleanupFollowNotifications(options: CleanupOptions, sig
 			}
 
 			stage = 'running the cleanup command';
+			applying = true;
 			summary = await cleanupFollowNotifications(notifications, {
 				createQueryRunner: () => ({
 					query: async (sql, parameters) => (await client.query(sql, parameters)).rows,
+					startTransaction: async () => { await client.query('BEGIN ISOLATION LEVEL READ COMMITTED'); },
+					commitTransaction: async () => { await client.query('COMMIT'); },
+					rollbackTransaction: async () => { await client.query('ROLLBACK'); },
 					// This command owns the single connection until its finalizer runs.
 					release: async () => {},
 				}),
-			}, options, signal);
+			}, options, AbortSignal.any([signal, connectionLost.signal]));
 		} finally {
+			applying = false;
 			// pg waits for the peer to close its socket after sending Terminate.
 			const deadline = setTimeout(forceDisconnect, timeoutMs);
 			try {

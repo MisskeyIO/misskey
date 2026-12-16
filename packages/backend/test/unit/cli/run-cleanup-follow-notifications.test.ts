@@ -130,6 +130,62 @@ describe('cleanup CLI startup', () => {
 		expect(postgres.end).toHaveBeenCalledOnce();
 	});
 
+	test('runs the lock, recheck and release on the same primary connection', async () => {
+		postgres.query.mockResolvedValue({ rows: [] });
+		cleanupFollowNotifications.mockImplementation(async (_client, database) => {
+			const runner = database.createQueryRunner('master');
+			await runner.startTransaction('READ COMMITTED');
+			await runner.query('SELECT 1', []);
+			await runner.commitTransaction();
+			await runner.startTransaction('READ COMMITTED');
+			await runner.rollbackTransaction();
+			await runner.release();
+			return summary;
+		});
+		await invokeCli(args);
+		expect(postgres.query.mock.calls).toEqual([
+			['BEGIN ISOLATION LEVEL READ COMMITTED'], ['SELECT 1', []], ['COMMIT'],
+			['BEGIN ISOLATION LEVEL READ COMMITTED'], ['ROLLBACK'],
+		]);
+		expect(newPostgres).toHaveBeenCalledOnce();
+	});
+
+	test.each(['end', 'error'])('cancels pending cleanup on PostgreSQL %s', async event => {
+		const observed: boolean[] = [];
+		cleanupFollowNotifications.mockImplementation(async (_client, _database, _options, signal: AbortSignal) => {
+			const listener = postgres.on.mock.calls.find(([name]) => name === event)?.[1];
+			observed.push(signal.aborted);
+			listener(new Error('dummy-password'));
+			observed.push(signal.aborted);
+			signal.throwIfAborted();
+			return summary;
+		});
+		await expect(invokeCli(args)).resolves.toEqual({
+			exitCode: 1,
+			stdout: [],
+			stderr: [['Follow notification cleanup failed while running the cleanup command.']],
+		});
+		expect(observed).toEqual([false, true]);
+		expect(redis.disconnect).toHaveBeenCalledOnce();
+		expect(postgres.end).toHaveBeenCalledOnce();
+	});
+
+	test('waits for a pending mutation on interruption before disconnecting the primary', async () => {
+		const { runCleanupFollowNotifications } = await import('@/cli/run-cleanup-follow-notifications.js');
+		const controller = new AbortController();
+		const reason = new Error('interrupted');
+		cleanupFollowNotifications.mockImplementation(async (_client, _database, _options, signal: AbortSignal) => {
+			controller.abort(reason);
+			expect(postgres.connection.stream.destroy).not.toHaveBeenCalled();
+			expect(postgres.end).not.toHaveBeenCalled();
+			signal.throwIfAborted();
+			return summary;
+		});
+		await expect(runCleanupFollowNotifications(options, controller.signal)).rejects.toBe(reason);
+		expect(redis.disconnect).toHaveBeenCalledOnce();
+		expect(postgres.end).toHaveBeenCalledOnce();
+	});
+
 	test('closes both connections and reports a sanitized diagnostic when Redis startup fails', async () => {
 		redis.connect.mockRejectedValue(new Error('dummy-password'));
 		expect(await invokeCli(args)).toEqual({

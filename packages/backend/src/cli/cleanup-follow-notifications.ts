@@ -19,6 +19,8 @@ const pvExclusionsKey = 'explore:pvExclusions';
 const pvExclusionMs = 12 * 60 * 60 * 1000;
 const scanCount = 256;
 const rangeCount = 128;
+const deleteBatchSize = 32;
+const deleteBatchMs = 250;
 const maxSequence = '18446744073709551615';
 
 const dataDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -126,6 +128,9 @@ interface CleanupTarget {
 interface CleanupDatabase {
 	createQueryRunner(mode: 'master'): {
 		query(sql: string, parameters: string[]): Promise<CleanupTarget[]>;
+		startTransaction(isolation: 'READ COMMITTED'): Promise<void>;
+		commitTransaction(): Promise<void>;
+		rollbackTransaction(): Promise<void>;
 		release(): Promise<void>;
 	};
 }
@@ -215,9 +220,18 @@ export function parseCleanupFollowNotificationsArgs(args: string[], now = Date.n
 	return { userId, cutoffMs };
 }
 
-async function confirmTarget(db: CleanupDatabase, userId: string): Promise<void> {
+async function confirmTarget(db: CleanupDatabase, userId: string, apply?: () => Promise<void>): Promise<void> {
 	const runner = db.createQueryRunner('master');
+	let inTransaction = false;
 	try {
+		if (apply) {
+			await runner.startTransaction('READ COMMITTED');
+			inTransaction = true;
+			// Both following foreign keys need KEY SHARE on this row. Lock it first, then
+			// check in a fresh snapshot so an insertion that we waited for is visible.
+			const locked = await runner.query('SELECT 1 FROM "user" WHERE "id" = $1 FOR UPDATE', [userId]);
+			if (locked.length !== 1) throw new CleanupFollowNotificationsError('The target must be an existing local account.');
+		}
 		const targets = await runner.query(`
 			SELECT "host", pg_catalog.pg_is_in_recovery() AS "inRecovery",
 				EXISTS (SELECT 1 FROM "following" WHERE "followerId" = $1) AS "hasFollowing",
@@ -234,6 +248,13 @@ async function confirmTarget(db: CleanupDatabase, userId: string): Promise<void>
 		if (target.hasFollowing !== false || target.hasFollowers !== false) {
 			throw new CleanupFollowNotificationsError('The target must have zero following and follower rows on the database primary.');
 		}
+		if (apply) {
+			await apply();
+			await runner.commitTransaction();
+		}
+	} catch (error) {
+		if (inTransaction) await runner.rollbackTransaction();
+		throw error;
 	} finally {
 		await runner.release();
 	}
@@ -367,6 +388,7 @@ function stageError(error: unknown, stage: string, signal: AbortSignal): never {
 
 async function deleteBackedUpNotifications(
 	redis: Redis,
+	db: CleanupDatabase,
 	options: CleanupOptions,
 	signal: AbortSignal,
 	backup: FileHandle,
@@ -382,26 +404,48 @@ async function deleteBackedUpNotifications(
 	// Read only the original bytes and check each line against the private snapshot before using it.
 	const input = backup.createReadStream({ start: 0, end: backupBytes - 1, autoClose: false });
 	let stage = 'reading the notification backup';
+	const batch: BackupEntry[] = [];
+
+	async function flush() {
+		let index = 0;
+		// Keep file I/O outside the transaction. Recheck between short batches, even
+		// when a slow Redis command consumes the rest of the current time budget.
+		while (index < batch.length) {
+			signal.throwIfAborted();
+			stage = 'rechecking the target before notification deletion';
+			await confirmTarget(db, options.userId, async () => {
+				const deadline = performance.now() + deleteBatchMs;
+				do {
+					signal.throwIfAborted();
+					stage = 'deleting a backed-up notification in Redis';
+					const { key, id, fields } = batch[index++];
+					const removed = await redis.eval(
+						deleteIfUnchanged, 1, key, id, options.userId, options.cutoffMs,
+						...fields.map(field => Buffer.from(field, 'base64')),
+					);
+					if (removed === 1) deleted++;
+					else if (removed === 0) changedOrMissing++;
+					else throw new CleanupFollowNotificationsError('Unexpected response while deleting a backed-up notification.');
+				} while (index < batch.length && performance.now() < deadline);
+				stage = 'releasing the database lock after notification deletion';
+			});
+		}
+		batch.length = 0;
+	}
+
 	try {
 		using entries = createInterface({ input, crlfDelay: Infinity });
 		for await (const line of entries) {
 			signal.throwIfAborted();
 			stage = 'reading the notification backup';
-			const index = deleted + changedOrMissing;
-			const expected = getDigest.get(index)?.digest;
+			const expected = getDigest.get(deleted + changedOrMissing + batch.length)?.digest;
 			if (!(expected instanceof Uint8Array) || !createHash('sha256').update(line).digest().equals(expected)) {
 				throw new CleanupFollowNotificationsError('The notification backup changed after it was written.');
 			}
-			const { key, id, fields }: BackupEntry = JSON.parse(line);
-			stage = 'deleting a backed-up notification in Redis';
-			const removed = await redis.eval(
-				deleteIfUnchanged, 1, key, id, options.userId, options.cutoffMs,
-				...fields.map(field => Buffer.from(field, 'base64')),
-			);
-			if (removed === 1) deleted++;
-			else if (removed === 0) changedOrMissing++;
-			else throw new CleanupFollowNotificationsError('Unexpected response while deleting a backed-up notification.');
+			batch.push(JSON.parse(line));
+			if (batch.length === deleteBatchSize) await flush();
 		}
+		await flush();
 	} catch (error) {
 		stageError(error, stage, signal);
 	} finally {
@@ -464,17 +508,19 @@ export async function cleanupFollowNotifications(
 
 		stage = 'rechecking the target on the database primary';
 		signal.throwIfAborted();
-		await confirmTarget(db, options.userId);
-		signal.throwIfAborted();
-		stage = 'setting the PV exclusion in Redis';
-		const now = Date.now();
-		if (await redis.eval(excludeFromPv, 1, pvExclusionsKey, options.userId, now, now + pvExclusionMs) !== 1) {
-			throw new CleanupFollowNotificationsError('Could not set the PV exclusion expiration.');
-		}
+		await confirmTarget(db, options.userId, async () => {
+			signal.throwIfAborted();
+			stage = 'setting the PV exclusion in Redis';
+			const now = Date.now();
+			if (await redis.eval(excludeFromPv, 1, pvExclusionsKey, options.userId, now, now + pvExclusionMs) !== 1) {
+				throw new CleanupFollowNotificationsError('Could not set the PV exclusion expiration.');
+			}
+			stage = 'releasing the database lock after PV exclusion';
+		});
 
 		stage = 'reading the notification backup';
 		const { deleted, changedOrMissing } = await deleteBackedUpNotifications(
-			redis, options, signal, backup, backupBytes, scratch, counts.matched,
+			redis, db, options, signal, backup, backupBytes, scratch, counts.matched,
 		);
 
 		stage = 'verifying remaining notifications in Redis';
@@ -483,6 +529,9 @@ export async function cleanupFollowNotifications(
 		if (summary.remaining !== 0) {
 			throw new CleanupFollowNotificationsError('Matching notifications remain after apply.', summary);
 		}
+		stage = 'verifying the final follow counts';
+		signal.throwIfAborted();
+		await confirmTarget(db, options.userId);
 		return summary;
 	} catch (error) {
 		return stageError(error, stage, signal);

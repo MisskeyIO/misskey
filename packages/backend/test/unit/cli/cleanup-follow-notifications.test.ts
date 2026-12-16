@@ -221,7 +221,11 @@ describe('cleanup-follow-notifications on Redis', () => {
 			await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).resolves.toEqual({
 				matched: 3, malformed: 4, deleted: 3, changedOrMissing: 0, remaining: 0, malformedRemaining: 4,
 			});
-			expect(runner.query).toHaveBeenCalledTimes(3);
+			const statements = vi.mocked(runner.query).mock.calls.map(([sql]) => sql);
+			const locks = statements.filter(sql => sql.includes('FOR UPDATE')).length;
+			expect(locks).toBeGreaterThanOrEqual(2);
+			expect(statements.filter(sql => sql.includes('pg_is_in_recovery'))).toHaveLength(locks + 3);
+			expect(runner.commitTransaction).toHaveBeenCalledTimes(locks);
 			expect((await stat(backupPath)).mode & 0o777).toBe(0o600);
 			const backup = (await readFile(backupPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
 			expect(backup).toHaveLength(3);
@@ -378,7 +382,7 @@ describe('cleanup-follow-notifications on Redis', () => {
 		{ change: { inRecovery: true }, error: 'database primary' },
 	])('rechecks the primary after backing up and before any Redis mutation ($error)', async ({ change, error }) => {
 		const { db, runner } = primary();
-		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockResolvedValueOnce([{ ...eligible, ...change }]);
+		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockResolvedValueOnce([{ id: userId }]).mockResolvedValueOnce([{ ...eligible, ...change }]);
 		await redis.xadd(timeline, oldId, 'data', follow());
 		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow(error);
 		expect(await readFile(backupPath, 'utf8')).toContain(oldId);
@@ -386,11 +390,55 @@ describe('cleanup-follow-notifications on Redis', () => {
 		expect(await redis.exists(exclusion)).toBe(0);
 	});
 
+	test('refuses a missing user at lock acquisition and releases the transaction without writing', async () => {
+		const { db, runner } = primary();
+		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockResolvedValueOnce([]);
+		await redis.xadd(timeline, oldId, 'data', follow());
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('existing local account');
+		expect(runner.startTransaction).toHaveBeenCalledExactlyOnceWith('READ COMMITTED');
+		expect(runner.rollbackTransaction).toHaveBeenCalledOnce();
+		expect(runner.commitTransaction).not.toHaveBeenCalled();
+		expect(await redis.exists(exclusion)).toBe(0);
+		expect(await redis.xlen(timeline)).toBe(1);
+	});
+
+	test('stops after a follow is committed between deletion batches and retains the full backup', async () => {
+		const { db, runner } = primary();
+		const entries = 65;
+		for (let i = 0; i < entries; i++) {
+			await redis.xadd(timeline, `${cutoffMs}-${i}`, 'data', follow());
+		}
+		let commits = 0;
+		vi.mocked(runner.commitTransaction).mockImplementation(async () => {
+			// First release is the PV exclusion, second release is the first deletion batch.
+			if (++commits === 2) vi.mocked(runner.query).mockResolvedValue([{ ...eligible, hasFollowing: true }]);
+		});
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('zero following');
+		expect(await redis.zscore(exclusion, userId)).not.toBeNull();
+		const remaining = await redis.xlen(timeline);
+		expect(remaining).toBeGreaterThanOrEqual(entries - 32);
+		expect(remaining).toBeLessThan(entries);
+		expect((await readFile(backupPath, 'utf8')).trim().split('\n')).toHaveLength(entries);
+		expect(runner.rollbackTransaction).toHaveBeenCalledOnce();
+		expect(runner.release).toHaveBeenCalledTimes(4);
+	});
+
+	test('reports a follow that arrived while verifying the final state', async () => {
+		const { db, runner } = primary();
+		vi.mocked(runner.commitTransaction).mockImplementationOnce(async () => {
+			vi.mocked(runner.query).mockResolvedValue([{ ...eligible, hasFollowers: true }]);
+		});
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('zero following');
+		expect(runner.startTransaction).toHaveBeenCalledOnce();
+		expect(runner.commitTransaction).toHaveBeenCalledOnce();
+		expect(runner.rollbackTransaction).not.toHaveBeenCalled();
+	});
+
 	test('rejects a backup row changed to reference a different stream', async () => {
 		const { db, runner } = primary();
 		const otherTimeline = 'notificationTimeline:other-recipient';
 		await redis.xadd(timeline, oldId, 'data', follow());
-		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockImplementationOnce(async () => {
+		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockResolvedValueOnce([{ id: userId }]).mockImplementationOnce(async () => {
 			await redis.xadd(otherTimeline, oldId, 'data', follow());
 			const original = await readFile(backupPath, 'utf8');
 			await writeFile(backupPath, original.replace(timeline, otherTimeline));
@@ -408,7 +456,7 @@ describe('cleanup-follow-notifications on Redis', () => {
 		const data = follow();
 		await redis.xadd(timeline, oldId, 'data', data);
 		const evalSpy = vi.spyOn(redis, 'eval');
-		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockImplementationOnce(async () => {
+		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockResolvedValueOnce([{ id: userId }]).mockImplementationOnce(async () => {
 			await redis.xadd(otherTimeline, nextId, 'data', data);
 			await appendFile(backupPath, JSON.stringify({
 				key: otherTimeline, id: nextId, fields: ['data', data].map(field => Buffer.from(field).toString('base64')),
@@ -427,7 +475,7 @@ describe('cleanup-follow-notifications on Redis', () => {
 		const replacement = JSON.stringify({ type: 'follow', notifierId: userId, id: 'replacement' });
 		await redis.xadd(timeline, oldId, 'data', follow());
 		await redis.xadd(timeline, otherOldId, 'data', follow());
-		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockImplementationOnce(async () => {
+		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockResolvedValueOnce([{ id: userId }]).mockImplementationOnce(async () => {
 			await redis.del(timeline);
 			await redis.xadd(timeline, oldId, 'data', follow('testuser02'));
 			await redis.xadd(timeline, otherOldId, 'data', replacement);

@@ -65,6 +65,7 @@ export class ApImageService {
 
 		this.logger.info(`Creating the Image: ${image.url}`);
 
+<<<<<<< HEAD
 		// Cache if remote file cache is on AND either
 		// 1. remote sensitive file is also on
 		// 2. or the image is not sensitive
@@ -75,13 +76,19 @@ export class ApImageService {
 		const remoteBlurhash = !shouldBeCached && typeof blurhash === 'string' && blurhash.length <= 128
 			&& !/^[}~]/.test(blurhash) && !/[^0-9A-Za-z#$%*+,.:;=?@[\]^_{|}~-]/.test(blurhash)
 			&& isBlurhashValid(blurhash).result ? blurhash : undefined;
+=======
+>>>>>>> host
 		const file = await this.driveService.uploadFromUrl({
 			url: image.url,
 			user: actor,
 			uri: image.url,
 			sensitive: image.sensitive,
+<<<<<<< HEAD
 			isLink: !shouldBeCached,
 			remoteBlurhash,
+=======
+			isLink: true,
+>>>>>>> host
 			comment: truncate(image.name ?? undefined, DB_MAX_IMAGE_COMMENT_LENGTH),
 		});
 		if (!file.isLink || file.url === image.url) return file;

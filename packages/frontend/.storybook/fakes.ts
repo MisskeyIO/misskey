@@ -294,6 +294,7 @@ export function userDetailed(id = 'someuserid', username = 'miskist', host: enti
 			canCreateContent: false,
 			canCreateChannel: false,
 			canDeleteContent: false,
+			canFollow: false,
 			canHideAds: false,
 			canImportAntennas: false,
 			canImportBlocking: false,

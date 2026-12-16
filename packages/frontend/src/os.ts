@@ -594,20 +594,44 @@ export function success(): Promise<void> {
 	});
 }
 
+// 閉じるトランジション(最大 200ms)の afterLeave が来なかった場合に後始末を強制するまでの猶予
+const WAITING_CLOSE_FALLBACK_MS = 500;
+// 同時に表示中の waiting() の数。すべて閉じるまで body の inert を維持する
+let activeWaitingCount = 0;
+
 export function waiting(options: { text?: string } = {}) {
+	activeWaitingCount++;
 	window.document.body.setAttribute('inert', 'true');
 
 	const showing = ref(true);
 	const isSuccess = ref(false);
+	let closing = false;
+	let released = false;
+	let fallbackTimer: number | null = null;
+
+	function release() {
+		if (released) return;
+		released = true;
+		if (fallbackTimer != null) window.clearTimeout(fallbackTimer);
+		activeWaitingCount--;
+		if (activeWaitingCount === 0) window.document.body.removeAttribute('inert');
+		dispose();
+	}
+
+	function close() {
+		if (closing) return;
+		closing = true;
+		showing.value = false;
+		fallbackTimer = window.setTimeout(release, WAITING_CLOSE_FALLBACK_MS);
+	}
 
 	function done(doneOptions: { success?: boolean } = {}) {
+		if (closing) return;
 		if (doneOptions.success) {
 			isSuccess.value = true;
-			window.setTimeout(() => {
-				showing.value = false;
-			}, 1000);
+			window.setTimeout(close, 1000);
 		} else {
-			showing.value = false;
+			close();
 		}
 	}
 
@@ -617,10 +641,7 @@ export function waiting(options: { text?: string } = {}) {
 		showing: showing,
 		text: options.text,
 	}, {
-		closed: () => {
-			window.document.body.removeAttribute('inert');
-			dispose();
-		},
+		closed: release,
 	});
 
 	return done;
@@ -700,17 +721,12 @@ export async function cropImageFile<F extends File | Blob>(imageFile: F, options
 	});
 }
 
-type AwaitType<T> =
-	T extends Promise<infer U> ? U :
-		T extends (...args: any[]) => Promise<infer V> ? V :
-			T;
-let openingEmojiPicker: AwaitType<ReturnType<typeof popup>> | null = null;
+let openingEmojiPicker = false;
 let activeTextarea: HTMLTextAreaElement | HTMLInputElement | null = null;
 
 export async function openEmojiPicker(src: HTMLElement, opts: ComponentProps<typeof MkEmojiPickerWindow>, initialTextarea: typeof activeTextarea) {
-	if (openingEmojiPicker) return;
-
 	activeTextarea = initialTextarea;
+	if (openingEmojiPicker) return;
 
 	const pinnedEmojis = computed(() => {
 		const palettes = prefer.r.emojiPalettes.value;
@@ -723,50 +739,30 @@ export async function openEmojiPicker(src: HTMLElement, opts: ComponentProps<typ
 		return palette?.emojis ?? [];
 	});
 
-	for (const textarea of Array.from(
-		window.document.querySelectorAll('textarea, input'),
-	)) {
-		textarea.addEventListener('focus', () => {
-			activeTextarea = textarea as HTMLTextAreaElement | HTMLInputElement;
-		});
-	}
-
-	const observer = new MutationObserver(records => {
-		for (const record of records) {
-			for (const node of Array.from(record.addedNodes).filter(n => n instanceof HTMLElement) as HTMLElement[]) {
-				for (const textarea of Array.from(
-					node.querySelectorAll('textarea, input'),
-				).filter(el => (el as HTMLTextAreaElement | HTMLInputElement).dataset.preventEmojiInsert == null)) {
-					if (window.document.activeElement === textarea) activeTextarea = textarea as HTMLTextAreaElement | HTMLInputElement;
-					textarea.addEventListener('focus', () => {
-						activeTextarea = textarea as HTMLTextAreaElement | HTMLInputElement;
-					});
-				}
-			}
+	const onFocus = (event: FocusEvent) => {
+		const target = event.target;
+		if ((target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) && target.dataset.preventEmojiInsert == null) {
+			activeTextarea = target;
 		}
-	});
+	};
+	window.document.addEventListener('focus', onFocus, true);
 
-	observer.observe(window.document.body, {
-		childList: true,
-		subtree: true,
-		attributes: false,
-		characterData: false,
-	});
-
-	openingEmojiPicker = popup(MkEmojiPickerWindow, {
+	const { dispose } = popup(MkEmojiPickerWindow, {
 		src,
 		pinnedEmojis,
 		...opts,
 	}, {
 		chosen: emoji => {
-			if (activeTextarea) insertTextAtCursor(activeTextarea, emoji);
+			if (activeTextarea?.isConnected) insertTextAtCursor(activeTextarea, emoji);
 		},
 		closed: () => {
-			openingEmojiPicker!.dispose();
-			openingEmojiPicker = null;
-			observer.disconnect();
+			dispose();
+			openingEmojiPicker = false;
+			activeTextarea = null;
+			window.document.removeEventListener('focus', onFocus, true);
 		},
 	});
+	openingEmojiPicker = true;
 }
 
 export function popupMenu(items: (MenuItem | null)[], anchorElement?: HTMLElement | EventTarget | null, options?: {

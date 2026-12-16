@@ -6,6 +6,7 @@
 import { Inject, Injectable, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import * as Redis from 'ioredis';
 import { ModuleRef } from '@nestjs/core';
+import { getRedisPubSubMessages, type RedisPubSubMessage } from '@/misc/redis-pubsub.js';
 import type { UserListMembershipsRepository } from '@/models/_.js';
 import type { MiUser } from '@/models/User.js';
 import type { MiUserList } from '@/models/UserList.js';
@@ -57,7 +58,7 @@ export class UserListService implements OnApplicationShutdown, OnModuleInit {
 			fromRedisConverter: (value) => new Set(JSON.parse(value)),
 		});
 
-		this.redisForSub.on('message', this.onMessage);
+		getRedisPubSubMessages(this.redisForSub).on('message', this.onMessage);
 	}
 
 	async onModuleInit() {
@@ -65,9 +66,7 @@ export class UserListService implements OnApplicationShutdown, OnModuleInit {
 	}
 
 	@bindThis
-	private async onMessage(_: string, data: string): Promise<void> {
-		const obj = JSON.parse(data);
-
+	private async onMessage(obj: RedisPubSubMessage): Promise<void> {
 		if (obj.channel === 'internal') {
 			const { type, body } = obj.message as GlobalEvents['internal']['payload'];
 			switch (type) {
@@ -150,12 +149,12 @@ export class UserListService implements OnApplicationShutdown, OnModuleInit {
 
 	@bindThis
 	public dispose(): void {
-		this.redisForSub.off('message', this.onMessage);
+		getRedisPubSubMessages(this.redisForSub).off('message', this.onMessage);
 		this.membersCache.dispose();
 	}
 
 	@bindThis
-	public onApplicationShutdown(signal?: string | undefined): void {
+	public onApplicationShutdown(_signal?: string | undefined): void {
 		this.dispose();
 	}
 }

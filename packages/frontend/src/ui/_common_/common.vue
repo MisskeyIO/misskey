@@ -4,6 +4,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 -->
 
 <template>
+<div :class="$style.iosPwaTopBlurFix" aria-hidden="true"></div>
+
 <Transition
 	:enterActiveClass="prefer.s.animation ? $style.transition_menuDrawerBg_enterActive : ''"
 	:leaveActiveClass="prefer.s.animation ? $style.transition_menuDrawerBg_leaveActive : ''"
@@ -15,7 +17,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 		:class="$style.menuDrawerBg"
 		class="_modalBg"
 		@click="drawerMenuShowing = false"
-		@touchstart.passive="drawerMenuShowing = false"
 	></div>
 </Transition>
 
@@ -41,7 +42,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 		:class="$style.widgetsDrawerBg"
 		class="_modalBg"
 		@click="widgetsShowing = false"
-		@touchstart.passive="widgetsShowing = false"
 	></div>
 </Transition>
 
@@ -239,6 +239,9 @@ if ($i) {
 	left: 0;
 	z-index: 1001;
 	height: 100dvh;
+	box-sizing: border-box;
+	padding-top: var(--MI-safeAreaTop);
+	background: var(--MI_THEME-navBg);
 }
 
 .widgetsDrawerBg {
@@ -252,7 +255,7 @@ if ($i) {
 	z-index: 1001;
 	width: 310px;
 	height: 100dvh;
-	padding: var(--MI-margin) var(--MI-margin) calc(var(--MI-margin) + env(safe-area-inset-bottom, 0px)) !important;
+	padding: calc(var(--MI-margin) + var(--MI-safeAreaTop)) var(--MI-margin) calc(var(--MI-margin) + env(safe-area-inset-bottom, 0px)) !important;
 	box-sizing: border-box;
 	overflow: auto;
 	overscroll-behavior: contain;
@@ -279,12 +282,12 @@ if ($i) {
 	display: flex;
 
 	&.notificationsPosition_leftTop {
-		top: var(--MI-margin);
+		top: calc(var(--MI-margin) + var(--MI-safeAreaTop));
 		left: 0;
 	}
 
 	&.notificationsPosition_rightTop {
-		top: var(--MI-margin);
+		top: calc(var(--MI-margin) + var(--MI-safeAreaTop));
 		right: 0;
 	}
 
@@ -359,6 +362,33 @@ if ($i) {
 .notification {
 	container-type: inline-size;
 }
+
+/*
+ * iOS 26+ のスタンドアロン PWA では、画面最上端に高さ 11px 以上で背景色を持つ固定要素が無いと
+ * WebKit が上端にプログレッシブブラーを被せるため、それを抑止するためのダミー要素。
+ * background-clip: text かつ中身が空なので実際には何も描画されない。
+ */
+.iosPwaTopBlurFix {
+	display: none;
+}
+
+@media (display-mode: standalone) {
+	@supports (-webkit-touch-callout: none) {
+		.iosPwaTopBlurFix {
+			display: block;
+			position: fixed;
+			top: 0;
+			left: 0;
+			right: 0;
+			height: 11px;
+			z-index: 2147483647;
+			pointer-events: none;
+			background-color: var(--MI_THEME-htmlThemeColor, var(--MI_THEME-bg));
+			-webkit-background-clip: text;
+			background-clip: text;
+		}
+	}
+}
 </style>
 
 <style lang="scss">
@@ -381,7 +411,7 @@ if ($i) {
 	display: block;
 	position: fixed;
 	z-index: 4000000;
-	top: 15px;
+	top: calc(15px + var(--MI-safeAreaTop));
 	right: 15px;
 	pointer-events: none;
 

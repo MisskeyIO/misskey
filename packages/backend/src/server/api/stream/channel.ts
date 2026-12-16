@@ -13,6 +13,7 @@ import type { Awaitable } from '@/types.js';
 import type { Packed } from '@/misc/json-schema.js';
 import type { JsonObject, JsonValue } from '@/misc/json-value.js';
 import type Connection from './Connection.js';
+import type { Type } from '@nestjs/common';
 
 /**
  * Stream channel
@@ -113,7 +114,7 @@ export default abstract class Channel {
 	 */
 	protected isNoteMutedOrBlocked(note: Packed<'Note'>): boolean {
 		// 流れてきたNoteがインスタンスミュートしたインスタンスが関わる
-		if (isInstanceMuted(note, new Set<string>(this.userProfile?.mutedInstances ?? []))) return true;
+		if (isInstanceMuted(note, this.userMutedInstances)) return true;
 
 		// 流れてきたNoteがミュートしているユーザーが関わる
 		if (isUserRelated(note, this.userIdsWhoMeMuting)) return true;
@@ -143,17 +144,20 @@ export default abstract class Channel {
 		this.dimension = request.dimension ?? null;
 	}
 
+	// The object overload forwards an unchanged event from the shared stream.
 	public send(payload: { type: string, body: JsonValue }): void;
 	public send(type: string, payload: JsonValue): void;
 	@bindThis
 	public send(typeOrPayload: { type: string, body: JsonValue } | string, payload?: JsonValue) {
-		const type = payload === undefined ? (typeOrPayload as { type: string, body: JsonValue }).type : (typeOrPayload as string);
-		const body = payload === undefined ? (typeOrPayload as { type: string, body: JsonValue }).body : payload;
+		if (typeof typeOrPayload !== 'string') {
+			this.connection.sendSharedChannelMessage(this.id, typeOrPayload.type, typeOrPayload.body);
+			return;
+		}
 
 		this.connection.sendMessageToWs('channel', {
 			id: this.id,
-			type: type,
-			body: body,
+			type: typeOrPayload,
+			body: payload,
 		});
 	}
 
@@ -177,8 +181,7 @@ export interface ChannelRequest {
 	dimension?: number | null,
 }
 
-export interface ChannelConstructor<T extends boolean> {
-	new(...args: any[]): Channel;
+export interface ChannelConstructor<T extends boolean> extends Type<Channel> {
 	shouldShare: boolean;
 	requireCredential: T;
 	kind: T extends true ? string : string | null | undefined;

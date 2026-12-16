@@ -21,6 +21,8 @@ import type { KVs } from '../core.js';
  */
 @Injectable()
 export default class PerUserPvChart extends Chart<typeof schema> { // eslint-disable-line import/no-default-export
+	private pendingExclusions?: Promise<string[] | null>;
+
 	constructor(
 		@Inject(DI.db)
 		private db: DataSource,
@@ -59,28 +61,56 @@ export default class PerUserPvChart extends Chart<typeof schema> { // eslint-dis
 
 	@bindThis
 	public async getUsersRanking(span: 'hour' | 'day', order: 'ASC' | 'DESC', amount: number, cursor: Date | null, limit = 0, offset = 0): Promise<{ userId: string; count: number; }[]> {
-		const [y, m, d, h, _m, _s, _ms] = cursor ? Chart.parseDate(subtractTime(addTime(cursor, 1, span), 1)) : Chart.getCurrentDate();
-		const [y2, m2, d2, h2] = cursor ? Chart.parseDate(addTime(cursor, 1, span)) : [] as never;
-
-		const lt = dateUTC([y, m, d, h, _m, _s, _ms]);
-
-		const gt =
-			span === 'day' ? subtractTime(cursor ? dateUTC([y2, m2, d2, 0]) : dateUTC([y, m, d, 0]), amount - 1, 'day') :
-			span === 'hour' ? subtractTime(cursor ? dateUTC([y2, m2, d2, h2]) : dateUTC([y, m, d, h]), amount - 1, 'hour') :
-				new Error('not happen') as never;
-
-		const repository =
-			span === 'hour' ? this.repositoryForHour :
-			span === 'day' ? this.repositoryForDay :
-				new Error('not happen') as never;
-
-		return await repository.createQueryBuilder()
-			.select('"group" as "userId", sum("___upv_user" + "___upv_visitor") as "count"')
-			.where('date BETWEEN :gt AND :lt', { gt: Chart.dateToTimestamp(gt), lt: Chart.dateToTimestamp(lt) })
-			.groupBy('"userId"')
+		return await this.createUsersRankingQuery(span, amount, cursor)
 			.orderBy('"count"', order)
 			.offset(offset)
 			.limit(limit)
 			.getRawMany<{ userId: string, count: number }>();
+	}
+
+	// Keep a single in-flight read even after the deadline. A stalled Redis socket
+	// must not accumulate a new pending command for each Explore request.
+	private readExclusions(): Promise<string[] | null> {
+		if (this.pendingExclusions) return this.pendingExclusions;
+
+		const timeout = Promise.withResolvers<null>();
+		const deadline = setTimeout(() => timeout.resolve(null), 1000);
+		const read = this.redisClient.zrangebyscore('explore:pvExclusions', `(${Date.now()}`, '+inf')
+			.catch(() => null)
+			.finally(() => {
+				this.pendingExclusions = undefined;
+			});
+		this.pendingExclusions = Promise.race([read, timeout.promise]).then(ids => {
+			clearTimeout(deadline);
+			if (ids === null) this.chartLoggerService.logger.warn('Unable to verify Explore PV exclusions. Hiding popular users for this request.');
+			return ids;
+		});
+		return this.pendingExclusions;
+	}
+
+	@bindThis
+	public async getExploreRankingQuery() {
+		const query = this.createUsersRankingQuery('hour', 12, null);
+		const excludedUserIds = await this.readExclusions();
+		if (excludedUserIds === null) return query.andWhere('1 = 0');
+		if (excludedUserIds.length > 0) {
+			query.andWhere('"group" <> ALL(CAST(:excludedUserIds AS varchar[]))', { excludedUserIds });
+		}
+		return query;
+	}
+
+	private createUsersRankingQuery(span: 'hour' | 'day', amount: number, cursor: Date | null) {
+		const next = cursor ? addTime(cursor, 1, span) : null;
+		const end = next ? Chart.parseDate(subtractTime(next, 1)) : Chart.getCurrentDate();
+		const [year, month, day, hour] = next ? Chart.parseDate(next) : end;
+		const lt = dateUTC(end);
+		const gt = subtractTime(dateUTC([year, month, day, span === 'day' ? 0 : hour]), amount - 1, span);
+
+		const repository = span === 'hour' ? this.repositoryForHour : this.repositoryForDay;
+
+		return repository.createQueryBuilder()
+			.select('"group" as "userId", sum("___upv_user" + "___upv_visitor") as "count"')
+			.where('date BETWEEN :gt AND :lt', { gt: Chart.dateToTimestamp(gt), lt: Chart.dateToTimestamp(lt) })
+			.groupBy('"userId"');
 	}
 }

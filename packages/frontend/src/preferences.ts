@@ -85,15 +85,15 @@ const io: StorageProvider = {
 
 	cloudGetBulk: async (ctx) => {
 		// TODO: 値の取得を1つのリクエストで済ませたい(バックエンド側でAPIの新設が必要)
-		const fetchings = ctx.needs.map(need => io.cloudGet(need).then(res => [need.key, res] as const));
-		const cloudDatas = await Promise.all(fetchings);
-
 		const res = {} as Partial<Record<string, any>>;
-		for (const cloudData of cloudDatas) {
-			if (cloudData[1] != null) {
-				res[cloudData[0]] = cloudData[1].value;
+		await Promise.all(ctx.needs.map(async need => {
+			try {
+				const cloudData = await io.cloudGet(need);
+				if (cloudData != null) res[need.key] = cloudData.value;
+			} catch {
+				console.warn('Failed to fetch synced preference:', need.key);
 			}
-		}
+		}));
 
 		return res;
 	},

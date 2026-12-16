@@ -1233,6 +1233,9 @@ export { CloseEvent_2 as CloseEvent }
 export type DateString = string;
 
 // @public (undocumented)
+export const DEFAULT_PROBE_TIMEOUT_MS = 5000;
+
+// @public (undocumented)
 export type DriveFile = components['schemas']['DriveFile'];
 
 // @public (undocumented)
@@ -2760,6 +2763,10 @@ export interface IStream extends EventEmitter<StreamEvents> {
     heartbeat(): void;
     // (undocumented)
     ping(): void;
+    // (undocumented)
+    probe(timeoutMs?: number): Promise<boolean>;
+    // (undocumented)
+    reconnect(): void;
     // Warning: (ae-forgotten-export) The symbol "SharedConnection" needs to be exported by the entry point index.d.ts
     //
     // (undocumented)
@@ -3787,7 +3794,7 @@ export type RoleLite = components['schemas']['RoleLite'];
 export type RolePolicies = components['schemas']['RolePolicies'];
 
 // @public (undocumented)
-export const rolePolicies: readonly ['gtlAvailable', 'ltlAvailable', 'canPublicNote', 'canScheduleNote', 'scheduleNoteLimit', 'scheduleNoteMaxDays', 'canInitiateConversation', 'canCreateContent', 'canUpdateContent', 'canDeleteContent', 'canPurgeAccount', 'canUpdateAvatar', 'canUpdateBanner', 'mentionLimit', 'canInvite', 'inviteLimit', 'inviteLimitCycle', 'inviteExpirationTime', 'canManageCustomEmojis', 'canManageAvatarDecorations', 'canSearchNotes', 'canSearchUsers', 'canUseTranslator', 'canUseDriveFileInSoundSettings', 'canUseReaction', 'canHideAds', 'canCreateChannel', 'driveCapacityMb', 'maxFileSizeMb', 'alwaysMarkNsfw', 'canUpdateBioMedia', 'skipNsfwDetection', 'pinLimit', 'antennaLimit', 'antennaNotesLimit', 'wordMuteLimit', 'webhookLimit', 'clipLimit', 'noteEachClipsLimit', 'userListLimit', 'userEachUserListsLimit', 'rateLimitFactor', 'avatarDecorationLimit', 'canImportAntennas', 'canImportBlocking', 'canImportFollowing', 'canImportMuting', 'canImportUserLists', 'mutualLinkSectionLimit', 'mutualLinkLimit', 'chatAvailability', 'uploadableFileTypes', 'noteDraftLimit', 'watermarkAvailable'];
+export const rolePolicies: readonly ['gtlAvailable', 'ltlAvailable', 'canPublicNote', 'canScheduleNote', 'scheduleNoteLimit', 'scheduleNoteMaxDays', 'canInitiateConversation', 'canCreateContent', 'canUpdateContent', 'canDeleteContent', 'canFollow', 'canPurgeAccount', 'canUpdateAvatar', 'canUpdateBanner', 'mentionLimit', 'canInvite', 'inviteLimit', 'inviteLimitCycle', 'inviteExpirationTime', 'canManageCustomEmojis', 'canManageAvatarDecorations', 'canSearchNotes', 'canSearchUsers', 'canUseTranslator', 'canUseDriveFileInSoundSettings', 'canUseReaction', 'canHideAds', 'canCreateChannel', 'driveCapacityMb', 'maxFileSizeMb', 'alwaysMarkNsfw', 'canUpdateBioMedia', 'skipNsfwDetection', 'pinLimit', 'antennaLimit', 'antennaNotesLimit', 'wordMuteLimit', 'webhookLimit', 'clipLimit', 'noteEachClipsLimit', 'userListLimit', 'userEachUserListsLimit', 'rateLimitFactor', 'avatarDecorationLimit', 'canImportAntennas', 'canImportBlocking', 'canImportFollowing', 'canImportMuting', 'canImportUserLists', 'mutualLinkSectionLimit', 'mutualLinkLimit', 'chatAvailability', 'uploadableFileTypes', 'noteDraftLimit', 'watermarkAvailable'];
 
 // @public (undocumented)
 export type RolesListResponse = operations['roles___list']['responses']['200']['content']['application/json'];
@@ -3931,6 +3938,10 @@ export class Stream extends EventEmitter<StreamEvents> implements IStream {
     heartbeat(): void;
     // (undocumented)
     ping(): void;
+    // (undocumented)
+    probe(timeoutMs?: number): Promise<boolean>;
+    // (undocumented)
+    reconnect(): void;
     // (undocumented)
     removeSharedConnection(connection: SharedConnection): void;
     // (undocumented)

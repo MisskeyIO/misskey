@@ -8,8 +8,9 @@
  * https://en.wikipedia.org/wiki/Identicon
  */
 
-import { createCanvas } from '@napi-rs/canvas';
 import gen from 'random-seed';
+
+let canvasModule: Promise<typeof import('@napi-rs/canvas')> | undefined;
 
 const size = 128; // px
 const n = 5; // resolution
@@ -45,6 +46,10 @@ const sideN = Math.floor(n / 2);
  * Generate buffer of an identicon by seed
  */
 export async function genIdenticon(seed: string): Promise<Buffer> {
+	const { createCanvas } = await (canvasModule ??= import('@napi-rs/canvas').catch((error: unknown) => {
+		canvasModule = undefined;
+		throw error;
+	}));
 	const rand = gen.create(seed);
 	const canvas = createCanvas(size, size);
 	const ctx = canvas.getContext('2d');

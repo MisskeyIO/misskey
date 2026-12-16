@@ -49,9 +49,12 @@ import { setDragData } from '@/drag-and-drop.js';
 
 const props = withDefaults(defineProps<{
 	file: Misskey.entities.DriveFile;
-	folder: Misskey.entities.DriveFolder | null;
+	moveSelectedFiles?: () => Promise<void>;
+	renameSelectedFiles?: () => Promise<void>;
 	isSelected?: boolean;
 }>(), {
+	moveSelectedFiles: undefined,
+	renameSelectedFiles: undefined,
 	isSelected: false,
 });
 
@@ -65,7 +68,8 @@ const isDragging = ref(false);
 const title = computed(() => `${props.file.name}\n${props.file.type} ${bytes(props.file.size)}`);
 
 function onContextmenu(ev: PointerEvent) {
-	os.contextMenu(getDriveFileMenu(props.file, props.folder), ev);
+	const bulkActions = props.isSelected ? { move: props.moveSelectedFiles, rename: props.renameSelectedFiles } : undefined;
+	void os.contextMenu(getDriveFileMenu(props.file, bulkActions), ev);
 }
 
 function onDragstart(ev: DragEvent) {

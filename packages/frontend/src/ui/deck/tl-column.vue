@@ -8,7 +8,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 	<template #header>
 		<i v-if="column.tl != null" :class="basicTimelineIconClass(column.tl)"></i>
 		<span style="margin-left: 8px;">{{ column.name || (column.tl ? i18n.ts._timelines[column.tl] : null) || i18n.ts._deck._columns.tl }}</span>
-		<span v-if="column.tl != null && hasDimension(column.tl) && dimension > 0" :class="$style.dimensionBadge"><i class="ti ti-cube"></i>{{ dimension }}</span>
+		<span v-if="column.tl != null && isDimensionEnabled && hasDimension(column.tl) && dimension > 0" :class="$style.dimensionBadge"><i class="ti ti-cube"></i>{{ dimension }}</span>
 	</template>
 
 	<div v-if="!isAvailableBasicTimeline(column.tl)" :class="$style.disabled">
@@ -46,7 +46,7 @@ import * as os from '@/os.js';
 import { i18n } from '@/i18n.js';
 import { hasWithReplies, hasDimension, isAvailableBasicTimeline, basicTimelineIconClass } from '@/timelines.js';
 import { soundSettingsButton } from '@/ui/deck/tl-note-notification.js';
-import { selectDimension } from '@/utility/dimension.js';
+import { isDimensionEnabled, selectDimension } from '@/utility/dimension.js';
 import { claimAchievement } from '@/utility/achievements.js';
 import { prefer } from '@/preferences.js';
 
@@ -148,7 +148,7 @@ const menu = computed<MenuItem[]>(() => {
 		action: setType,
 	}];
 
-	if (hasDimension(props.column.tl)) {
+	if (isDimensionEnabled.value && hasDimension(props.column.tl)) {
 		menuItems.push({
 			icon: 'ti ti-cube',
 			text: i18n.tsx.dimensionWithNumber({ dimension: dimension.value }),

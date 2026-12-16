@@ -34,7 +34,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 		</div>
 	</template>
 	<div :class="$style.indicators">
-		<div v-if="['image/gif', 'image/apng'].includes(image.type)" :class="$style.indicator">GIF</div>
+		<div v-if="animatedBadgeLabel != null" :class="$style.indicator">{{ animatedBadgeLabel }}</div>
 		<div v-if="image.comment" :class="$style.indicator">ALT</div>
 		<div v-if="image.isSensitive" :class="$style.indicator" style="color: var(--MI_THEME-warn);" :title="i18n.ts.sensitive"><i class="ti ti-eye-exclamation"></i></div>
 	</div>
@@ -58,6 +58,15 @@ const props = withDefaults(defineProps<{
 });
 
 const hide = ref(props.image.isSensitive);
+
+const animatedBadgeLabel = computed(() => {
+	switch (props.image.type) {
+		case 'image/gif': return 'GIF';
+		case 'image/apng':
+		case 'image/vnd.mozilla.apng': return 'APNG';
+		default: return null;
+	}
+});
 
 const url = computed(() => (props.raw)
 	? props.image.url

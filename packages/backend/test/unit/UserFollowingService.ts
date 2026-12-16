@@ -9,6 +9,8 @@ import { describe, expect, test, vi } from 'vitest';
 import { mock, mockDeep } from 'vitest-mock-extended';
 import { UserFollowingService } from '@/core/UserFollowingService.js';
 import { UserEntityService } from '@/core/entities/UserEntityService.js';
+import { RoleService } from '@/core/RoleService.js';
+import type { RolePolicies } from '@/core/RoleService.js';
 import { DI } from '@/di-symbols.js';
 import type { FollowingsRepository, MiFollowing, UsersRepository } from '@/models/_.js';
 import type { MiLocalUser } from '@/models/User.js';
@@ -61,5 +63,37 @@ describe('UserFollowingService', () => {
 			await app.close();
 		}
 		expect(completed).toHaveBeenCalledOnce();
+	});
+
+	test('canFollowが無効なローカルユーザーのフォローを拒否する', async () => {
+		const follower = mock<MiLocalUser>({ id: 'follower', host: null });
+		const followee = mock<MiLocalUser>({ id: 'followee', host: null });
+		const usersRepository = mock<UsersRepository>();
+		const followingsRepository = mock<FollowingsRepository>();
+		const userEntityService = mock<UserEntityService>();
+		const roleService = mock<RoleService>();
+		usersRepository.findOneByOrFail.mockImplementation(async (where) => ((where as { id: string }).id === follower.id ? follower : followee));
+		userEntityService.isLocalUser.mockReturnValue(true);
+		userEntityService.isRemoteUser.mockReturnValue(false);
+		roleService.getUserPolicies.mockResolvedValue({ canFollow: false } as RolePolicies);
+
+		const app = await Test.createTestingModule({
+			providers: [
+				UserFollowingService,
+				{ provide: DI.usersRepository, useValue: usersRepository },
+				{ provide: DI.followingsRepository, useValue: followingsRepository },
+				{ provide: UserEntityService, useValue: userEntityService },
+				{ provide: RoleService, useValue: roleService },
+			],
+		}).useMocker(() => mockDeep()).compile();
+		const service = app.get(UserFollowingService);
+
+		try {
+			await expect(service.follow(follower, followee)).rejects.toMatchObject({ id: '2115c783-108a-407d-bebf-068f8ff65c5a' });
+			expect(roleService.getUserPolicies).toHaveBeenCalledWith(follower.id);
+			expect(followingsRepository.insert).not.toHaveBeenCalled();
+		} finally {
+			await app.close();
+		}
 	});
 });

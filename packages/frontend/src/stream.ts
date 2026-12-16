@@ -13,7 +13,6 @@ const HEART_BEAT_INTERVAL = 1000 * 60;
 
 let stream: Misskey.IStream | null = null;
 let timeoutHeartBeat: number | null = null;
-let lastHeartbeatCall = 0;
 
 export function useStream(): Misskey.IStream {
 	if (stream) return stream;
@@ -22,27 +21,30 @@ export function useStream(): Misskey.IStream {
 		token: $i.token,
 	} : null));
 
-	if (timeoutHeartBeat) window.clearTimeout(timeoutHeartBeat);
-	timeoutHeartBeat = window.setTimeout(heartbeat, HEART_BEAT_INTERVAL);
+	scheduleHeartbeat();
 
-	// send heartbeat right now when last send time is over HEART_BEAT_INTERVAL
+	// A suspended page (mobile PWA in the background, sleep, network switch) can come back with a socket
+	// that still reports OPEN but no longer receives anything. Check it as soon as the page is usable again.
 	window.document.addEventListener('visibilitychange', () => {
-		if (
-			!stream
-			|| window.document.visibilityState !== 'visible'
-			|| Date.now() - lastHeartbeatCall < HEART_BEAT_INTERVAL
-		) return;
+		if (window.document.visibilityState !== 'visible') return;
 		heartbeat();
 	});
+	window.addEventListener('online', heartbeat);
+	// Page Lifecycle API: fired when a frozen page resumes
+	window.document.addEventListener('resume', heartbeat);
 
 	return stream;
 }
 
-function heartbeat(): void {
-	if (stream != null && window.document.visibilityState === 'visible') {
-		stream.heartbeat();
-	}
-	lastHeartbeatCall = Date.now();
+function scheduleHeartbeat(): void {
 	if (timeoutHeartBeat) window.clearTimeout(timeoutHeartBeat);
 	timeoutHeartBeat = window.setTimeout(heartbeat, HEART_BEAT_INTERVAL);
+}
+
+function heartbeat(): void {
+	if (stream != null && window.document.visibilityState === 'visible') {
+		// Reconnects when a server that has answered pings stops answering
+		void stream.probe();
+	}
+	scheduleHeartbeat();
 }

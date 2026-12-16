@@ -8,7 +8,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { IsNull } from 'typeorm';
 import { format as dateFormat } from 'date-fns';
 import mime from 'mime-types';
-import { ZipArchive } from 'archiver';
+import { loadArchiver } from '@/misc/lazy-runtime-libraries.js';
 import { DI } from '@/di-symbols.js';
 import type { EmojisRepository, UsersRepository } from '@/models/_.js';
 import type { Config } from '@/config.js';
@@ -52,6 +52,7 @@ export class ExportCustomEmojisProcessorService {
 			return;
 		}
 
+		const { ZipArchive } = await loadArchiver();
 		const [path, cleanup] = await createTempDir();
 
 		this.logger.info(`Temp dir is ${path}`);

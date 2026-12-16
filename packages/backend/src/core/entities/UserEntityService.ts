@@ -41,6 +41,7 @@ import type {
 	UsersRepository,
 } from '@/models/_.js';
 import { bindThis } from '@/decorators.js';
+import { isNotNull } from '@/misc/is-not-null.js';
 import { RoleService } from '@/core/RoleService.js';
 import { ApPersonService } from '@/core/activitypub/models/ApPersonService.js';
 import { FederatedInstanceService } from '@/core/FederatedInstanceService.js';
@@ -58,6 +59,9 @@ import { toArray } from '@/misc/prelude/array.js';
 
 const Ajv = _Ajv.default;
 const ajv = new Ajv();
+
+// Only packMany can supply the viewer check for its own batch.
+const batchViewerIsModerator = Symbol('batchViewerIsModerator');
 
 function isLocalUser(user: MiUser): user is MiLocalUser;
 function isLocalUser<T extends { host: MiUser['host'] }>(user: T): user is (T & { host: null; });
@@ -249,6 +253,9 @@ export class UserEntityService implements OnModuleInit {
 
 	@bindThis
 	public async getRelations(me: MiUser['id'], targets: MiUser['id'][]): Promise<Map<MiUser['id'], UserRelation>> {
+		const uniqueTargets = [...new Set(targets)];
+		if (uniqueTargets.length === 0) return new Map();
+
 		const [
 			followers,
 			followees,
@@ -259,47 +266,54 @@ export class UserEntityService implements OnModuleInit {
 			muters,
 			renoteMuters,
 		] = await Promise.all([
-			this.followingsRepository.findBy({ followerId: me })
+			this.followingsRepository.findBy({ followerId: me, followeeId: In(uniqueTargets) })
 				.then(f => new Map(f.map(it => [it.followeeId, it]))),
 			this.followingsRepository.createQueryBuilder('f')
 				.select('f.followerId')
 				.where('f.followeeId = :me', { me })
+				.andWhere('f.followerId IN (:...targets)', { targets: uniqueTargets })
 				.getRawMany<{ f_followerId: string }>()
-				.then(it => it.map(it => it.f_followerId)),
+				.then(it => new Set(it.map(it => it.f_followerId))),
 			this.followRequestsRepository.createQueryBuilder('f')
 				.select('f.followeeId')
 				.where('f.followerId = :me', { me })
+				.andWhere('f.followeeId IN (:...targets)', { targets: uniqueTargets })
 				.getRawMany<{ f_followeeId: string }>()
-				.then(it => it.map(it => it.f_followeeId)),
+				.then(it => new Set(it.map(it => it.f_followeeId))),
 			this.followRequestsRepository.createQueryBuilder('f')
 				.select('f.followerId')
 				.where('f.followeeId = :me', { me })
+				.andWhere('f.followerId IN (:...targets)', { targets: uniqueTargets })
 				.getRawMany<{ f_followerId: string }>()
-				.then(it => it.map(it => it.f_followerId)),
+				.then(it => new Set(it.map(it => it.f_followerId))),
 			this.blockingsRepository.createQueryBuilder('b')
 				.select('b.blockeeId')
 				.where('b.blockerId = :me', { me })
+				.andWhere('b.blockeeId IN (:...targets)', { targets: uniqueTargets })
 				.getRawMany<{ b_blockeeId: string }>()
-				.then(it => it.map(it => it.b_blockeeId)),
+				.then(it => new Set(it.map(it => it.b_blockeeId))),
 			this.blockingsRepository.createQueryBuilder('b')
 				.select('b.blockerId')
 				.where('b.blockeeId = :me', { me })
+				.andWhere('b.blockerId IN (:...targets)', { targets: uniqueTargets })
 				.getRawMany<{ b_blockerId: string }>()
-				.then(it => it.map(it => it.b_blockerId)),
+				.then(it => new Set(it.map(it => it.b_blockerId))),
 			this.mutingsRepository.createQueryBuilder('m')
 				.select('m.muteeId')
 				.where('m.muterId = :me', { me })
+				.andWhere('m.muteeId IN (:...targets)', { targets: uniqueTargets })
 				.getRawMany<{ m_muteeId: string }>()
-				.then(it => it.map(it => it.m_muteeId)),
+				.then(it => new Set(it.map(it => it.m_muteeId))),
 			this.renoteMutingsRepository.createQueryBuilder('m')
 				.select('m.muteeId')
 				.where('m.muterId = :me', { me })
+				.andWhere('m.muteeId IN (:...targets)', { targets: uniqueTargets })
 				.getRawMany<{ m_muteeId: string }>()
-				.then(it => it.map(it => it.m_muteeId)),
+				.then(it => new Set(it.map(it => it.m_muteeId))),
 		]);
 
 		return new Map(
-			targets.map(target => {
+			uniqueTargets.map(target => {
 				const following = followers.get(target) ?? null;
 
 				return [
@@ -308,13 +322,13 @@ export class UserEntityService implements OnModuleInit {
 						id: target,
 						following: following,
 						isFollowing: following != null,
-						isFollowed: followees.includes(target),
-						hasPendingFollowRequestFromYou: followersRequests.includes(target),
-						hasPendingFollowRequestToYou: followeesRequests.includes(target),
-						isBlocking: blockers.includes(target),
-						isBlocked: blockees.includes(target),
-						isMuted: muters.includes(target),
-						isRenoteMuted: renoteMuters.includes(target),
+						isFollowed: followees.has(target),
+						hasPendingFollowRequestFromYou: followersRequests.has(target),
+						hasPendingFollowRequestToYou: followeesRequests.has(target),
+						isBlocking: blockers.has(target),
+						isBlocked: blockees.has(target),
+						isMuted: muters.has(target),
+						isRenoteMuted: renoteMuters.has(target),
 					},
 				];
 			}),
@@ -420,6 +434,7 @@ export class UserEntityService implements OnModuleInit {
 			userRelations?: Map<MiUser['id'], UserRelation>,
 			userMemos?: Map<MiUser['id'], string | null>,
 			pinNotes?: Map<MiUser['id'], MiUserNotePining[]>,
+			[batchViewerIsModerator]?: boolean,
 		},
 	): Promise<Packed<S>> {
 		const opts = Object.assign({
@@ -432,7 +447,7 @@ export class UserEntityService implements OnModuleInit {
 		const isDetailed = opts.schema !== 'UserLite';
 		const meId = me ? me.id : null;
 		const isMe = meId === user.id;
-		const iAmModerator = me ? await this.roleService.isModerator(me as MiUser) : false;
+		const iAmModerator = me ? opts[batchViewerIsModerator] ?? await this.roleService.isModerator(me) : false;
 		if (user.isSuspended && !iAmModerator) throw new IdentifiableError('85ab9bd7-3a41-4530-959d-f07073900109', `User ${user.id} has been suspended.`);
 
 		const profile = isDetailed
@@ -679,15 +694,12 @@ export class UserEntityService implements OnModuleInit {
 	): Promise<Packed<S>[]> {
 		// -- IDのみの要素を補完して完全なエンティティ一覧を作る
 
-		const _users = users.filter((user): user is MiUser => typeof user !== 'string');
-		if (_users.length !== users.length) {
-			_users.push(
-				...await this.usersRepository.findBy({
-					id: In(users.filter((user): user is string => typeof user === 'string')),
-				}),
-			);
-		}
-		const _userIds = _users.map(u => u.id);
+		const schema = options?.schema ?? 'UserLite';
+		const ids = [...new Set(users.filter((user): user is string => typeof user === 'string'))];
+		const fetchedUsers = ids.length > 0 ? await this.usersRepository.findBy({ id: In(ids) }) : [];
+		const fetchedUsersById = new Map(fetchedUsers.map(user => [user.id, user]));
+		const _users = users.map(user => typeof user === 'string' ? fetchedUsersById.get(user) : user).filter(isNotNull);
+		const _userIds = [...new Set(_users.map(u => u.id))];
 
 		// -- 実行者の有無や指定スキーマの種別によって要否が異なる値群を取得
 
@@ -696,7 +708,21 @@ export class UserEntityService implements OnModuleInit {
 		let userMemos: Map<MiUser['id'], string | null> = new Map();
 		let pinNotes: Map<MiUser['id'], MiUserNotePining[]> = new Map();
 
-		if (options?.schema !== 'UserLite') {
+		const batch: { [batchViewerIsModerator]?: boolean } = {};
+		if (schema === 'UserLite' && _users.length > 1) {
+			try {
+				const isModerator = me ? await this.roleService.isModerator(me) : false;
+				const badgeUserIds = _users
+					.filter(u => (!u.isSuspended || isModerator) && (this.meta.showRoleBadgesOfRemoteUsers || u.host == null))
+					.map(u => u.id);
+				await this.roleService.prefetchBadgeRoles(badgeUserIds);
+				batch[batchViewerIsModerator] = isModerator;
+			} catch {
+				// Let pack perform the original per-user checks if a batch lookup failed.
+			}
+		}
+
+		if (schema !== 'UserLite') {
 			profilesMap = await this.userProfilesRepository.findBy({ userId: In(_userIds) })
 				.then(profiles => new Map(profiles.map(p => [p.userId, p])));
 
@@ -728,7 +754,7 @@ export class UserEntityService implements OnModuleInit {
 			}
 		}
 
-		return (await Promise.allSettled(_users.map(u => this.pack(u, me, { ...options, userProfile: profilesMap.get(u.id), userRelations: userRelations, userMemos: userMemos, pinNotes: pinNotes }))))
+		return (await Promise.allSettled(_users.map(u => this.pack(u, me, { ...options, ...batch, schema, userProfile: profilesMap.get(u.id), userRelations, userMemos, pinNotes }))))
 			.filter(result => result.status === 'fulfilled')
 			.map(result => (result as PromiseFulfilledResult<Packed<S>>).value);
 	}

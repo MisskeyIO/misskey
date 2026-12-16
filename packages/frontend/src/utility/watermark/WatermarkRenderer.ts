@@ -86,27 +86,85 @@ type WatermarkRendererImageCompositor = ImageCompositor<{
 	checker: typeof fn_checker;
 }>;
 
+type TextureSource = HTMLImageElement | ImageBitmap;
+
 export class WatermarkRenderer {
 	private compositor: WatermarkRendererImageCompositor;
+	private canvas: HTMLCanvasElement;
+	private maxWidth: number;
+	private maxHeight: number;
+	private maxTextureSize: number;
+	private renderWidth = 1;
+	private renderHeight = 1;
+	private disposed = false;
 
+	/**
+	 * The source image is downscaled to the output size before it is uploaded, so callers may
+	 * close an ImageBitmap they passed in as soon as the constructor returns.
+	 */
 	constructor(options: {
 		canvas: HTMLCanvasElement,
 		renderWidth: number,
 		renderHeight: number,
-		image: HTMLImageElement | ImageBitmap,
+		image: TextureSource,
+		maxWidth?: number,
+		maxHeight?: number,
+		preserveDrawingBuffer?: boolean,
 	}) {
-		this.compositor = new ImageCompositor({
-			canvas: options.canvas,
-			renderWidth: options.renderWidth,
-			renderHeight: options.renderHeight,
-			image: options.image,
-			functions: {
-				watermark: fn_watermark,
-				stripe: fn_stripe,
-				polkadot: fn_poladot,
-				checker: fn_checker,
-			},
-		});
+		this.canvas = options.canvas;
+		this.maxWidth = options.maxWidth ?? Infinity;
+		this.maxHeight = options.maxHeight ?? Infinity;
+
+		// The base texture can only be set at construction, so probe the GL limits on an empty compositor first.
+		const probe = createCompositor(options.canvas, 1, 1, null, options.preserveDrawingBuffer);
+		let scaledImage: HTMLCanvasElement | null;
+		try {
+			this.maxTextureSize = probe.getMaxTextureSize();
+			this.fitResolution(probe, options.renderWidth, options.renderHeight);
+			scaledImage = downscaleToCanvas(options.image, this.renderWidth, this.renderHeight);
+		} finally {
+			probe.destroy(false);
+		}
+
+		try {
+			this.compositor = createCompositor(options.canvas, this.renderWidth, this.renderHeight, scaledImage ?? options.image, options.preserveDrawingBuffer);
+		} finally {
+			if (scaledImage != null) releaseCanvas(scaledImage);
+		}
+	}
+
+	private fitResolution(compositor: WatermarkRendererImageCompositor, width: number, height: number) {
+		const glLimit = compositor.getMaxRenderSize();
+		let maxWidth = Math.max(1, Math.floor(Math.min(glLimit.width, this.maxWidth)));
+		let maxHeight = Math.max(1, Math.floor(Math.min(glLimit.height, this.maxHeight)));
+
+		let size;
+		let buffer;
+		do {
+			size = fitWithin(width, height, maxWidth, maxHeight);
+			compositor.changeResolution(size.width, size.height);
+			buffer = compositor.getDrawingBufferSize();
+			if (buffer.width < 1 || buffer.height < 1) throw new Error('WebGL drawing buffer is unavailable');
+
+			// Chromium can shrink the backbuffer below the advertised WebGL limits.
+			maxWidth = Math.min(maxWidth, buffer.width);
+			maxHeight = Math.min(maxHeight, buffer.height);
+		} while (buffer.width < size.width || buffer.height < size.height);
+
+		this.renderWidth = size.width;
+		this.renderHeight = size.height;
+	}
+
+	// Watermark textures only contribute their aspect ratio and are never drawn larger than the output.
+	private registerOverlayTexture(key: string, image: TextureSource) {
+		const limit = Math.min(this.maxTextureSize, Math.max(this.renderWidth, this.renderHeight));
+		const size = fitWithin(image.width, image.height, limit, limit);
+		const scaled = downscaleToCanvas(image, size.width, size.height);
+		try {
+			this.compositor.registerTexture(key, scaled ?? image);
+		} finally {
+			if (scaled != null) releaseCanvas(scaled);
+		}
 	}
 
 	public async render(layers: WatermarkLayers) {
@@ -121,6 +179,7 @@ export class WatermarkRenderer {
 				if (!this.compositor.hasTexture(textureKey)) {
 					if (_DEV_) console.log(`Baking text texture of <${textureKey}>...`);
 					const image = await createTextureFromText(layer.text);
+					if (this.disposed) return;
 					if (image != null) this.compositor.registerTexture(textureKey, image);
 				}
 
@@ -144,7 +203,8 @@ export class WatermarkRenderer {
 				if (!this.compositor.hasTexture(textureKey)) {
 					if (_DEV_) console.log(`Baking url image texture of <${textureKey}>...`);
 					const image = await createTextureFromUrl(layer.imageUrl);
-					if (image != null) this.compositor.registerTexture(textureKey, image);
+					if (this.disposed) return;
+					if (image != null) this.registerOverlayTexture(textureKey, image);
 				}
 
 				compositorLayers.push({
@@ -167,7 +227,14 @@ export class WatermarkRenderer {
 				if (!this.compositor.hasTexture(textureKey)) {
 					if (_DEV_) console.log(`Baking qr texture of <${textureKey}>...`);
 					const image = await createTextureFromQr({ data: layer.data });
-					if (image != null) this.compositor.registerTexture(textureKey, image);
+					if (image != null) {
+						try {
+							if (this.disposed) return;
+							this.registerOverlayTexture(textureKey, image);
+						} finally {
+							image.close();
+						}
+					}
 				}
 
 				compositorLayers.push({
@@ -236,15 +303,74 @@ export class WatermarkRenderer {
 	}
 
 	public changeResolution(width: number, height: number) {
-		this.compositor.changeResolution(width, height);
+		this.fitResolution(this.compositor, width, height);
 	}
 
 	/*
 	 * disposeCanvas = true だとloseContextを呼ぶため、コンストラクタで渡されたcanvasも再利用不可になるので注意
 	 */
 	public destroy(disposeCanvas = true): void {
+		this.disposed = true;
 		this.compositor.destroy(disposeCanvas);
+		if (disposeCanvas) releaseCanvas(this.canvas);
 	}
+}
+
+function createCompositor(
+	canvas: HTMLCanvasElement,
+	renderWidth: number,
+	renderHeight: number,
+	image: TextureSource | HTMLCanvasElement | null,
+	preserveDrawingBuffer: boolean | undefined,
+): WatermarkRendererImageCompositor {
+	return new ImageCompositor({
+		canvas,
+		renderWidth,
+		renderHeight,
+		image,
+		preserveDrawingBuffer,
+		functions: {
+			watermark: fn_watermark,
+			stripe: fn_stripe,
+			polkadot: fn_poladot,
+			checker: fn_checker,
+		},
+	});
+}
+
+function fitWithin(width: number, height: number, maxWidth: number, maxHeight: number) {
+	const scale = Math.min(1, maxWidth / width, maxHeight / height);
+	return {
+		width: Math.max(1, Math.floor(width * scale)),
+		height: Math.max(1, Math.floor(height * scale)),
+	};
+}
+
+/**
+ * Returns a copy no larger than width x height on either axis, or null when the image already fits.
+ * The base texture is stretched over the whole output, so each axis may be scaled independently.
+ */
+function downscaleToCanvas(image: TextureSource, width: number, height: number): HTMLCanvasElement | null {
+	const targetWidth = Math.max(1, Math.min(image.width, Math.floor(width)));
+	const targetHeight = Math.max(1, Math.min(image.height, Math.floor(height)));
+	if (targetWidth >= image.width && targetHeight >= image.height) return null;
+
+	const canvas = window.document.createElement('canvas');
+	canvas.width = targetWidth;
+	canvas.height = targetHeight;
+	const ctx = canvas.getContext('2d');
+	if (ctx == null) {
+		releaseCanvas(canvas);
+		throw new Error('Failed to initialize 2D canvas for image resizing');
+	}
+	ctx.drawImage(image, 0, 0, targetWidth, targetHeight);
+	return canvas;
+}
+
+// Zero-sizing frees the backing store immediately instead of waiting for GC.
+function releaseCanvas(canvas: HTMLCanvasElement) {
+	canvas.width = 0;
+	canvas.height = 0;
 }
 
 async function createTextureFromUrl(imageUrl: string | null) {
@@ -286,11 +412,11 @@ async function createTextureFromText(text: string | null, resolution = 2048) {
 	const textMetrics = ctx.measureText(text);
 	const cropWidth = (Math.ceil(textMetrics.actualBoundingBoxRight + textMetrics.actualBoundingBoxLeft) + margin + margin);
 	const cropHeight = (Math.ceil(textMetrics.actualBoundingBoxAscent + textMetrics.actualBoundingBoxDescent) + margin + margin);
-	const data = ctx.getImageData(0, (ctx.canvas.height / 2) - (cropHeight / 2), cropWidth, cropHeight);
-
-	ctx.canvas.remove();
-
-	return data;
+	try {
+		return ctx.getImageData(0, (ctx.canvas.height / 2) - (cropHeight / 2), cropWidth, cropHeight);
+	} finally {
+		releaseCanvas(ctx.canvas);
+	}
 }
 
 async function createTextureFromQr(options: { data: string | null }, resolution = 512) {

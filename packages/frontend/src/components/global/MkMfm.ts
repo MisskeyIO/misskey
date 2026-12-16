@@ -233,7 +233,9 @@ export default function (props: MfmProps, { emit }: { emit: SetupContext<MfmEven
 						if (!useAnim) {
 							return genEl(token.children, scale);
 						}
-						return h(MkSparkle, {}, { default: () => genEl(token.children, scale) });
+						// Particle updates should reuse the same MFM children until the text is rendered again.
+						const children = genEl(token.children, scale);
+						return h(MkSparkle, {}, { default: () => children });
 					}
 					case 'rotate': {
 						const degrees = safeParseFloat(token.props.args.deg) ?? 90;
@@ -241,7 +243,10 @@ export default function (props: MfmProps, { emit }: { emit: SetupContext<MfmEven
 						break;
 					}
 					case 'position': {
-						if (!prefer.s.advancedMfm) break;
+						if (!prefer.s.advancedMfm) {
+							style = '';
+							break;
+						}
 						const x = safeParseFloat(token.props.args.x) ?? 0;
 						const y = safeParseFloat(token.props.args.y) ?? 0;
 						style = `transform: translateX(${x}em) translateY(${y}em);`;

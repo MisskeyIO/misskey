@@ -112,7 +112,7 @@ import { miLocalStorage } from '@/local-storage.js';
 import { useRouter } from '@/router.js';
 import { store } from '@/store.js';
 import { deepMerge } from '@/utility/merge.js';
-import { selectDimension } from '@/utility/dimension.js';
+import { isDimensionEnabled, selectDimension } from '@/utility/dimension.js';
 import { claimAchievement } from '@/utility/achievements.js';
 import { Paginator } from '@/utility/paginator.js';
 
@@ -349,7 +349,7 @@ const headerActions = computed(() => {
 		});
 	}
 
-	if (tab.value === 'timeline' && $i) {
+	if (tab.value === 'timeline' && $i && isDimensionEnabled.value) {
 			headerItems.push({
 				icon: 'ti ti-cube',
 				label: String(dimension.value),

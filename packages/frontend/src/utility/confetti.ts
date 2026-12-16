@@ -4,13 +4,25 @@
  */
 
 import _confetti from 'canvas-confetti';
+import type * as Misskey from 'misskey-js';
 import * as os from '@/os.js';
 import { prefer } from '@/preferences.js';
+import { isBirthday } from '@/utility/is-birthday.js';
 
 export function confetti(options: { duration?: number; } = {}) {
 	if (!prefer.s.animation) return;
 
-	const duration = options.duration ?? 1000 * 4;
+	startConfetti(options.duration ?? 1000 * 4);
+}
+
+export function birthdayConfetti(user: Misskey.entities.UserDetailed) {
+	if (!prefer.s.animation && !prefer.s.showBirthdayConfettiWithoutUiAnimations) return;
+	if (!isBirthday(user)) return;
+
+	startConfetti(1000 * 4);
+}
+
+function startConfetti(duration: number) {
 	const animationEnd = Date.now() + duration;
 	const defaults = {
 		startVelocity: 30,

@@ -616,6 +616,7 @@ const keymap = {
 	position: relative;
 	max-height: 9em;
 	overflow: clip;
+	contain: paint;
 }
 
 .collapsed {

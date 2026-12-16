@@ -1,0 +1,456 @@
+/*
+ * SPDX-FileCopyrightText: syuilo and misskey-project
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { appendFile, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Redis } from 'ioredis';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { mock } from 'vitest-mock-extended';
+import { cleanupFollowNotifications, parseCleanupFollowNotificationsArgs } from '@/cli/cleanup-follow-notifications.js';
+import { loadConfig } from '@/config.js';
+import type { RedisOptions } from 'ioredis';
+import type { DataSource, QueryRunner } from 'typeorm';
+
+const userId = 'testuser01';
+const cutoff = '2026-01-02T03:04:05.006+09:00';
+const cutoffMs = Date.parse(cutoff);
+const signal = new AbortController().signal;
+const eligible = { host: null, inRecovery: false, hasFollowing: false, hasFollowers: false };
+const dryArgs = ['--user-id', userId, '--cutoff', cutoff];
+
+function primary() {
+	const db = mock<DataSource>();
+	const runner = mock<QueryRunner>();
+	vi.mocked(db.createQueryRunner).mockReturnValue(runner);
+	vi.mocked(runner.query).mockResolvedValue([eligible]);
+	return { db, runner };
+}
+
+function dryRun() {
+	return parseCleanupFollowNotificationsArgs(dryArgs);
+}
+
+function apply(backupPath: string) {
+	return parseCleanupFollowNotificationsArgs([...dryArgs, '--apply', '--confirm-user-id', userId, '--backup', backupPath]);
+}
+
+function follow(notifierId = userId, createdAt = new Date(cutoffMs).toISOString()) {
+	return JSON.stringify({ type: 'follow', notifierId, createdAt });
+}
+
+describe('cleanup-follow-notifications arguments', () => {
+	test('converts an explicit offset to milliseconds and defaults to counting', () => {
+		expect(parseCleanupFollowNotificationsArgs(dryArgs, cutoffMs)).toEqual({ userId, cutoffMs });
+	});
+
+	test('accepts midnight UTC at cutoff zero', () => {
+		expect(parseCleanupFollowNotificationsArgs(['--user-id', userId, '--cutoff', '1970-01-01T09:00:00+09:00'], 0))
+			.toEqual({ userId, cutoffMs: 0 });
+	});
+
+	test.each([
+		'2026-01-02T03:04:05',
+		'2026-01-02',
+		'2026-02-30T03:04:05Z',
+		'2026-01-02T24:00:00Z',
+		'2026-01-02T03:04:05+01:60',
+		'2026-01-02T03:04:05.007+09:00',
+	])('rejects the invalid or future cutoff %s', value => {
+		expect(() => parseCleanupFollowNotificationsArgs(['--user-id', userId, '--cutoff', value], cutoffMs)).toThrow('--cutoff');
+	});
+
+	test.each([
+		['--apply'],
+		['--apply', '--confirm-user-id', 'testuser02', '--backup', 'dummy.ndjson'],
+		['--backup', 'dummy.ndjson'],
+		['--user-id', 'testuser02'],
+		['--unknown'],
+		['positional'],
+	])('rejects incomplete or ambiguous flags %j', (...flags) => {
+		expect(() => parseCleanupFollowNotificationsArgs([...dryArgs, ...flags])).toThrow();
+	});
+});
+
+describe('cleanup-follow-notifications primary check and scan', () => {
+	test.each([true, null, undefined])('requires a confirmed primary before scanning (inRecovery=%s)', async inRecovery => {
+		const { db, runner } = primary();
+		vi.mocked(runner.query).mockResolvedValue([{ ...eligible, inRecovery }]);
+		const redis = mock<Redis>();
+		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).rejects.toThrow('database primary');
+		expect(runner.query).toHaveBeenCalledWith(expect.stringContaining('pg_catalog.pg_is_in_recovery()'), [userId]);
+		expect(runner.release).toHaveBeenCalledOnce();
+		expect(redis.scan).not.toHaveBeenCalled();
+		expect(redis.eval).not.toHaveBeenCalled();
+	});
+
+	test.each([[], [{ ...eligible, host: 'example.invalid' }], [{ ...eligible, hasFollowing: true }], [{ ...eligible, hasFollowers: true }]])(
+		'rejects missing, remote, or nonzero relationships on the primary',
+		async (...target) => {
+			const { db, runner } = primary();
+			vi.mocked(runner.query).mockResolvedValue(target);
+			const redis = mock<Redis>();
+			await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).rejects.toThrow('target must');
+			expect(db.createQueryRunner).toHaveBeenCalledWith('master');
+			expect(runner.query).toHaveBeenCalledWith(expect.stringContaining('"followerId" = $1'), [userId]);
+			expect(runner.query).toHaveBeenCalledWith(expect.stringContaining('"followeeId" = $1'), [userId]);
+			expect(runner.release).toHaveBeenCalledOnce();
+			expect(redis.scan).not.toHaveBeenCalled();
+			expect(redis.eval).not.toHaveBeenCalled();
+		},
+	);
+
+	test('advances past empty SCAN pages, deduplicates keys and pages a boundary sequence exactly', async () => {
+		const { db } = primary();
+		const redis = mock<Redis>({ options: { keyPrefix: '*test?:' } });
+		const prefix = '*test?:notificationTimeline:';
+		const cursor = '18446744073709551615';
+		const maxSequence = '18446744073709551615';
+		const data = Buffer.from(follow());
+		const fullPage = Array.from({ length: 128 }, () => [data]);
+		vi.mocked(redis.scan)
+			.mockResolvedValueOnce([cursor, []])
+			.mockResolvedValueOnce(['1', [prefix + 'old-recipient']])
+			.mockResolvedValueOnce(['0', [prefix + 'old-recipient', 'other:notificationTimeline:ignored']]);
+		vi.mocked(redis.callBuffer)
+			.mockRejectedValueOnce(new Error('NOSCRIPT No matching script.'))
+			.mockResolvedValueOnce([Buffer.from(`${cutoffMs - 1}-${maxSequence}`), 0, fullPage])
+			.mockResolvedValueOnce([Buffer.alloc(0), 0, [[data]]]);
+		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 129, malformed: 0 });
+		expect(redis.scan).toHaveBeenNthCalledWith(2, cursor, 'MATCH', '\\*test\\?:notificationTimeline:*', 'COUNT', 256);
+		expect(redis.callBuffer).toHaveBeenNthCalledWith(2, 'eval', expect.stringContaining('XRANGE'), 1,
+			'notificationTimeline:old-recipient', '-', `${cutoffMs}-${maxSequence}`, 128, userId, '0');
+		expect(redis.callBuffer).toHaveBeenNthCalledWith(3, 'evalsha', expect.any(String), 1,
+			'notificationTimeline:old-recipient', `${cutoffMs}-0`, `${cutoffMs}-${maxSequence}`, 128, userId, '0');
+		expect(redis.callBuffer).toHaveBeenCalledTimes(3);
+		expect(redis.xrangeBuffer).not.toHaveBeenCalled();
+		expect(redis.eval).not.toHaveBeenCalled();
+	});
+});
+
+describe('cleanup-follow-notifications on Redis', () => {
+	let workdir: string;
+	let backupPath: string;
+	let redis: Redis;
+	let connectedClient: Redis | undefined;
+	let timeline: string;
+	let prefix: string;
+	const oldId = `${cutoffMs - 1}-1`;
+	const nextId = `${cutoffMs + 1}-1`;
+	const boundaryId = `${cutoffMs}-18446744073709551615`;
+	const exclusion = 'explore:pvExclusions';
+
+	beforeEach(async () => {
+		workdir = await mkdtemp(join(tmpdir(), 'misskey-cleanup-test-'));
+		backupPath = join(workdir, 'backup.ndjson');
+		prefix = `${workdir}:[?]*:`;
+		const port = process.env.MISSKEY_CLEANUP_TEST_REDIS_PORT;
+		const options: RedisOptions = port === undefined ? loadConfig().redis : { host: '127.0.0.1', port: Number(port) };
+		if (!options.host || !['127.0.0.1', 'localhost', '::1'].includes(options.host) || options.path || options.sentinels) {
+			throw new Error('Cleanup tests require the local test Redis or MISSKEY_CLEANUP_TEST_REDIS_PORT.');
+		}
+		if (!options.port || !Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
+			throw new Error('Cleanup tests require a valid local Redis port.');
+		}
+		redis = new Redis({ ...options, keyPrefix: prefix, retryStrategy: () => null, connectTimeout: 3000, lazyConnect: true });
+		connectedClient = redis;
+		await redis.connect();
+		timeline = 'notificationTimeline:old-recipient';
+	});
+
+	afterEach(async () => {
+		try {
+			if (connectedClient?.status !== 'ready') return;
+			const pattern = prefix.replace(/[\\*?[\]]/g, '\\$&') + '*';
+			let cursor = '0';
+			do {
+				const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 128);
+				cursor = nextCursor;
+				const ownKeys = keys.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+				if (ownKeys.length) await redis.del(...ownKeys);
+			} while (cursor !== '0');
+		} finally {
+			connectedClient?.disconnect();
+			connectedClient = undefined;
+			await rm(workdir, { recursive: true, force: true });
+		}
+	});
+
+	test('backs up only matched rows byte-for-byte and preserves other entries and read pointers', async () => {
+		const { db, runner } = primary();
+		const data = follow();
+		const binary = Buffer.from([0xff, 0x00]);
+		await redis.xadd(timeline, oldId, 'extra', binary, 'data', data);
+		await redis.xadd(timeline, `${cutoffMs - 1}-2`, 'data', follow('testuser02'));
+		await redis.xadd(timeline, `${cutoffMs - 1}-3`, 'data', JSON.stringify({ type: 'mention', notifierId: userId }));
+		await redis.xadd(timeline, `${cutoffMs - 1}-4`, 'data', '{invalid');
+		await redis.xadd(timeline, `${cutoffMs - 1}-5`, 'data', data, 'data', data);
+		await redis.xadd(timeline, `${cutoffMs - 1}-6`, 'unrelated', data);
+		await redis.xadd(timeline, `${cutoffMs - 1}-7`, 'data', 'null');
+		await redis.xadd(timeline, `${cutoffMs - 1}-8`, 'data', follow(userId, new Date(cutoffMs + 1).toISOString()));
+		await redis.xadd(timeline, boundaryId, 'data', data);
+		await redis.xadd(timeline, nextId, 'data', data);
+		await redis.xadd('notificationTimeline:second-old-recipient', oldId, 'data', data);
+		await redis.set('latestReadNotification:old-recipient', boundaryId);
+		const otherNamespace = redis.duplicate({ keyPrefix: prefix + 'unrelated:' });
+		try {
+			await otherNamespace.xadd(timeline, oldId, 'data', data);
+			const expired = Date.now() - 100;
+			const later = Date.now() + 13 * 60 * 60 * 1000;
+			await redis.zadd(exclusion, expired, 'expired-user', later, 'another-user');
+			await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 3, malformed: 4 });
+			expect(await redis.zscore(exclusion, userId)).toBeNull();
+
+			const beforeApply = Date.now();
+			await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).resolves.toEqual({
+				matched: 3, malformed: 4, deleted: 3, changedOrMissing: 0, remaining: 0, malformedRemaining: 4,
+			});
+			expect(runner.query).toHaveBeenCalledTimes(3);
+			expect((await stat(backupPath)).mode & 0o777).toBe(0o600);
+			const backup = (await readFile(backupPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+			expect(backup).toHaveLength(3);
+			expect(backup).toContainEqual({
+				key: timeline,
+				id: oldId,
+				fields: ['extra', binary, 'data', data].map(field => Buffer.from(field).toString('base64')),
+			});
+			expect((await redis.xrange(timeline, '-', '+')).map(([id]) => id)).toEqual([
+				...Array.from({ length: 7 }, (_, i) => `${cutoffMs - 1}-${i + 2}`), nextId,
+			]);
+			expect(await redis.get('latestReadNotification:old-recipient')).toBe(boundaryId);
+			expect(await otherNamespace.xlen(timeline)).toBe(1);
+			const score = Number(await redis.zscore(exclusion, userId));
+			expect(score).toBeGreaterThanOrEqual(beforeApply + 12 * 60 * 60 * 1000);
+			expect(score).toBeLessThanOrEqual(Date.now() + 12 * 60 * 60 * 1000);
+			expect(await redis.zscore(exclusion, 'expired-user')).toBeNull();
+			expect(Number(await redis.zscore(exclusion, 'another-user'))).toBe(later);
+			expect(await redis.pexpiretime(exclusion)).toBe(later);
+		} finally {
+			otherNamespace.disconnect();
+		}
+	});
+
+	test('pages a real Redis stream across the maximum sequence at a millisecond boundary', async () => {
+		const { db } = primary();
+		const maxSequence = 18446744073709551615n;
+		for (let i = 0; i < 256; i++) {
+			await redis.xadd(timeline, `${cutoffMs - 1}-${maxSequence - 255n + BigInt(i)}`, 'data', follow());
+		}
+		await redis.xadd(timeline, boundaryId, 'data', follow());
+		await redis.xadd(timeline, nextId, 'data', follow());
+
+		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 257, malformed: 0 });
+		expect(await redis.xlen(timeline)).toBe(258);
+	});
+
+	test('transfers only candidate data during dry-run and verification, and strictly validates it before backup', async () => {
+		const { db } = primary();
+		const matching = follow(userId, '2026-01-02T03:04:05.006+09:00');
+		const legacy = JSON.stringify({ type: 'follow', notifierId: userId, detail: 'é\\\"', amount: -1.25e6 });
+		const invalidUtf8 = Buffer.concat([Buffer.from(legacy.slice(0, -1) + ',"extra":"'), Buffer.of(0xff), Buffer.from('"}')]);
+		const rows = [
+			matching,
+			legacy,
+			follow(userId, '2026-01-01T18:04:05.007Z'),
+			follow(userId, '2025-02-29T00:00:00.000Z'),
+			legacy.slice(0, -1) + ',"extra":NaN}',
+			legacy.slice(0, -1) + ',"extra":01}',
+			legacy.slice(0, -1) + ',"extra":"\x01"}',
+			invalidUtf8,
+			follow('testuser02'),
+		];
+		const streamRows = rows.map((data, i) => ({
+			id: `${cutoffMs - 1}-${i + 1}`,
+			data: Buffer.from(data),
+			extra: Buffer.of(0xff, i),
+		}));
+		for (const { id, data, extra } of streamRows) {
+			await redis.xadd(timeline, id, 'extra', extra, 'data', data);
+		}
+		const replies: unknown[] = [];
+		const callBuffer = redis.callBuffer.bind(redis);
+		vi.spyOn(redis, 'callBuffer').mockImplementation(async (...args: Parameters<Redis['callBuffer']>) => {
+			const reply = await callBuffer(...args);
+			replies.push(reply);
+			return reply;
+		});
+		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 2, malformed: 5 });
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).resolves.toMatchObject({
+			matched: 2, malformed: 5, deleted: 2, remaining: 0, malformedRemaining: 5,
+		});
+		const candidates = streamRows.slice(0, -1);
+		expect(replies).toEqual([
+			[Buffer.alloc(0), 0, candidates.map(({ data }) => [data])],
+			[Buffer.alloc(0), 0, candidates.map(({ id, data, extra }) => [
+				Buffer.from(id), [Buffer.from('extra'), extra, Buffer.from('data'), data], 3,
+			])],
+			[Buffer.alloc(0), 0, candidates.slice(2).map(({ data }) => [data])],
+		]);
+		const backup = (await readFile(backupPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+		expect(backup).toEqual(candidates.slice(0, 2).map(({ id, data, extra }) => ({
+			key: timeline,
+			id,
+			fields: [Buffer.from('extra'), extra, Buffer.from('data'), data].map(field => field.toString('base64')),
+		})));
+	});
+
+	test('respects the precise cutoff for UTF-8 BOM payloads with sub-millisecond timestamps', async () => {
+		const { db } = primary();
+		const data = Buffer.from('\uFEFF' + follow(userId, '2026-01-01T18:04:05.0059Z'));
+		const newer = Buffer.from('\uFEFF' + follow(userId, '2026-01-02T03:04:05.0060001+09:00'));
+		await redis.xadd(timeline, oldId, 'data', data);
+		await redis.xadd(timeline, boundaryId, 'data', newer);
+
+		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 1, malformed: 0 });
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).resolves.toMatchObject({
+			matched: 1, malformed: 0, deleted: 1, remaining: 0,
+		});
+		expect(await redis.xrangeBuffer(timeline, '-', '+')).toEqual([[Buffer.from(boundaryId), [Buffer.from('data'), newer]]]);
+		expect(JSON.parse(await readFile(backupPath, 'utf8'))).toEqual({
+			key: timeline,
+			id: oldId,
+			fields: [Buffer.from('data'), data].map(field => field.toString('base64')),
+		});
+	});
+
+	test('sets the PV exclusion when no notifications remain', async () => {
+		const { db } = primary();
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).resolves.toMatchObject({
+			matched: 0, deleted: 0, remaining: 0,
+		});
+		expect(await readFile(backupPath, 'utf8')).toBe('');
+		expect(await redis.pexpiretime(exclusion)).toBe(Number(await redis.zscore(exclusion, userId)));
+	});
+
+	test('rejects a pre-existing destination and a symlink before touching Redis', async () => {
+		const { db } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		await writeFile(backupPath, 'keep this backup');
+		const link = join(workdir, 'link.ndjson');
+		await symlink(backupPath, link);
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('new backup');
+		await expect(cleanupFollowNotifications(redis, db, apply(link), signal)).rejects.toThrow('new backup');
+		expect(await readFile(backupPath, 'utf8')).toBe('keep this backup');
+		expect(await redis.xlen(timeline)).toBe(1);
+		expect(await redis.exists(exclusion)).toBe(0);
+	});
+
+	test.each([
+		{ change: { hasFollowers: true }, error: 'zero following' },
+		{ change: { inRecovery: true }, error: 'database primary' },
+	])('rechecks the primary after backing up and before any Redis mutation ($error)', async ({ change, error }) => {
+		const { db, runner } = primary();
+		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockResolvedValueOnce([{ ...eligible, ...change }]);
+		await redis.xadd(timeline, oldId, 'data', follow());
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow(error);
+		expect(await readFile(backupPath, 'utf8')).toContain(oldId);
+		expect(await redis.xlen(timeline)).toBe(1);
+		expect(await redis.exists(exclusion)).toBe(0);
+	});
+
+	test('rejects a backup row changed to reference a different stream', async () => {
+		const { db, runner } = primary();
+		const otherTimeline = 'notificationTimeline:other-recipient';
+		await redis.xadd(timeline, oldId, 'data', follow());
+		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockImplementationOnce(async () => {
+			await redis.xadd(otherTimeline, oldId, 'data', follow());
+			const original = await readFile(backupPath, 'utf8');
+			await writeFile(backupPath, original.replace(timeline, otherTimeline));
+			return [eligible];
+		});
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal))
+			.rejects.toThrow('The notification backup changed after it was written.');
+		expect(await redis.xlen(timeline)).toBe(1);
+		expect(await redis.xlen(otherTimeline)).toBe(1);
+	});
+
+	test('does not process rows appended to the backup after the snapshot', async () => {
+		const { db, runner } = primary();
+		const otherTimeline = 'notificationTimeline:other-recipient';
+		const data = follow();
+		await redis.xadd(timeline, oldId, 'data', data);
+		const evalSpy = vi.spyOn(redis, 'eval');
+		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockImplementationOnce(async () => {
+			await redis.xadd(otherTimeline, nextId, 'data', data);
+			await appendFile(backupPath, JSON.stringify({
+				key: otherTimeline, id: nextId, fields: ['data', data].map(field => Buffer.from(field).toString('base64')),
+			}) + '\n');
+			return [eligible];
+		});
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal))
+			.resolves.toMatchObject({ matched: 1, deleted: 1, changedOrMissing: 0 });
+		expect(evalSpy.mock.calls.flat()).not.toContain(otherTimeline);
+		expect(await redis.xlen(otherTimeline)).toBe(1);
+	});
+
+	test('preserves a replacement at the same ID and returns nonzero when matching rows arrive during apply', async () => {
+		const { db, runner } = primary();
+		const otherOldId = `${cutoffMs - 1}-2`;
+		const replacement = JSON.stringify({ type: 'follow', notifierId: userId, id: 'replacement' });
+		await redis.xadd(timeline, oldId, 'data', follow());
+		await redis.xadd(timeline, otherOldId, 'data', follow());
+		vi.mocked(runner.query).mockResolvedValueOnce([eligible]).mockImplementationOnce(async () => {
+			await redis.del(timeline);
+			await redis.xadd(timeline, oldId, 'data', follow('testuser02'));
+			await redis.xadd(timeline, otherOldId, 'data', replacement);
+			await redis.xadd(timeline, boundaryId, 'data', follow());
+			return [eligible];
+		});
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toMatchObject({
+			counts: { matched: 2, deleted: 0, changedOrMissing: 2, remaining: 2 },
+		});
+		expect((await redis.xrange(timeline, oldId, otherOldId)).map(([, fields]) => fields[1])).toEqual([
+			follow('testuser02'), replacement,
+		]);
+		expect(await redis.xlen(timeline)).toBe(3);
+	});
+
+	test('keeps a complete backup on interruption and safely retries remaining rows with a new file', async () => {
+		const { db } = primary();
+		const abort = new AbortController();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		await redis.xadd(timeline, boundaryId, 'data', follow());
+		const evalScript = redis.eval.bind(redis);
+		const evalSpy = vi.spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<Redis['eval']>) => {
+			const result = await evalScript(...args);
+			if (args.includes(oldId)) abort.abort();
+			return result;
+		});
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), abort.signal)).rejects.toMatchObject({ name: 'AbortError' });
+		expect(await readFile(backupPath, 'utf8')).toEqual(expect.stringContaining(boundaryId));
+		expect(await redis.xlen(timeline)).toBe(1);
+		evalSpy.mockRestore();
+		await expect(cleanupFollowNotifications(redis, db, apply(join(workdir, 'retry.ndjson')), signal)).resolves.toMatchObject({
+			matched: 1, deleted: 1, remaining: 0,
+		});
+	});
+
+	test('propagates Redis failure after a partial apply and keeps the backup', async () => {
+		const { db } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		await redis.xadd(timeline, boundaryId, 'data', follow());
+		const evalScript = redis.eval.bind(redis);
+		vi.spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<Redis['eval']>) => {
+			if (args.includes(boundaryId)) throw new Error('Injected Redis failure');
+			return evalScript(...args);
+		});
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal))
+			.rejects.toThrow(/^Follow notification cleanup failed while deleting a backed-up notification in Redis\.$/);
+		expect((await readFile(backupPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line).id)).toEqual([oldId, boundaryId]);
+		expect((await redis.xrange(timeline, '-', '+')).map(([id]) => id)).toEqual([boundaryId]);
+	});
+
+	test('allows two concurrent applies, each with its own backup', async () => {
+		const { db } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		const summaries = await Promise.all([
+			cleanupFollowNotifications(redis, db, apply(backupPath), signal),
+			cleanupFollowNotifications(redis, db, apply(join(workdir, 'concurrent.ndjson')), signal),
+		]);
+		expect(summaries.reduce((total, report) => total + ('deleted' in report ? report.deleted : 0), 0)).toBe(1);
+		expect(summaries).toEqual([expect.objectContaining({ remaining: 0 }), expect.objectContaining({ remaining: 0 })]);
+		expect(await redis.xlen(timeline)).toBe(0);
+	});
+});

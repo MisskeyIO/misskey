@@ -1,0 +1,117 @@
+/*
+ * SPDX-FileCopyrightText: syuilo and misskey-project
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { DataSource } from 'typeorm';
+import { expect, test, vi } from 'vitest';
+import { mock } from 'vitest-mock-extended';
+import { QueryService } from '@/core/QueryService.js';
+import PerUserPvChart from '@/core/chart/charts/per-user-pv.js';
+import { entity } from '@/core/chart/charts/entities/per-user-pv.js';
+import { MiBlocking } from '@/models/Blocking.js';
+import { MiDriveFile } from '@/models/DriveFile.js';
+import { MiDriveFolder } from '@/models/DriveFolder.js';
+import { MiMuting } from '@/models/Muting.js';
+import { MiUser, type MiLocalUser } from '@/models/User.js';
+import { miRepository, type MiRepository } from '@/models/_.js';
+import UsersEndpoint from '@/server/api/endpoints/users.js';
+import type { QueryRunner } from 'typeorm';
+
+class ChartDataSource extends DataSource {
+	public override async buildMetadatas() {
+		await super.buildMetadatas();
+	}
+}
+
+async function setup() {
+	const db = new ChartDataSource({
+		type: 'postgres',
+		entities: [entity.hour, entity.day, MiBlocking, MiDriveFile, MiDriveFolder, MiMuting, MiUser],
+	});
+	await db.buildMetadatas();
+	const runner = mock<QueryRunner>();
+	runner.query.mockResolvedValue({ records: [] });
+	vi.spyOn(db, 'createQueryRunner').mockReturnValue(runner);
+
+	const redis = mock<ConstructorParameters<typeof PerUserPvChart>[1]>();
+	redis.zrangebyscore.mockResolvedValue([]);
+	const chart = new PerUserPvChart(db, redis, mock<ConstructorParameters<typeof PerUserPvChart>[2]>());
+	const usersRepository = db.getRepository(MiUser).extend(miRepository as MiRepository<MiUser>);
+	const queryService = new QueryService(
+		mock(),
+		mock(),
+		mock(),
+		db.getRepository(MiBlocking).extend(miRepository as MiRepository<MiBlocking>),
+		mock(),
+		db.getRepository(MiMuting).extend(miRepository as MiRepository<MiMuting>),
+		mock(),
+		mock(),
+		mock(),
+	);
+	const userEntityService = mock<ConstructorParameters<typeof UsersEndpoint>[2]>();
+	userEntityService.packMany.mockResolvedValue([]);
+	const endpoint = new UsersEndpoint(usersRepository, chart, userEntityService, queryService);
+	return { endpoint, redis, runner };
+}
+
+test('binds active exclusions and Explore filters before applying pagination once', async () => {
+	const now = Date.UTC(2026, 0, 1);
+	vi.spyOn(Date, 'now').mockReturnValue(now);
+	const { endpoint, redis, runner } = await setup();
+	const excluded = ['user-1', 'user-2'];
+	const viewer = mock<MiLocalUser>({ id: 'viewer-1' });
+	redis.zrangebyscore.mockResolvedValue(excluded);
+
+	await endpoint.exec({ sort: '+pv', state: 'alive', origin: 'local', limit: 2, offset: 1 }, viewer, null);
+
+	expect(redis.zrangebyscore).toHaveBeenCalledExactlyOnceWith('explore:pvExclusions', `(${now}`, '+inf');
+	expect(runner.query).toHaveBeenCalledTimes(1);
+	const [sql, parameters] = runner.query.mock.calls[0];
+	expect(sql).toMatch(/INNER JOIN \(SELECT "group" as "userId", sum\("___upv_user" \+ "___upv_visitor"\) as "count".*BETWEEN \$1 AND \$2 AND "group" <> ALL\(CAST\(\$3 AS varchar\[\]\)\) GROUP BY "userId"\) "pv_ranking" ON pv_ranking\."userId" = "user"\."id"/);
+	expect(sql).toContain('WHERE "user"."isExplorable" = TRUE AND "user"."isSuspended" = FALSE AND "user"."updatedAt" > $4 AND "user"."host" IS NULL');
+	expect(sql).toContain('"muting"."muterId" = $5');
+	expect(sql).toContain('"blocking"."blockerId" = $6');
+	expect(sql).toContain('"blocking"."blockeeId" = $7');
+	expect(sql).toMatch(/ORDER BY pv_ranking\.count DESC, "user"\."id" ASC LIMIT 2 OFFSET 1$/);
+	expect(sql.match(/\b(?:LIMIT|OFFSET)\b/g)).toEqual(['LIMIT', 'OFFSET']);
+	expect(parameters).toEqual([
+		expect.any(Number),
+		expect.any(Number),
+		excluded,
+		new Date(now - 5 * 24 * 60 * 60 * 1000),
+		viewer.id, viewer.id, viewer.id,
+	]);
+});
+
+test('ranks without an exclusion predicate when Redis returns no active exclusions', async () => {
+	const { endpoint, redis, runner } = await setup();
+
+	await endpoint.exec({ sort: '+pv', limit: 2 }, null, null);
+
+	expect(redis.zrangebyscore).toHaveBeenCalledTimes(1);
+	expect(runner.query).toHaveBeenCalledTimes(1);
+	const [sql, parameters] = runner.query.mock.calls[0];
+	expect(sql).not.toContain('ALL(');
+	expect(parameters).toHaveLength(2);
+});
+
+test.each(['-pv', '+follower'] as const)('leaves Redis exclusions out of the %s sort', async (sort) => {
+	const { endpoint, redis, runner } = await setup();
+	redis.zrangebyscore.mockResolvedValue(['user-1']);
+
+	await endpoint.exec({ sort, limit: 2, offset: 1 }, null, null);
+
+	expect(redis.zrangebyscore).not.toHaveBeenCalled();
+	if (sort === '-pv') {
+		expect(runner.query).toHaveBeenCalledTimes(2);
+		const [[rankingSql, rankingParameters], [usersSql]] = runner.query.mock.calls;
+		expect(rankingSql).toContain('ORDER BY "count" ASC LIMIT 2 OFFSET 1');
+		expect(rankingParameters).toHaveLength(2);
+		expect(usersSql).toContain('AND 1 = 0 LIMIT 2 OFFSET 1');
+	} else {
+		expect(runner.query).toHaveBeenCalledTimes(1);
+		const [sql] = runner.query.mock.calls[0];
+		expect(sql).toContain('ORDER BY "user"."followersCount" DESC LIMIT 2 OFFSET 1');
+	}
+});

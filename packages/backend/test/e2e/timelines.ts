@@ -2304,12 +2304,46 @@ describe('Timelines', () => {
 				const one = await post(member, { text: 'one' });
 				const two = await post(member, { text: 'two' });
 
-				// 直近の更新確認を除き、候補を先読みする経路でページの補充を検証する。
+				// 直近の更新確認の範囲外から取得して、候補の先読みで足りないページを検証する。
 				const params = { listId: list.id, sinceDate: Date.now() - 5 * 60 * 1000, limit: 2 };
 				const all = await api('notes/user-list-timeline', params, viewer);
+				assert.strictEqual(all.status, 200);
 				assert.deepStrictEqual(all.body.map(n => n.id), [shared.id, one.id]);
 				const originals = await api('notes/user-list-timeline', { ...params, withRenotes: false }, viewer);
+				assert.strictEqual(originals.status, 200);
 				assert.deepStrictEqual(originals.body.map(n => n.id), [one.id, two.id]);
+			});
+
+			test.skipIf(enableFanoutTimeline)('リストの表示条件やメンバーを変更するとDB取得のページに反映される', async () => {
+				const [viewer, member, quiet, muted] = await Promise.all([signup(), signup(), signup(), signup()]);
+				const list = await createList('list', viewer);
+				const page = async (params: { sinceId?: string, untilId?: string } = {}) => {
+					const res = await api('notes/user-list-timeline', { listId: list.id, limit: 2, ...params }, viewer);
+					assert.strictEqual(res.status, 200);
+					return res.body.map(note => note.id);
+				};
+
+				assert.deepStrictEqual(await page(), []);
+				await pushList(list.id, [member.id, quiet.id, muted.id], viewer);
+				const start = await post(quiet, { text: 'start' });
+				await post(member, { text: 'followers only', visibility: 'followers' });
+				await post(muted, { text: 'muted' });
+				assert.strictEqual((await api('mute/create', { userId: muted.id }, viewer)).status, 204);
+				assert.deepStrictEqual(await page({ sinceId: start.id }), []);
+
+				const direct = await post(member, { text: 'direct', visibility: 'specified', visibleUserIds: [viewer.id] });
+				const reply = await post(member, { text: 'reply', replyId: start.id });
+				const last = await post(quiet, { text: 'last' });
+				assert.deepStrictEqual(await page({ sinceId: start.id, untilId: last.id }), [direct.id]);
+
+				const updated = await api('users/lists/update-membership', { listId: list.id, userId: member.id, withReplies: true }, viewer);
+				assert.strictEqual(updated.status, 204);
+				assert.deepStrictEqual(await page({ sinceId: start.id }), [direct.id, reply.id]);
+				assert.deepStrictEqual(await page({ untilId: last.id }), [reply.id, direct.id]);
+
+				const removed = await api('users/lists/pull', { listId: list.id, userId: member.id }, viewer);
+				assert.strictEqual(removed.status, 204);
+				assert.deepStrictEqual(await page({ sinceId: start.id }), [last.id]);
 			});
 
 			test('リスインしているフォローしていないユーザーのノートが含まれる', async () => {

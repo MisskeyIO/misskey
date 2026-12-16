@@ -35938,6 +35938,7 @@ export interface operations {
                         originalNotesCount: number;
                         usersCount: number;
                         originalUsersCount: number;
+                        /** @description Total number of current local and remote reactions. On large instances this can be a PostgreSQL estimate. */
                         reactionsCount: number;
                         instances: number;
                         driveUsageLocal: number;
@@ -36005,6 +36006,7 @@ export interface operations {
                         originalNotesCount: number;
                         usersCount: number;
                         originalUsersCount: number;
+                        /** @description Total number of current local and remote reactions. On large instances this can be a PostgreSQL estimate. */
                         reactionsCount: number;
                         instances: number;
                         driveUsageLocal: number;

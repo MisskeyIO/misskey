@@ -6,10 +6,12 @@
 process.env.NODE_ENV = 'test';
 
 import * as assert from 'assert';
-import { beforeAll, beforeEach, describe, test } from 'vitest';
 import { inspect } from 'node:util';
-import { api, failedApiCall, post, role, signup, successfulApiCall, uploadFile } from '../utils.js';
+import { beforeAll, beforeEach, describe, test, vi } from 'vitest';
+import { api, failedApiCall, post, relativeFetch, role, signup, successfulApiCall, uploadFile } from '../utils.js';
 import type * as misskey from 'misskey-js';
+import type { SchemaType } from '@/misc/json-schema.js';
+import type { paramDef as updateDefaultPoliciesParamDef } from '@/server/api/endpoints/admin/roles/update-default-policies.js';
 import { DEFAULT_POLICIES } from '@/core/RoleService.js';
 
 describe('ユーザー', () => {
@@ -314,7 +316,9 @@ describe('ユーザー', () => {
 		assert.strictEqual(response.name, null);
 		assert.strictEqual(response.username, 'zoe');
 		assert.strictEqual(response.host, null);
-		response.avatarUrl && assert.match(response.avatarUrl, /^[-a-zA-Z0-9@:%._\+~#&?=\/]+$/);
+		if (response.avatarUrl) {
+			assert.match(response.avatarUrl, /^[-a-zA-Z0-9@:%._\+~#&?=\/]+$/);
+		}
 		assert.strictEqual(response.avatarBlurhash, null);
 		assert.deepStrictEqual(response.avatarDecorations, []);
 		assert.strictEqual(response.isBot, false);
@@ -753,6 +757,50 @@ describe('ユーザー', () => {
 		const expected = [await show(carol.id, alice)];
 		assert.deepStrictEqual(response, expected);
 	});
+	test('既定のポリシーで許可されていれば匿名で検索できる', async () => {
+		const parameters = { query: carol.username, origin: 'local', detail: false } as const;
+		const response = await successfulApiCall({ endpoint: 'users/search', parameters, user: undefined });
+		assert.deepStrictEqual(response.map(user => user.id), [carol.id]);
+	});
+
+	test('既定のポリシーで禁止されていれば匿名検索を拒否する', async () => {
+		const { policies } = await successfulApiCall({ endpoint: 'admin/meta', parameters: {}, user: root });
+		const previousCanSearchUsers = alice.policies.canSearchUsers;
+		const updatePolicies = async (parameters: SchemaType<typeof updateDefaultPoliciesParamDef>) => {
+			const response = await relativeFetch('api/admin/roles/update-default-policies', {
+				method: 'POST',
+				headers: {
+					Authorization: `Bearer ${root.token}`,
+					'Content-Type': 'application/json',
+				},
+				body: JSON.stringify(parameters),
+				redirect: 'manual',
+			});
+			assert.strictEqual(response.status, 204, await response.text());
+		};
+		const waitForPolicy = (canSearchUsers: boolean) => vi.waitFor(async () => {
+			const me = await successfulApiCall({ endpoint: 'i', parameters: {}, user: alice });
+			assert.strictEqual(me.policies.canSearchUsers, canSearchUsers);
+		});
+
+		try {
+			await updatePolicies({ policies: { ...policies, canSearchUsers: false } });
+			await waitForPolicy(false);
+			await failedApiCall({
+				endpoint: 'users/search',
+				parameters: { query: carol.username },
+				user: undefined,
+			}, {
+				status: 400,
+				code: 'ROLE_PERMISSION_DENIED',
+				id: '7f86f06f-7e15-4057-8561-f4b6d4ac755a',
+			});
+		} finally {
+			await updatePolicies({ policies });
+			await waitForPolicy(previousCanSearchUsers);
+		}
+	});
+
 	test('を検索することができる(UserLite)', async () => {
 		const parameters = { query: 'carol', detail: false, limit: 10 };
 		const response = await successfulApiCall({ endpoint: 'users/search', parameters, user: alice });

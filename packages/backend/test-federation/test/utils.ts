@@ -40,6 +40,46 @@ export async function sleep(ms = 250): Promise<void> {
 	return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+export async function waitForFederation<T>(
+	expected: string,
+	read: () => Promise<T>,
+	matches: (state: T) => boolean,
+): Promise<T> {
+	const deadline = performance.now() + 5000;
+	for (;;) {
+		const state = await read();
+		if (matches(state)) return state;
+
+		const remaining = deadline - performance.now();
+		if (remaining <= 0) {
+			throw new Error(`Timed out waiting for federation: ${expected}`);
+		}
+		await sleep(Math.min(100, remaining));
+	}
+}
+
+export async function checkFollowState(
+	follower: LoginUser,
+	followeeId: string,
+	followee: LoginUser,
+	followerId: string,
+	expected: boolean,
+): Promise<[Misskey.entities.UsersFollowingResponse, Misskey.entities.UsersFollowersResponse]> {
+	const state = expected ? 'present' : 'absent';
+	return await waitForFederation(
+		`follow relationship ${state} in both users/following and users/followers`,
+		() => Promise.all([
+			follower.client.request('users/following', { userId: follower.id }),
+			followee.client.request('users/followers', { userId: followee.id }),
+		]),
+		([following, followers]) => {
+			const inFollowing = following.some(v => v.followeeId === followeeId);
+			const inFollowers = followers.some(v => v.followerId === followerId);
+			return inFollowing === expected && inFollowers === expected;
+		},
+	);
+}
+
 async function signin(
 	host: Host,
 	params: Misskey.entities.SigninFlowRequest,

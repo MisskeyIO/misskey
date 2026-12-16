@@ -142,11 +142,13 @@ describe('User', () => {
 				await checkFollowState(bob, aliceInB.id, alice, bobInA.id, true);
 
 				await alice.client.request('i/update', { isCat: true });
-				await waitForFederation(
+				const user = await waitForFederation(
 					'isCat === true in users/show on the follower instance',
 					() => bob.client.request('users/show', { userId: aliceInB.id }),
 					user => user.isCat === true,
 				);
+				strictEqual(user.id, aliceInB.id);
+				strictEqual(user.isCat, true);
 			});
 		});
 
@@ -205,11 +207,13 @@ describe('User', () => {
 
 			test('Unpinning normal Note is delivered', async () => {
 				await alice.client.request('i/unpin', { noteId: pinnedNote.id });
-				await waitForFederation(
+				const user = await waitForFederation(
 					'pinnedNoteIds to be empty in users/show on the follower instance',
 					() => bob.client.request('users/show', { userId: aliceInB.id }),
 					user => user.pinnedNoteIds.length === 0,
 				);
+				strictEqual(user.pinnedNoteIds.length, 0);
+				strictEqual(user.pinnedNotes.length, 0);
 			});
 		});
 	});
@@ -236,7 +240,9 @@ describe('User', () => {
 			});
 
 			test('Check consistency with `users/following` and `users/followers` endpoints', async () => {
-				await checkFollowState(alice, bobInA.id, bob, aliceInB.id, true);
+				const [following, followers] = await checkFollowState(alice, bobInA.id, bob, aliceInB.id, true);
+				strictEqual(following.filter(v => v.followerId === alice.id && v.followeeId === bobInA.id).length, 1, 'users/following on a.test');
+				strictEqual(followers.filter(v => v.followerId === aliceInB.id && v.followeeId === bob.id).length, 1, 'users/followers on b.test');
 			});
 		});
 
@@ -246,7 +252,9 @@ describe('User', () => {
 			});
 
 			test('Check consistency with `users/following` and `users/followers` endpoints', async () => {
-				await checkFollowState(alice, bobInA.id, bob, aliceInB.id, false);
+				const [following, followers] = await checkFollowState(alice, bobInA.id, bob, aliceInB.id, false);
+				strictEqual(following.filter(v => v.followerId === alice.id && v.followeeId === bobInA.id).length, 0, 'users/following on a.test');
+				strictEqual(followers.filter(v => v.followerId === aliceInB.id && v.followeeId === bob.id).length, 0, 'users/followers on b.test');
 			});
 		});
 	});

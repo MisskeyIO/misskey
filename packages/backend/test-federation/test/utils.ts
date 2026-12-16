@@ -64,9 +64,9 @@ export async function checkFollowState(
 	followee: LoginUser,
 	followerId: string,
 	expected: boolean,
-): Promise<void> {
+): Promise<[Misskey.entities.UsersFollowingResponse, Misskey.entities.UsersFollowersResponse]> {
 	const state = expected ? 'present' : 'absent';
-	await waitForFederation(
+	return await waitForFederation(
 		`follow relationship ${state} in both users/following and users/followers`,
 		() => Promise.all([
 			follower.client.request('users/following', { userId: follower.id }),

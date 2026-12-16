@@ -357,21 +357,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 								</MkSwitch>
 							</SearchMarker>
 
-							<SearchMarker :keywords="['cache', 'remote', 'files']">
-								<MkSwitch v-model="federationForm.state.cacheRemoteFiles">
-									<template #label><SearchLabel>{{ i18n.ts.cacheRemoteFiles }}</SearchLabel><span v-if="federationForm.modifiedStates.cacheRemoteFiles" class="_modified">{{ i18n.ts.modified }}</span></template>
-									<template #caption><SearchText>{{ i18n.ts.cacheRemoteFilesDescription }}</SearchText>{{ i18n.ts.youCanCleanRemoteFilesCache }}</template>
-								</MkSwitch>
-							</SearchMarker>
-
-							<template v-if="federationForm.state.cacheRemoteFiles">
-								<SearchMarker :keywords="['cache', 'remote', 'sensitive', 'files']">
-									<MkSwitch v-model="federationForm.state.cacheRemoteSensitiveFiles">
-										<template #label><SearchLabel>{{ i18n.ts.cacheRemoteSensitiveFiles }}</SearchLabel><span v-if="federationForm.modifiedStates.cacheRemoteSensitiveFiles" class="_modified">{{ i18n.ts.modified }}</span></template>
-										<template #caption><SearchText>{{ i18n.ts.cacheRemoteSensitiveFilesDescription }}</SearchText></template>
-									</MkSwitch>
-								</SearchMarker>
-							</template>
 						</div>
 					</MkFolder>
 				</SearchMarker>
@@ -527,8 +512,6 @@ const federationForm = useForm({
 	signToActivityPubGet: meta.signToActivityPubGet,
 	proxyRemoteFiles: meta.proxyRemoteFiles,
 	allowExternalApRedirect: meta.allowExternalApRedirect,
-	cacheRemoteFiles: meta.cacheRemoteFiles,
-	cacheRemoteSensitiveFiles: meta.cacheRemoteSensitiveFiles,
 }, async (state) => {
 	await os.apiWithDialog('admin/update-meta', {
 		federation: state.federation,
@@ -537,8 +520,6 @@ const federationForm = useForm({
 		signToActivityPubGet: state.signToActivityPubGet,
 		proxyRemoteFiles: state.proxyRemoteFiles,
 		allowExternalApRedirect: state.allowExternalApRedirect,
-		cacheRemoteFiles: state.cacheRemoteFiles,
-		cacheRemoteSensitiveFiles: state.cacheRemoteSensitiveFiles,
 	});
 	fetchInstance(true);
 });

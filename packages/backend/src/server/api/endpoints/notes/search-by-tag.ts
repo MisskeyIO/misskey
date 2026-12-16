@@ -82,12 +82,6 @@ export const paramDef = {
 	],
 } as const;
 
-function normalizeAndValidateTag(tag: string): string {
-	const normalized = normalizeForSearch(tag);
-	if (!safeForSql(normalized)) throw new Error('Injection');
-	return normalized;
-}
-
 @Injectable()
 export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-disable-line import/no-default-export
 	constructor(
@@ -98,6 +92,9 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 		private queryService: QueryService,
 	) {
 		super(meta, paramDef, async (ps, me) => {
+			const tagGroups = ('tag' in ps ? [[ps.tag]] : ps.query).map(tags => tags.map(normalizeForSearch));
+			if (tagGroups.some(tags => tags.some(tag => !safeForSql(tag)))) return [];
+
 			const query = this.queryService.makePaginationQuery(this.notesRepository.createQueryBuilder('note'), ps.sinceId, ps.untilId, ps.sinceDate, ps.untilDate)
 				.innerJoinAndSelect('note.user', 'user')
 				.leftJoinAndSelect('note.reply', 'reply')
@@ -112,21 +109,16 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			this.queryService.generateVisibilityQuery(query, me);
 			this.queryService.generateBaseNoteFilteringQuery(query, me, { useBlockedHostSubquery: isFirstTagPage });
 
-			try {
-				if ('tag' in ps) {
-					query.setParameter('tag', [normalizeAndValidateTag(ps.tag)]);
-					if (!isFirstTagPage) query.andWhere(':tag <@ note.tags');
-				} else {
-					query.andWhere(new Brackets(qb => {
-						for (const [i, tags] of ps.query.entries()) {
-							const param = `tags${i}`;
-							qb.orWhere(`:${param} <@ note.tags`, { [param]: unique(tags.map(normalizeAndValidateTag)) });
-						}
-					}));
-				}
-			} catch (e) {
-				if (e === 'Injection') return [];
-				throw e;
+			if ('tag' in ps) {
+				query.setParameter('tag', tagGroups[0]);
+				if (!isFirstTagPage) query.andWhere(':tag <@ note.tags');
+			} else {
+				query.andWhere(new Brackets(qb => {
+					for (const [i, tags] of tagGroups.entries()) {
+						const param = `tags${i}`;
+						qb.orWhere(`:${param} <@ note.tags`, { [param]: unique(tags) });
+					}
+				}));
 			}
 
 			if (ps.local != null) {

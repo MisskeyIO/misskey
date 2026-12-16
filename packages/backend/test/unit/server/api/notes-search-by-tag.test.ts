@@ -135,6 +135,24 @@ describe('notes/search-by-tag のDB取得', () => {
 		await expectSearch({ query: [['tag-dense', 'tag-sparse'], ['tag-rare']] }, [recentSparseIds[0], oldIds[0]], ['legacy']);
 	});
 
+	test.each([
+		{ condition: '単一タグ', params: { tag: '100％' } },
+		{ condition: 'AND条件', params: { query: [['tag-dense', '100％']] } },
+		{ condition: 'OR条件', params: { query: [['tag-dense'], ['100％']] } },
+		{ condition: 'query 併記時の tag', params: { tag: '100％', query: [['tag-dense']] } },
+	])('$condition に正規化後の検索対象外タグがあればSQLも packMany も呼ばずに空配列を返す', async ({ params }) => {
+		const sql = vi.spyOn(db.logger, 'logQuery');
+		const packMany = vi.spyOn(noteEntityService, 'packMany');
+		try {
+			await expect(endpoint.exec(params, null, null)).resolves.toEqual([]);
+			expect(sql).not.toHaveBeenCalled();
+			expect(packMany).not.toHaveBeenCalled();
+		} finally {
+			packMany.mockRestore();
+			sql.mockRestore();
+		}
+	});
+
 	test.each(['sinceId', 'untilId', 'sinceDate', 'untilDate'] as const)('%s で従来の範囲と並び順で1回取得する', async cursor => {
 		const cursors = {
 			sinceId: oldIds[0],

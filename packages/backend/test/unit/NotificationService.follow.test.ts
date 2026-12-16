@@ -242,6 +242,39 @@ test('opens a fresh reader after a timeout and disposes it without closing the w
 	expect(vi.getTimerCount()).toBe(0);
 });
 
+test('a late failure on the old reader leaves the concurrent replacement connected', async ({ onTestFinished }) => {
+	const { service, push, redis, reader, events, check } = setup();
+	onTestFinished(() => {
+		service.dispose();
+		push.dispose();
+	});
+	const replacement = mock<Redis>();
+	replacement.eval.mockResolvedValue(1);
+	redis.duplicate.mockReturnValueOnce(reader).mockReturnValueOnce(replacement);
+	const first = Promise.withResolvers<1>();
+	const late = Promise.withResolvers<1>();
+	check.mockReturnValueOnce(first.promise).mockReturnValueOnce(late.promise);
+	const send = service.createNotificationAsync(recipient, 'follow', {}, sender);
+	const concurrent = service.createNotificationAsync('user-3', 'follow', {}, sender);
+	await new Promise<void>(resolve => setImmediate(resolve));
+	expect(reader.eval).toHaveBeenCalledTimes(2);
+
+	first.reject(new Error('Connection closed'));
+	await expect(send).resolves.toMatchObject({ type: 'follow' });
+	late.reject(new Error('Old command timed out'));
+	await expect(concurrent).resolves.toMatchObject({ type: 'follow' });
+
+	expect(redis.duplicate).toHaveBeenCalledTimes(2);
+	expect(reader.disconnect).toHaveBeenCalledOnce();
+	expect(replacement.eval).toHaveBeenCalledTimes(2);
+	expect(replacement.disconnect).not.toHaveBeenCalled();
+	expect(redis.eval).toHaveBeenCalledTimes(2);
+	expect(events.publishMainStream).toHaveBeenCalledTimes(2);
+	service.dispose();
+	expect(replacement.disconnect).toHaveBeenCalledOnce();
+	expect(redis.disconnect).not.toHaveBeenCalled();
+});
+
 test.for(['setup', 'client-timeout'])('replaces a failed verification reader after %s without repeating the write', async (mode, { onTestFinished }) => {
 	const { service, push, redis, reader, events } = setup();
 	onTestFinished(() => {

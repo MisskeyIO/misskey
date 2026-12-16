@@ -278,6 +278,13 @@ export class NotificationService implements OnApplicationShutdown {
 		return this.followReader;
 	}
 
+	private closeFollowReader(reader: Redis.Redis | undefined): void {
+		// A concurrent check may already have replaced this socket.
+		if (!reader || this.followReader !== reader) return;
+		this.followReader = undefined;
+		reader.disconnect();
+	}
+
 	private async canDispatchFollow(follow: PendingFollow, unreadOnly: boolean): Promise<boolean> {
 		// Retry a transient read failure once. Never reuse an authorization
 		// that could predate a completed cleanup.
@@ -295,12 +302,7 @@ export class NotificationService implements OnApplicationShutdown {
 				if (typeof state === 'string' && compareRedisStreamIds(state, follow.streamId) >= 0) return false;
 				if (performance.now() - started < followDispatchWindowMs) return true;
 			} catch {
-				// Only retire this attempt's socket. A concurrent check may
-				// already have started a healthy replacement.
-				if (reader && this.followReader === reader) {
-					this.followReader = undefined;
-					reader.disconnect();
-				}
+				this.closeFollowReader(reader);
 			} finally {
 				clearTimeout(timer);
 			}
@@ -350,8 +352,7 @@ export class NotificationService implements OnApplicationShutdown {
 	@bindThis
 	public dispose(): void {
 		this.#shutdownController.abort();
-		this.followReader?.disconnect();
-		this.followReader = undefined;
+		this.closeFollowReader(this.followReader);
 	}
 
 	private toXListId(id: string, sequenceBits = 64): string {

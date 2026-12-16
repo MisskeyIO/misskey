@@ -88,7 +88,7 @@ defineExpose({
 	}
 
 	&.asDrawer {
-		height: calc(100dvh - 30px);
+		height: calc(100dvh - max(30px, var(--MI-safeAreaTop)));
 		border-radius: 0;
 
 		.body {

@@ -30,16 +30,41 @@ SPDX-License-Identifier: AGPL-3.0-only
 		[$style.transition_modal_leaveTo]: transitionName === 'modal',
 		[$style.transition_send_leaveTo]: transitionName === 'send',
 	})"
-	:duration="transitionDuration" appear @afterLeave="emit('closed')" @enter="emit('opening')" @afterEnter="onOpened"
+	:duration="transitionDuration" appear @afterLeave="emit('closed')" @enter="emit('opening')" @afterEnter="emit('opened')"
 >
-	<div v-show="manualShowing != null ? manualShowing : showing" ref="modalRootEl" v-hotkey.global="keymap" :class="[$style.root, { [$style.drawer]: type === 'drawer', [$style.dialog]: type === 'dialog', [$style.popup]: type === 'popup' }]" :style="{ zIndex, pointerEvents: (manualShowing != null ? manualShowing : showing) ? 'auto' : 'none', '--transformOrigin': transformOrigin }">
-		<div data-testid="bg" :data-test-is-transparent="isEnableBgTransparent" class="_modalBg" :class="[$style.bg, { [$style.bgTransparent]: isEnableBgTransparent }]" :style="{ zIndex }" @click="onBgClick" @mousedown="onBgClick" @contextmenu.prevent.stop="() => {}"></div>
+	<div v-show="isShowing" ref="modalRootEl" v-hotkey.global="keymap" :class="[$style.root, { [$style.drawer]: type === 'drawer', [$style.dialog]: type === 'dialog', [$style.popup]: type === 'popup' }]" :style="{ zIndex, pointerEvents: isShowing ? 'auto' : 'none', '--transformOrigin': transformOrigin }" @pointerdown.capture="onPointerDown" @pointercancel.capture="contentClicking = false">
+		<div data-testid="bg" :data-test-is-transparent="isEnableBgTransparent" class="_modalBg" :class="[$style.bg, { [$style.bgTransparent]: isEnableBgTransparent }]" :style="{ zIndex }" @click="onBgClick" @contextmenu.prevent.stop="onBgClick"></div>
 		<div ref="content" :class="[$style.content, { [$style.fixed]: fixed }]" :style="{ zIndex }" @click.self="onBgClick">
 			<slot :max-height="maxHeight" :type="type"></slot>
 		</div>
 	</div>
 </Transition>
 </template>
+
+<script lang="ts">
+const anchorLocks = new WeakMap<HTMLElement, { count: number; value: string; priority: string }>();
+
+function lockAnchor(anchor: HTMLElement) {
+	let lock = anchorLocks.get(anchor);
+	if (lock == null) {
+		lock = {
+			count: 0,
+			value: anchor.style.getPropertyValue('pointer-events'),
+			priority: anchor.style.getPropertyPriority('pointer-events'),
+		};
+		anchorLocks.set(anchor, lock);
+		anchor.style.pointerEvents = 'none';
+	}
+	lock.count++;
+
+	return () => {
+		lock.count--;
+		if (lock.count > 0) return;
+		anchor.style.setProperty('pointer-events', lock.value, lock.priority);
+		anchorLocks.delete(anchor);
+	};
+}
+</script>
 
 <script lang="ts" setup>
 import { nextTick, normalizeClass, onMounted, onUnmounted, provide, watch, ref, useTemplateRef, computed } from 'vue';
@@ -101,6 +126,7 @@ const maxHeight = ref<number>();
 const fixed = ref(false);
 const transformOrigin = ref('center');
 const showing = ref(true);
+const isShowing = computed(() => props.manualShowing ?? showing.value);
 const modalRootEl = useTemplateRef('modalRootEl');
 const content = useTemplateRef('content');
 const zIndex = os.claimZIndex(props.zPriority);
@@ -143,18 +169,36 @@ const transitionDuration = computed((() =>
 let releaseFocusTrap: (() => void) | null = null;
 let contentClicking = false;
 
+function releaseTrap() {
+	releaseFocusTrap?.();
+	releaseFocusTrap = null;
+}
+
+// .root の scroll-padding-top に上部セーフエリア (--MI-safeAreaTop / env(safe-area-inset-top)) を入れてあるので、
+// その計算値を px で読み取る（.root はスクロールコンテナではないため scroll-padding 自体はレイアウトに影響しない）
+function getSafeAreaTop(): number {
+	if (modalRootEl.value == null) return 0;
+	const value = parseFloat(window.getComputedStyle(modalRootEl.value).scrollPaddingTop);
+	return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 function close(opts: { useSendAnimation?: boolean } = {}) {
 	if (opts.useSendAnimation) {
 		useSendAnime.value = true;
 	}
 
-	if (props.anchorElement) props.anchorElement.style.pointerEvents = 'auto';
 	showing.value = false;
 	emit('close');
 }
 
-function onBgClick() {
-	if (contentClicking) return;
+function onPointerDown(ev: PointerEvent) {
+	const target = ev.target;
+	contentClicking = target instanceof Node && target !== content.value && content.value?.contains(target) === true;
+}
+
+function onBgClick(ev: MouseEvent) {
+	// パネルから背景へドラッグした際は閉じない。
+	if (ev.detail !== 0 && contentClicking) return;
 	emit('click');
 }
 
@@ -180,6 +224,7 @@ const align = () => {
 	if (content.value == null) return;
 
 	const anchorRect = props.anchorElement.getBoundingClientRect();
+	const safeAreaTop = getSafeAreaTop();
 
 	const width = content.value!.offsetWidth;
 	const height = content.value!.offsetHeight;
@@ -213,7 +258,7 @@ const align = () => {
 		}
 
 		const underSpace = ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN) - top;
-		const upperSpace = (anchorRect.top - MARGIN);
+		const upperSpace = (anchorRect.top - MARGIN - safeAreaTop);
 
 		// 画面から縦にはみ出る場合
 		if (top + height > ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN)) {
@@ -222,7 +267,7 @@ const align = () => {
 					maxHeight.value = underSpace;
 				} else {
 					maxHeight.value = upperSpace;
-					top = (upperSpace + MARGIN) - height;
+					top = anchorRect.top - height;
 				}
 			} else {
 				top = ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN) - height;
@@ -237,7 +282,7 @@ const align = () => {
 		}
 
 		const underSpace = ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN) - (top - window.scrollY);
-		const upperSpace = (anchorRect.top - MARGIN);
+		const upperSpace = (anchorRect.top - MARGIN - safeAreaTop);
 
 		// 画面から縦にはみ出る場合
 		if (top + height - window.scrollY > ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN)) {
@@ -246,7 +291,7 @@ const align = () => {
 					maxHeight.value = underSpace;
 				} else {
 					maxHeight.value = upperSpace;
-					top = window.scrollY + ((upperSpace + MARGIN) - height);
+					top = window.scrollY + anchorRect.top - height;
 				}
 			} else {
 				top = ((window.innerHeight - SCROLLBAR_THICKNESS) - MARGIN) - height + window.scrollY - 1;
@@ -256,8 +301,8 @@ const align = () => {
 		}
 	}
 
-	if (top < 0) {
-		top = MARGIN;
+	if (top < safeAreaTop) {
+		top = safeAreaTop + MARGIN;
 	}
 
 	if (left < 0) {
@@ -285,65 +330,49 @@ const align = () => {
 	content.value.style.top = top + 'px';
 };
 
-const onOpened = () => {
-	emit('opened');
-
-	// contentの子要素にアクセスするためレンダリングの完了を待つ必要がある（nextTickが必要）
-	nextTick(() => {
-		// NOTE: Chromatic テストの際に undefined になる場合がある
-		if (content.value == null) return;
-
-		// モーダルコンテンツにマウスボタンが押され、コンテンツ外でマウスボタンが離されたときにモーダルバックグラウンドクリックと判定させないためにマウスイベントを監視しフラグ管理する
-		const el = content.value.children[0];
-		el.addEventListener('mousedown', ev => {
-			contentClicking = true;
-			window.addEventListener('mouseup', ev => {
-				// click イベントより先に mouseup イベントが発生するかもしれないのでちょっと待つ
-				window.setTimeout(() => {
-					contentClicking = false;
-				}, 100);
-			}, { passive: true, once: true });
-		}, { passive: true });
-	});
-};
-
 const alignObserver = new ResizeObserver((entries, observer) => {
 	align();
 });
 
 onMounted(() => {
-	watch(() => props.anchorElement, async () => {
-		if (props.anchorElement) {
-			props.anchorElement.style.pointerEvents = 'none';
+	if (type.value === 'drawer' && maxHeight.value != null) {
+		// ドロワーがステータスバー（上部セーフエリア）に潜り込まないようにする
+		maxHeight.value = Math.min(maxHeight.value, window.innerHeight - getSafeAreaTop() - MARGIN);
+	}
+
+	watch([isShowing, () => props.anchorElement], ([visible, anchorElement], _oldValues, onCleanup) => {
+		if (!visible) return;
+		if (anchorElement != null) {
+			onCleanup(lockAnchor(anchorElement));
 		}
-		fixed.value = (type.value === 'drawer') || (getFixedContainer(props.anchorElement) != null);
-
-		await nextTick();
-
-		align();
+		fixed.value = (type.value === 'drawer') || (getFixedContainer(anchorElement) != null);
+		nextTick(align);
 	}, { immediate: true });
 
-	watch([showing, () => props.manualShowing], ([showing, manualShowing]) => {
-		if (manualShowing === true || (manualShowing == null && showing === true)) {
+	watch(isShowing, (visible, wasVisible) => {
+		if (visible) {
 			if (modalRootEl.value != null) {
+				releaseTrap();
 				const { release } = focusTrap(modalRootEl.value, props.hasInteractionWithOtherFocusTrappedEls);
 
 				releaseFocusTrap = release;
 				modalRootEl.value.focus();
 			}
-		} else {
-			releaseFocusTrap?.();
+		} else if (wasVisible) {
+			releaseTrap();
 			focusParent(props.returnFocusTo ?? props.anchorElement, true, false);
 		}
 	}, { immediate: true });
 
 	nextTick(() => {
-		alignObserver.observe(content.value!);
+		if (content.value) alignObserver.observe(content.value);
 	});
 });
 
 onUnmounted(() => {
 	alignObserver.disconnect();
+	// 閉じるトランジションの前に破棄されてもページの inert を解除する。
+	releaseTrap();
 });
 
 defineExpose({
@@ -457,6 +486,10 @@ defineExpose({
 }
 
 .root {
+	--MI-modalSafeAreaTop: var(--MI-safeAreaTop, env(safe-area-inset-top, 0px));
+	// getSafeAreaTop() から px 値を読み取るためのもの
+	scroll-padding-top: var(--MI-modalSafeAreaTop);
+
 	&.dialog {
 		> .content {
 			position: fixed;
@@ -465,12 +498,12 @@ defineExpose({
 			left: 0;
 			right: 0;
 			margin: auto;
-			padding: 32px;
+			padding: max(32px, var(--MI-modalSafeAreaTop)) 32px 32px 32px;
 			display: flex;
 			overflow: auto;
 
 			@media (max-width: 500px) {
-				padding: 16px;
+				padding: max(16px, var(--MI-modalSafeAreaTop)) 16px 16px 16px;
 			}
 		}
 	}

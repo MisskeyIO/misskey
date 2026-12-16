@@ -6687,6 +6687,10 @@ export interface Locale extends ILocale {
          */
         "uiAnimations": string;
         /**
+         * UIのアニメーションをオフにしても、誕生日のユーザーのプロフィールで紙吹雪を表示する
+         */
+        "showBirthdayConfettiWithoutUiAnimations": string;
+        /**
          * ナビゲーションバーに副ボタンを表示
          */
         "showNavbarSubButtons": string;
@@ -8817,6 +8821,10 @@ export interface Locale extends ILocale {
              * コンテンツの削除
              */
             "canDeleteContent": string;
+            /**
+             * ユーザーのフォロー
+             */
+            "canFollow": string;
             /**
              * 完全なアカウントの削除
              */
@@ -11057,6 +11065,10 @@ export interface Locale extends ILocale {
          * アップロードされていないファイルがありますが、破棄してフォームを閉じますか？
          */
         "quitInspiteOfThereAreUnuploadedFilesConfirm": string;
+        /**
+         * 別の書きかけがあるため、このまま閉じると編集中の内容は破棄されます。閉じますか？
+         */
+        "discardDeleteAndEditWithExistingDraftConfirm": string;
         /**
          * ファイルはまだアップロードされていません。ファイルのメニューから、リネームや画像のクロップ、ウォーターマークの付与、圧縮の有無などを設定できます。ファイルはノート投稿時に自動でアップロードされます。
          */
@@ -14371,6 +14383,14 @@ export interface Locale extends ILocale {
          * 元の予約日時
          */
         "originalScheduledAt": string;
+        /**
+         * 保存済みの下書きを編集中です。保存するとこの下書きを更新し、投稿するとこの下書きは削除されます。
+         */
+        "editingSavedDraft": string;
+        /**
+         * 新しいノートとして編集
+         */
+        "detachFromDraft": string;
     };
     /**
      * 二次元コード

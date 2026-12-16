@@ -15,7 +15,8 @@ SPDX-License-Identifier: AGPL-3.0-only
 			scrolling="no"
 			:allow="player.allow == null ? 'autoplay;encrypted-media;fullscreen' : player.allow.filter(x => ['autoplay', 'clipboard-write', 'fullscreen', 'encrypted-media', 'picture-in-picture', 'web-share'].includes(x)).join(';')"
 			:class="$style.playerIframe"
-			:src="transformPlayerUrl(player.url)"
+			:referrerpolicy="playerReferrerPolicy"
+			:src="playerSrc"
 			:style="{ border: 0 }"
 		></iframe>
 		<span v-else>invalid url</span>
@@ -133,6 +134,18 @@ const icon = computed(() => summalyResult.value?.icon ?? null);
 const sitename = computed(() => summalyResult.value?.sitename ?? null);
 const sensitive = computed(() => summalyResult.value?.sensitive ?? false);
 const player = computed(() => summalyResult.value?.player ?? { url: null, width: null, height: null });
+const playerSrc = computed(() => player.value.url ? transformPlayerUrl(player.value.url) : undefined);
+const playerReferrerPolicy = computed(() => {
+	if (!playerSrc.value) return undefined;
+	const { origin, pathname, username, password } = new URL(playerSrc.value);
+	if (username || password || !/^\/embed\/[\w-]+$/.test(pathname)) return undefined;
+	if (origin === 'https://www.youtube.com' || origin === 'https://www.youtube-nocookie.com') {
+		// YouTube requires a Referer; send only the origin cross-origin.
+		// https://developers.google.com/youtube/terms/required-minimum-functionality#embedded-youtube-player
+		return 'strict-origin-when-cross-origin';
+	}
+	return undefined;
+});
 const playerEnabled = ref(false);
 const tweetId = ref<string | null>(null);
 const tweetExpanded = ref(props.detail);

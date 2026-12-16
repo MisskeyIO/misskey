@@ -15,7 +15,13 @@ export const meta = {
 	requireCredential: false,
 	requiredRolePolicy: 'canSearchUsers',
 
-	description: 'Search for users.',
+	limit: {
+		anonymousOnly: true,
+		duration: 60 * 1000,
+		max: 60,
+	},
+
+	description: 'Search for users. When IP rate limiting is enabled, anonymous searches are limited to 60 requests per minute per IPv4 address or IPv6 /64 prefix.',
 
 	res: {
 		type: 'array',

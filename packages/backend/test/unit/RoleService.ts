@@ -5,13 +5,13 @@
 
 process.env.NODE_ENV = 'test';
 
-import { setTimeout } from 'node:timers/promises';
-import { describe, beforeEach, afterEach, test, expect, vi } from 'vitest';
-import type { Mocked } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { setImmediate, setTimeout } from 'node:timers/promises';
+import { In } from 'typeorm';
+import { describe, beforeEach, afterEach, test, expect, assert, vi } from 'vitest';
 import { mockDeep } from 'vitest-mock-extended';
 import { Test } from '@nestjs/testing';
 import * as lolex from '@sinonjs/fake-timers';
-import type { TestingModule } from '@nestjs/testing';
 import { GlobalModule } from '@/GlobalModule.js';
 import { DEFAULT_POLICIES, RoleService } from '@/core/RoleService.js';
 import {
@@ -30,12 +30,329 @@ import { MetaService } from '@/core/MetaService.js';
 import { genAidx } from '@/misc/id/aidx.js';
 import { CacheService } from '@/core/CacheService.js';
 import { IdService } from '@/core/IdService.js';
-import { GlobalEventService } from '@/core/GlobalEventService.js';
+import { GlobalEventService, type InternalEventTypes } from '@/core/GlobalEventService.js';
 import { secureRndstr } from '@/misc/secure-rndstr.js';
 import { NotificationService } from '@/core/NotificationService.js';
 import { RoleCondFormulaValue } from '@/models/Role.js';
 import { UserEntityService } from '@/core/entities/UserEntityService.js';
 import type { Config } from '@/config.js';
+import type { Redis } from 'ioredis';
+import type { TestingModule } from '@nestjs/testing';
+import type { Mocked } from 'vitest';
+
+describe('RoleService assignment cache', () => {
+	const assignment: MiRoleAssignment = {
+		id: 'assignment-1', userId: 'user-1', roleId: 'role-1',
+		createdAt: new Date(0), expiresAt: null, memo: null, user: null, role: null,
+	};
+	const redis = new EventEmitter();
+	const findAssignments = vi.fn<RoleAssignmentsRepository['findBy']>();
+	const findAssignment = vi.fn<RoleAssignmentsRepository['findOneBy']>();
+	const findUpdatedAssignment = vi.fn<RoleAssignmentsRepository['findOneByOrFail']>();
+	const updateAssignment = vi.fn<RoleAssignmentsRepository['update']>();
+	const findRoles = vi.fn<RolesRepository['findBy']>();
+	const publish = vi.fn(notify);
+	const createNotification = vi.fn();
+	let app: TestingModule;
+	let service: RoleService;
+
+	function notify<K extends keyof InternalEventTypes>(type: K, body: InternalEventTypes[K]) {
+		redis.emit('message', 'internal', JSON.stringify({ channel: 'internal', message: { type, body } }));
+	}
+
+	beforeEach(async () => {
+		findAssignments.mockReset().mockResolvedValue([]);
+		findAssignment.mockReset().mockResolvedValue(assignment);
+		findUpdatedAssignment.mockReset().mockResolvedValue(assignment);
+		updateAssignment.mockReset().mockResolvedValue({ affected: 1, generatedMaps: [], raw: [] });
+		findRoles.mockReset().mockResolvedValue([]);
+		publish.mockClear();
+		createNotification.mockClear();
+		app = await Test.createTestingModule({
+			providers: [
+				RoleService,
+				UserEntityService,
+				{ provide: DI.config, useValue: { host: 'local', url: '' } },
+				{ provide: DI.redisForSub, useValue: redis },
+				{ provide: DI.roleAssignmentsRepository, useValue: {
+					findBy: findAssignments, findOneBy: findAssignment, update: updateAssignment,
+					findOneByOrFail: findUpdatedAssignment, insertOne: async () => assignment,
+				} },
+				{ provide: DI.rolesRepository, useValue: {
+					findBy: findRoles, findOneByOrFail: async () => ({ isPublic: true }), update: vi.fn(),
+				} },
+				{ provide: DI.usersRepository, useValue: { findOneByOrFail: async () => ({ host: null }) } },
+				{ provide: GlobalEventService, useValue: { publishInternalEvent: publish } },
+				{ provide: NotificationService.name, useValue: { createNotification } },
+				{ provide: CacheService, useValue: { findUserById: async (id: string) => ({ id }) } },
+			],
+		}).useMocker(() => mockDeep()).compile();
+		service = app.get(RoleService);
+		await service.onModuleInit();
+	});
+
+	afterEach(async () => {
+		vi.useRealTimers();
+		await app.close();
+	});
+
+	test.each(['userRoleAssigned', 'userRoleUnassigned'] as const)('一括取得でロール一覧を待つ間の %s を反映する', async type => {
+		const roles = Promise.withResolvers<MiRole[]>();
+		findRoles.mockReturnValueOnce(roles.promise);
+		findAssignments.mockResolvedValueOnce(type === 'userRoleAssigned' ? [] : [assignment]);
+		const prefetch = service.prefetchBadgeRoles(['user-1', 'user-2', 'user-1']);
+		await setImmediate();
+		notify(type, assignment);
+		roles.resolve([]);
+		await prefetch;
+
+		expect(await service.getUserAssigns('user-1')).toEqual(type === 'userRoleAssigned' ? [assignment] : []);
+		expect(await service.getUserAssigns('user-2')).toEqual([]);
+		expect(findAssignments).toHaveBeenCalledExactlyOnceWith({ userId: In(['user-1', 'user-2']) });
+	});
+
+	test.each(['userRoleAssigned', 'userRoleUnassigned'] as const)('個別と一括の並行取得中の %s を両方に反映する', async type => {
+		const rows = Promise.withResolvers<MiRoleAssignment[]>();
+		findAssignments.mockReturnValueOnce(rows.promise);
+		const single = service.getUserAssigns('user-1');
+		const batch = service.prefetchBadgeRoles(['user-1', 'user-2']);
+		await setImmediate();
+		notify(type, assignment);
+		rows.resolve(type === 'userRoleAssigned' ? [] : [assignment]);
+
+		const expected = type === 'userRoleAssigned' ? [assignment] : [];
+		expect(await single).toEqual(expected);
+		await batch;
+		expect(await service.getUserAssigns('user-1')).toEqual(expected);
+		expect(await service.getUserAssigns('user-2')).toEqual([]);
+		expect(findAssignments).toHaveBeenNthCalledWith(2, { userId: In(['user-2']) });
+		expect(findAssignments).toHaveBeenCalledTimes(2);
+	});
+
+	test('割当取得中に削除されたロールのバッジを返さない', async () => {
+		const role = Object.assign(new MiRole(), { id: 'role-1', name: 'deleted', asBadge: true, isPublic: true });
+		findRoles.mockResolvedValueOnce([role]);
+		await service.getRoles();
+		const rows = Promise.withResolvers<MiRoleAssignment[]>();
+		findAssignments.mockReturnValueOnce(rows.promise);
+		const badges = service.getUserBadgeRoles('user-1', true);
+		await setImmediate();
+		expect(findAssignments).toHaveBeenCalledOnce();
+		notify('roleDeleted', role);
+		rows.resolve([assignment]);
+		expect(await badges).toEqual([]);
+		expect(findRoles).toHaveBeenCalledOnce();
+	});
+
+	test('取得結果に含まれる付与と連続する変更を二重に追加しない', async () => {
+		const rows = Promise.withResolvers<MiRoleAssignment[]>();
+		findAssignments.mockReturnValueOnce(rows.promise);
+		const batch = service.prefetchBadgeRoles(['user-1']);
+		const single = service.getUserAssigns('user-1');
+		await setImmediate();
+		notify('userRoleAssigned', assignment);
+		notify('userRoleUnassigned', assignment);
+		notify('userRoleAssigned', assignment);
+		rows.resolve([assignment]);
+		await batch;
+		expect(await single).toEqual([assignment]);
+		notify('userRoleAssigned', assignment);
+		expect(await service.getUserAssigns('user-1')).toEqual([assignment]);
+		expect(findAssignments).toHaveBeenCalledTimes(1);
+	});
+
+	test('一括取得中の変更後も公開範囲、表示順、期限と条件を再評価し、5分で再取得する', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		const base = Object.assign(new MiRole(), { id: 'role-1', name: 'base', asBadge: true, isPublic: true, displayOrder: 1 });
+		const hidden = Object.assign(new MiRole(), { id: 'role-2', name: 'hidden', asBadge: true, isPublic: false, displayOrder: 2 });
+		const conditional = Object.assign(new MiRole(), {
+			id: 'role-3', name: 'conditional', asBadge: true, isPublic: true, displayOrder: 3,
+			target: 'conditional', condFormula: { type: 'roleAssignedTo', roleId: base.id },
+		});
+		findRoles.mockResolvedValueOnce([base, hidden, conditional]);
+		const rows = Promise.withResolvers<MiRoleAssignment[]>();
+		findAssignments.mockReturnValueOnce(rows.promise);
+		const batch = service.prefetchBadgeRoles(['user-1', 'user-2']);
+		await setImmediate();
+		notify('userRoleAssigned', { ...assignment, expiresAt: new Date(Date.now() + 1000) });
+		notify('userRoleAssigned', { ...assignment, id: 'assignment-2', roleId: hidden.id });
+		notify('userRoleUnassigned', { ...assignment, id: 'assignment-3', userId: 'user-2' });
+		rows.resolve([assignment, { ...assignment, id: 'assignment-3', userId: 'user-2' }]);
+		await batch;
+
+		const badges = async (publicOnly: boolean) => (await service.getUserBadgeRoles('user-1', publicOnly)).map(role => role.name);
+		expect(await badges(true)).toEqual(['conditional', 'base']);
+		expect(await badges(false)).toEqual(['conditional', 'hidden', 'base']);
+		expect(await service.getUserAssigns('user-2')).toEqual([]);
+		vi.advanceTimersByTime(1000);
+		expect(await badges(false)).toEqual(['hidden']);
+		vi.advanceTimersByTime(299000);
+		await service.prefetchBadgeRoles(['user-1', 'user-2']);
+		expect(findAssignments).toHaveBeenCalledTimes(1);
+		vi.advanceTimersByTime(1);
+		await service.prefetchBadgeRoles(['user-1', 'user-2']);
+		expect(findAssignments).toHaveBeenCalledTimes(2);
+		expect(findRoles).toHaveBeenCalledTimes(1);
+	});
+
+	test('失敗後は取得中の通知を破棄して再取得できる', async () => {
+		const error = new Error('query failed');
+		findAssignments.mockRejectedValueOnce(error);
+		const batch = service.prefetchBadgeRoles(['user-1', 'user-2']);
+		notify('userRoleAssigned', assignment);
+		await expect(batch).rejects.toBe(error);
+		await service.prefetchBadgeRoles(['user-1', 'user-2']);
+		expect(await service.getUserAssigns('user-1')).toEqual([]);
+		expect(findAssignments).toHaveBeenNthCalledWith(2, { userId: In(['user-1', 'user-2']) });
+		expect(findAssignments).toHaveBeenCalledTimes(2);
+	});
+
+	test('別の一括取得が失敗しても packMany は個別取得と再問い合わせを共有し、利用者とバッジを返す', async () => {
+		const users = app.get(UserEntityService);
+		users['roleService'] = service;
+		users['customEmojiService'] = mockDeep<UserEntityService['customEmojiService']>({ populateEmojis: async () => ({}) });
+		const user = new MiUser({ id: 'user-1', username: 'user-1', host: null, avatarDecorations: [], emojis: [] });
+		const error = new Error('batch failed');
+		findAssignments.mockRejectedValueOnce(error).mockResolvedValueOnce([assignment]);
+		findRoles.mockResolvedValueOnce([Object.assign(new MiRole(), { id: 'role-1', name: 'badge', asBadge: true, isPublic: true })]);
+		const [batch, packed, single] = await Promise.allSettled([
+			service.prefetchBadgeRoles(['user-1', 'user-2']),
+			users.packMany([user], null),
+			service.getUserAssigns('user-1'),
+		]);
+		expect(batch).toEqual({ status: 'rejected', reason: error });
+		expect(packed).toMatchObject({ status: 'fulfilled', value: [{ id: 'user-1', badgeRoles: [{ name: 'badge' }] }] });
+		expect(single).toEqual({ status: 'fulfilled', value: [assignment] });
+		expect(await service.getUserAssigns('user-1')).toEqual([assignment]);
+		expect(findAssignments.mock.calls).toEqual([[{ userId: In(['user-1', 'user-2']) }], [{ userId: 'user-1' }]]);
+		expect(findRoles).toHaveBeenCalledOnce();
+	});
+
+	test('個別の再問い合わせも失敗したら全員にその例外を返し、次の取得を妨げない', async () => {
+		const batchError = new Error('batch failed');
+		const retryError = new Error('retry failed');
+		findAssignments.mockRejectedValueOnce(batchError).mockRejectedValueOnce(retryError).mockResolvedValueOnce([assignment]);
+		await Promise.all([
+			expect(service.prefetchBadgeRoles(['user-1'])).rejects.toBe(batchError),
+			expect(service.getUserAssigns('user-1')).rejects.toBe(retryError),
+			expect(service.getUserAssigns('user-1')).rejects.toBe(retryError),
+		]);
+		expect(findAssignments).toHaveBeenCalledTimes(2);
+		expect(await service.getUserAssigns('user-1')).toEqual([assignment]);
+		expect(findAssignments).toHaveBeenCalledTimes(3);
+	});
+
+	test('個別取得の失敗を一括取得と誤認して再試行しない', async () => {
+		const error = new Error('single failed');
+		findAssignments.mockRejectedValueOnce(error);
+		await Promise.all([
+			expect(service.getUserAssigns('user-1')).rejects.toBe(error),
+			expect(service.getUserAssigns('user-1')).rejects.toBe(error),
+		]);
+		expect(findAssignments).toHaveBeenCalledExactlyOnceWith({ userId: 'user-1' });
+	});
+
+	test.each(['個別', '一括'])('一括取得の失敗後に別の%s取得が始まっていたら合流し、再失敗をそのまま返す', async kind => {
+		const firstError = new Error('first batch failed');
+		const nextError = new Error('next query failed');
+		findAssignments.mockRejectedValueOnce(firstError).mockRejectedValueOnce(nextError);
+		const first = service.prefetchBadgeRoles(['user-1']);
+		// 個別取得のエラー処理より先に次のリクエストを開始する。
+		const pending = service['pendingRoleAssignments'].get('user-1');
+		assert.isDefined(pending);
+		const next = pending.result.catch(async () => {
+			if (kind === '個別') await service.getUserAssigns('user-1');
+			else await service.prefetchBadgeRoles(['user-1', 'user-2']);
+		});
+		await Promise.all([
+			expect(first).rejects.toBe(firstError),
+			expect(next).rejects.toBe(nextError),
+			expect(service.getUserAssigns('user-1')).rejects.toBe(nextError),
+		]);
+		expect(findAssignments.mock.calls).toEqual([
+			[{ userId: In(['user-1']) }],
+			[{ userId: kind === '個別' ? 'user-1' : In(['user-1', 'user-2']) }],
+		]);
+	});
+
+	test.each([
+		{ before: null, after: 1000 },
+		{ before: 2000, after: 1000 },
+		{ before: 1000, after: 2000 },
+		{ before: 1000, after: null },
+	])('有効な割当の期限を $before から $after に変更すると、付与通知なしでキャッシュを更新する', async ({ before, after }) => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		const existing = { ...assignment, expiresAt: before == null ? null : new Date(Date.now() + before) };
+		const expiresAt = after == null ? null : new Date(Date.now() + after);
+		findAssignment.mockResolvedValueOnce(existing);
+		findAssignments.mockResolvedValueOnce([existing]);
+		await service.prefetchBadgeRoles(['user-1']);
+		await service.assign('user-1', 'role-1', null, expiresAt);
+
+		const updated = { ...assignment, expiresAt };
+		expect(await service.getUserAssigns('user-1')).toEqual([updated]);
+		vi.advanceTimersByTime(1000);
+		expect(await service.getUserAssigns('user-1')).toEqual(after === 1000 ? [] : [updated]);
+		expect(findAssignments).toHaveBeenCalledOnce();
+		expect(findUpdatedAssignment).not.toHaveBeenCalled();
+		expect(updateAssignment).toHaveBeenCalledExactlyOnceWith(assignment.id, { expiresAt, memo: null });
+		expect(publish).toHaveBeenCalledExactlyOnceWith('userRoleAssignmentUpdated', {
+			id: assignment.id, userId: assignment.userId, expiresAt, memo: null,
+		});
+		expect(createNotification).not.toHaveBeenCalled();
+	});
+
+	test('一括取得と個別取得が待つ間に期限が延長されたら古い取得結果より更新を優先する', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		const existing = { ...assignment, expiresAt: new Date(Date.now() + 1000) };
+		const rows = Promise.withResolvers<MiRoleAssignment[]>();
+		findAssignment.mockResolvedValueOnce(existing);
+		findAssignments.mockReturnValueOnce(rows.promise);
+		const batch = service.prefetchBadgeRoles(['user-1']);
+		const single = service.getUserAssigns('user-1');
+		await setImmediate();
+		await service.assign('user-1', 'role-1', 'updated', null);
+		vi.advanceTimersByTime(1000);
+		rows.resolve([existing]);
+		await batch;
+		expect(await single).toEqual([{ ...assignment, memo: 'updated' }]);
+		expect(await service.getUserAssigns('user-1')).toEqual([{ ...assignment, memo: 'updated' }]);
+		expect(findAssignments).toHaveBeenCalledOnce();
+		expect(createNotification).not.toHaveBeenCalled();
+	});
+
+	test('更新前に割当が削除されていたら変更を配信しない', async () => {
+		updateAssignment.mockResolvedValueOnce({ affected: 0, generatedMaps: [], raw: [] });
+		await service.assign('user-1', 'role-1', null, new Date(Date.now() + 1000));
+		expect(publish).not.toHaveBeenCalled();
+		expect(createNotification).not.toHaveBeenCalled();
+	});
+
+	test('取得中の期限変更は直前の付与を保持し、解除済みの割当は復活させない', async () => {
+		const rows = Promise.withResolvers<MiRoleAssignment[]>();
+		findAssignments.mockReturnValueOnce(rows.promise);
+		const single = service.getUserAssigns('user-1');
+		const updated = { ...assignment, expiresAt: new Date(Date.now() + 60000) };
+		const other = { ...assignment, id: 'assignment-2', roleId: 'role-2' };
+		notify('userRoleAssigned', assignment);
+		notify('userRoleAssignmentUpdated', updated);
+		notify('userRoleUnassigned', other);
+		notify('userRoleAssignmentUpdated', other);
+		rows.resolve([other]);
+		expect(await single).toEqual([updated]);
+		notify('userRoleUnassigned', assignment);
+		notify('userRoleAssignmentUpdated', updated);
+		expect(await service.getUserAssigns('user-1')).toEqual([]);
+		expect(findAssignments).toHaveBeenCalledOnce();
+	});
+
+	test.each([null, { ...assignment, expiresAt: new Date(0) }])('新規付与または期限切れからの再付与では従来どおり通知する (%#)', async existing => {
+		findAssignment.mockResolvedValueOnce(existing);
+		await service.assign('user-1', 'role-1');
+		expect(publish).toHaveBeenCalledExactlyOnceWith('userRoleAssigned', assignment);
+		expect(createNotification).toHaveBeenCalledExactlyOnceWith('user-1', 'roleAssigned', { roleId: 'role-1' });
+	});
+});
 
 describe('RoleService', () => {
 	let app: TestingModule;
@@ -100,12 +417,12 @@ describe('RoleService', () => {
 		return await roleAssignmentsRepository.findOneByOrFail({ id });
 	}
 
-	async function createInlinePolicy(data: Partial<MiUserInlinePolicy>) {
+	async function createInlinePolicy(data: Partial<MiUserInlinePolicy> & Pick<MiUserInlinePolicy, 'userId'>) {
 		const id = genAidx(Date.now());
 
 		await userInlinePoliciesRepository.insert({
 			id,
-			userId: data.userId!,
+			userId: data.userId,
 			policy: data.policy ?? 'driveCapacityMb',
 			operation: data.operation ?? 'set',
 			value: data.value ?? null,
@@ -416,7 +733,7 @@ describe('RoleService', () => {
 
 			await userInlinePoliciesRepository.update({ id: inlinePolicy.id }, { value: false });
 
-			await (roleService as any).onMessage('internal', JSON.stringify({
+			app.get<Redis>(DI.redisForSub).emit('message', app.get<Config>(DI.config).host, JSON.stringify({
 				channel: 'internal',
 				message: {
 					type: 'userInlinePoliciesUpdated',
@@ -458,6 +775,25 @@ describe('RoleService', () => {
 	});
 
 	describe('getUserBadgeRoles', () => {
+		test('一括取得は未取得のユーザーだけを選び、キャッシュ中も期限と条件付きバッジを再評価する', async () => {
+			const [warm, target, other] = await Promise.all([createUser(), createUser(), createUser()]);
+			const base = await createRole({ name: 'base', asBadge: false });
+			await createConditionalRole({ id: aidx(), type: 'roleAssignedTo', roleId: base.id }, {
+				name: 'conditional', asBadge: true, isPublic: true,
+			});
+			await assignRole({ userId: target.id, roleId: base.id, expiresAt: new Date(Date.now() + 1000) });
+			await roleService.getUserAssigns(warm.id);
+			const find = vi.spyOn(roleAssignmentsRepository, 'findBy');
+			await roleService.prefetchBadgeRoles([warm.id, target.id, other.id, target.id]);
+			expect(find).toHaveBeenCalledExactlyOnceWith({ userId: In([target.id, other.id]) });
+			expect((await roleService.getUserBadgeRoles(target.id, true)).map(role => role.name)).toEqual(['conditional']);
+			expect(await roleService.getUserBadgeRoles(other.id, true)).toEqual([]);
+			clock.tick(1000);
+			expect(await roleService.getUserBadgeRoles(target.id, true)).toEqual([]);
+			await roleService.prefetchBadgeRoles([target.id, other.id]);
+			expect(find).toHaveBeenCalledTimes(1);
+		});
+
 		test('手動アサイン済みのバッジロールのみが返る', async () => {
 			const user = await createUser();
 			const badgeRole = await createRole({ name: 'badge', asBadge: true });
@@ -537,7 +873,7 @@ describe('RoleService', () => {
 
 	describe('getModeratorIds', () => {
 		test('includeAdmins = false, includeRoot = false, excludeExpire = false', async () => {
-			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, rootUser] = await Promise.all([
+			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, _rootUser] = await Promise.all([
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
@@ -563,7 +899,7 @@ describe('RoleService', () => {
 		});
 
 		test('includeAdmins = false, includeRoot = false, excludeExpire = true', async () => {
-			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, rootUser] = await Promise.all([
+			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, _rootUser] = await Promise.all([
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
@@ -589,7 +925,7 @@ describe('RoleService', () => {
 		});
 
 		test('includeAdmins = true, includeRoot = false, excludeExpire = false', async () => {
-			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, rootUser] = await Promise.all([
+			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, _rootUser] = await Promise.all([
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
@@ -615,7 +951,7 @@ describe('RoleService', () => {
 		});
 
 		test('includeAdmins = true, includeRoot = false, excludeExpire = true', async () => {
-			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, rootUser] = await Promise.all([
+			const [adminUser1, adminUser2, modeUser1, modeUser2, normalUser1, normalUser2, _rootUser] = await Promise.all([
 				createUser(), createUser(), createUser(), createUser(), createUser(), createUser(), createRoot(),
 			]);
 
@@ -826,7 +1162,7 @@ describe('RoleService', () => {
 				id: aidx(),
 				type: 'isCat',
 			});
-			const role3 = await createConditionalRole({
+			await createConditionalRole({
 				id: aidx(),
 				type: 'isSuspended',
 			});
@@ -861,7 +1197,7 @@ describe('RoleService', () => {
 				id: aidx(),
 				type: 'isCat',
 			});
-			const role3 = await createConditionalRole({
+			await createConditionalRole({
 				id: aidx(),
 				type: 'isSuspended',
 			});
@@ -891,7 +1227,7 @@ describe('RoleService', () => {
 				id: aidx(),
 				type: 'isBot',
 			});
-			const role2 = await createConditionalRole({
+			await createConditionalRole({
 				id: aidx(),
 				type: 'isCat',
 			});
@@ -1252,12 +1588,11 @@ describe('RoleService', () => {
 			});
 			expect(assignments).toHaveLength(1);
 
-			expect(notificationService.createNotification).toHaveBeenCalled();
-			expect(notificationService.createNotification.mock.lastCall![0]).toBe(user.id);
-			expect(notificationService.createNotification.mock.lastCall![1]).toBe('roleAssigned');
-			expect(notificationService.createNotification.mock.lastCall![2]).toEqual({
-				roleId: role.id,
-			});
+			expect(notificationService.createNotification.mock.lastCall?.slice(0, 3)).toEqual([
+				user.id,
+				'roleAssigned',
+				{ roleId: role.id },
+			]);
 		});
 
 		test('非公開ロールの場合は通知されない', async () => {

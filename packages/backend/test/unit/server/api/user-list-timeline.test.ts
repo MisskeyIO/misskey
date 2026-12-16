@@ -14,6 +14,8 @@ import { QueryService } from '@/core/QueryService.js';
 import ActiveUsersChart from '@/core/chart/charts/active-users.js';
 import { NoteEntityService } from '@/core/entities/NoteEntityService.js';
 import { DI } from '@/di-symbols.js';
+import { MiChannel } from '@/models/Channel.js';
+import { MiChannelMuting } from '@/models/ChannelMuting.js';
 import { MiDriveFile } from '@/models/DriveFile.js';
 import { MiNote } from '@/models/Note.js';
 import { MiUser } from '@/models/User.js';
@@ -67,6 +69,52 @@ describe('リストタイムラインのDB取得', () => {
 
 	afterAll(async () => {
 		await app.close();
+	});
+
+	test('IDから日時を読み取れなくてもID範囲と新着順を保つ', async () => {
+		const parse = vi.spyOn(app.get(IdService), 'parse').mockImplementationOnce(() => {
+			throw new Error('Unknown timestamp');
+		});
+		const result = await endpoint.exec({ listId, sinceId: '0001', limit: 2 }, viewer, null);
+		expect(parse).toHaveBeenCalledWith('0001');
+		expect(result.map((note: { id: string }) => note.id)).toEqual(['0005', '0006']);
+	});
+
+	test('チャンネルをミュートすると投稿とそのリノートを除いてページを補充する', async () => {
+		const channelId = 'channel1';
+		const otherList = 'list2';
+		await db.getRepository(MiUserList).insert({ id: otherList, userId: viewer.id, name: 'channels' });
+		await db.getRepository(MiUserListMembership).insert({
+			id: 'membership2', userListId: otherList, userListUserId: viewer.id, userId: 'other',
+		});
+		await db.getRepository(MiChannel).insert({ id: channelId, name: 'channel' });
+		await db.getRepository(MiNote).insert([
+			{ id: '0010', userId: 'other', text: 'before', visibility: 'public' },
+			{ id: '0011', userId: 'other', text: 'in channel', visibility: 'public', channelId },
+			{ id: '0012', userId: 'other', visibility: 'public', renoteId: '0011', renoteUserId: 'other', renoteChannelId: channelId },
+			{ id: '0013', userId: 'other', text: 'after', visibility: 'public' },
+		]);
+
+		async function readPage(params: { sinceId?: string; untilId?: string; limit: number }) {
+			const notes: Pick<MiNote, 'id'>[] = await endpoint.exec({ listId: otherList, ...params }, viewer, null);
+			return notes.map(note => note.id);
+		}
+
+		const latest = { limit: 2 };
+		const newer = { sinceId: '0010', limit: 1 };
+		const past = { untilId: '0013', limit: 1 };
+		expect(await readPage(newer)).toEqual(['0011']);
+		expect(await readPage(past)).toEqual(['0012']);
+
+		const mutings = db.getRepository(MiChannelMuting);
+		await mutings.insert({ id: 'mute1', userId: viewer.id, channelId });
+		try {
+			expect(await readPage(latest)).toEqual(['0013', '0010']);
+			expect(await readPage(newer)).toEqual(['0013']);
+			expect(await readPage(past)).toEqual(['0010']);
+		} finally {
+			await mutings.delete({ id: 'mute1' });
+		}
 	});
 
 	test.each([

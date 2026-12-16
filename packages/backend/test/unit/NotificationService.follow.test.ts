@@ -78,7 +78,7 @@ function setup() {
 	return { service, push, events, webPush, row, users, redis };
 }
 
-test.for(['packing', 'removed', 'replaced', 'read', 'unavailable', 'read-error', 'push', 'retained'])('checks a pending follow notification at dispatch (%s)', async (mode, { onTestFinished }) => {
+test.for(['packing', 'removed', 'replaced', 'read', 'unavailable', 'read-error', 'push-error', 'push', 'retained'])('checks a pending follow notification at dispatch (%s)', async (mode, { onTestFinished }) => {
 	const { service, push, events, webPush, row, users, redis } = setup();
 	onTestFinished(() => {
 		service.dispose();
@@ -92,12 +92,14 @@ test.for(['packing', 'removed', 'replaced', 'read', 'unavailable', 'read-error',
 	row.replaced = mode === 'replaced';
 	row.read = mode === 'read';
 	if (mode === 'read-error') redis.get.mockRejectedValueOnce(new Error('Read position unavailable'));
+	if (mode === 'push-error') vi.spyOn(push, 'pushNotification').mockRejectedValueOnce(new Error('Push unavailable'));
 	row.deleteDuringPush = mode === 'push';
 	unread.delivery.resolve();
 	await new Promise<void>(resolve => setImmediate(resolve));
 
 	const deliver = mode === 'retained' || mode === 'push';
-	expect(events.publishMainStream.mock.calls.filter(call => call[1] === 'unreadNotification')).toHaveLength(deliver ? 1 : 0);
+	expect(events.publishMainStream.mock.calls.filter(call => call[1] === 'unreadNotification')).toHaveLength(deliver || mode === 'push-error' ? 1 : 0);
+	if (mode === 'push-error') expect(push.pushNotification).toHaveBeenCalledOnce();
 	expect(users.findOneByOrFail).toHaveBeenCalledTimes(deliver ? 1 : 0);
 	expect(webPush.sendNotification).toHaveBeenCalledTimes(mode === 'retained' ? 1 : 0);
 	if (mode === 'retained') expect(redis.xrange).toHaveBeenCalledWith(timeline, streamId, streamId);

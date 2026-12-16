@@ -230,9 +230,9 @@ export class NotificationService implements OnApplicationShutdown {
 			if (checkFollow && !await checkFollow()) return;
 			this.globalEventService.publishMainStream(notifieeId, 'unreadNotification', packed);
 			if (checkFollow) {
-				this.pushNotificationService.pushNotification(notifieeId, 'notification', packed, checkFollow);
+				await this.pushNotificationService.pushNotification(notifieeId, 'notification', packed, checkFollow);
 			} else {
-				this.pushNotificationService.pushNotification(notifieeId, 'notification', packed);
+				await this.pushNotificationService.pushNotification(notifieeId, 'notification', packed);
 			}
 
 			if (type === 'follow') this.emailNotificationFollow(notifieeId, await this.usersRepository.findOneByOrFail({ id: notifierId! }));

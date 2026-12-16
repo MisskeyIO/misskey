@@ -50,4 +50,49 @@ describe('notes/search-by-tag', () => {
 		assert.deepStrictEqual(await searchIds({ query, sinceId: first.id }, viewer), [direct.id, reply.id]);
 		assert.deepStrictEqual(await searchIds({ query, untilId: reply.id, limit: 1 }, viewer), [direct.id]);
 	});
+
+	test('単一タグの先頭ページを除外後の結果で満たし、検索条件とカーソルに沿って返す', async () => {
+		const [viewer, muted, blocker, followed] = await Promise.all([signup(), signup(), signup(), signup()]);
+		assert.strictEqual((await api('mute/create', { userId: muted.id }, viewer)).status, 204);
+		assert.strictEqual((await api('blocking/create', { userId: viewer.id }, blocker)).status, 200);
+		assert.strictEqual((await api('following/create', { userId: followed.id }, viewer)).status, 200);
+
+		const tag = 'firstpagefill';
+		const sparseTag = 'firstpagesparse';
+		const emptyTag = 'firstpagehidden';
+		const text = `#${tag}`;
+		const pageSize = 10;
+		const oldest = await post(author, { text: `oldest ${text} #${sparseTag}` });
+		const nextOldest = await post(author, { text: `next ${text} #${sparseTag}` });
+		const visibleIds = [oldest.id, nextOldest.id];
+		for (let index = 0; index < 7; index++) {
+			visibleIds.push((await post(author, { text: `note ${index} ${text}` })).id);
+		}
+		visibleIds.push((await post(author, { text, visibility: 'home' })).id);
+		visibleIds.push((await post(author, { text, visibility: 'specified', visibleUserIds: [viewer.id] })).id);
+		visibleIds.push((await post(followed, { text, visibility: 'followers' })).id);
+
+		const excludedText = `${text} #${sparseTag} #${emptyTag}`;
+		await post(author, { text: excludedText, visibility: 'specified', visibleUserIds: [followed.id] });
+		await post(author, { text: excludedText, visibility: 'followers' });
+		await post(blocker, { text: excludedText });
+		for (let index = 0; index < pageSize - 3; index++) {
+			await post(muted, { text: `muted ${index} ${excludedText}` });
+		}
+		const reply = await post(author, { text, replyId: oldest.id });
+		const quote = await post(author, { text, renoteId: oldest.id });
+
+		const newestFirst = visibleIds.toReversed();
+		assert.deepStrictEqual(await searchIds({ tag }, viewer), [quote.id, reply.id, ...newestFirst.slice(0, pageSize - 2)]);
+
+		const filtered = { tag, reply: false, renote: false };
+		const firstPage = await searchIds(filtered, viewer);
+		assert.deepStrictEqual(firstPage, newestFirst.slice(0, pageSize));
+		const boundary = firstPage[pageSize - 1];
+		assert.deepStrictEqual(await searchIds({ ...filtered, untilId: boundary }, viewer), [nextOldest.id, oldest.id]);
+		assert.deepStrictEqual(await searchIds({ ...filtered, sinceId: boundary }, viewer), newestFirst.slice(0, pageSize - 1).toReversed());
+
+		assert.deepStrictEqual(await searchIds({ tag: sparseTag }, viewer), [nextOldest.id, oldest.id]);
+		assert.deepStrictEqual(await searchIds({ tag: emptyTag }, viewer), []);
+	});
 });

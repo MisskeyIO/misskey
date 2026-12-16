@@ -1,7 +1,7 @@
 import { describe, test, beforeAll } from 'vitest';
 import assert, { rejects, strictEqual } from 'node:assert';
 import * as Misskey from 'misskey-js';
-import { createAccount, deepStrictEqualWithExcludedFields, fetchAdmin, type LoginUser, resolveRemoteNote, resolveRemoteUser, sleep } from './utils.js';
+import { checkFollowState, createAccount, deepStrictEqualWithExcludedFields, fetchAdmin, type LoginUser, resolveRemoteNote, resolveRemoteUser, sleep, waitForFederation } from './utils.js';
 
 const [aAdmin, bAdmin] = await Promise.all([
 	fetchAdmin('a.test'),
@@ -139,13 +139,16 @@ describe('User', () => {
 
 			test('Becoming a cat is sent to their followers', async () => {
 				await bob.client.request('following/create', { userId: aliceInB.id });
-				await sleep();
+				await checkFollowState(bob, aliceInB.id, alice, bobInA.id, true);
 
 				await alice.client.request('i/update', { isCat: true });
-				await sleep();
-
-				const res = await bob.client.request('users/show', { userId: aliceInB.id });
-				strictEqual(res.isCat, true);
+				const user = await waitForFederation(
+					'isCat === true in users/show on the follower instance',
+					() => bob.client.request('users/show', { userId: aliceInB.id }),
+					user => user.isCat === true,
+				);
+				strictEqual(user.id, aliceInB.id);
+				strictEqual(user.isCat, true);
 			});
 		});
 
@@ -161,6 +164,11 @@ describe('User', () => {
 				aliceInB = await resolveRemoteUser('a.test', alice.id, bob);
 
 				await bob.client.request('following/create', { userId: aliceInB.id });
+				await waitForFederation(
+					'follow relationship present in users/following before pinning notes',
+					() => bob.client.request('users/following', { userId: bob.id }),
+					following => following.some(v => v.followeeId === aliceInB.id),
+				);
 			});
 
 			test('Pinning localOnly Note is not delivered', async () => {
@@ -186,20 +194,26 @@ describe('User', () => {
 			test('Pinning normal Note is delivered', async () => {
 				pinnedNote = (await alice.client.request('notes/create', { text: 'a' })).createdNote;
 				await alice.client.request('i/pin', { noteId: pinnedNote.id });
-				await sleep();
 
-				const _aliceInB = await bob.client.request('users/show', { userId: aliceInB.id });
-				strictEqual(_aliceInB.pinnedNoteIds.length, 1);
+				const user = await waitForFederation(
+					'one pinned note in users/show on the follower instance',
+					() => bob.client.request('users/show', { userId: aliceInB.id }),
+					user => user.pinnedNoteIds.length === 1,
+				);
 				const pinnedNoteInB = await resolveRemoteNote('a.test', pinnedNote.id, bob);
-				strictEqual(_aliceInB.pinnedNotes[0].id, pinnedNoteInB.id);
+				strictEqual(user.pinnedNoteIds[0], pinnedNoteInB.id);
+				strictEqual(user.pinnedNotes[0].id, pinnedNoteInB.id);
 			});
 
 			test('Unpinning normal Note is delivered', async () => {
 				await alice.client.request('i/unpin', { noteId: pinnedNote.id });
-				await sleep();
-
-				const _aliceInB = await bob.client.request('users/show', { userId: aliceInB.id });
-				strictEqual(_aliceInB.pinnedNoteIds.length, 0);
+				const user = await waitForFederation(
+					'pinnedNoteIds to be empty in users/show on the follower instance',
+					() => bob.client.request('users/show', { userId: aliceInB.id }),
+					user => user.pinnedNoteIds.length === 0,
+				);
+				strictEqual(user.pinnedNoteIds.length, 0);
+				strictEqual(user.pinnedNotes.length, 0);
 			});
 		});
 	});
@@ -220,32 +234,15 @@ describe('User', () => {
 			]);
 		});
 
-		// Follow, Accept and Undo are delivered asynchronously. Retry only while the lists disagree with the expected state.
-		async function checkFollowState(expected: boolean) {
-			const deadline = performance.now() + 5000;
-			for (;;) {
-				const [following, followers] = await Promise.all([
-					alice.client.request('users/following', { userId: alice.id }),
-					bob.client.request('users/followers', { userId: bob.id }),
-				]);
-				const inFollowing = following.some(v => v.followeeId === bobInA.id);
-				const inFollowers = followers.some(v => v.followerId === aliceInB.id);
-				if ((inFollowing === expected && inFollowers === expected) || performance.now() >= deadline) {
-					strictEqual(inFollowing, expected, 'users/following on a.test');
-					strictEqual(inFollowers, expected, 'users/followers on b.test');
-					return;
-				}
-				await sleep(100);
-			}
-		}
-
 		describe('Follow a.test ==> b.test', () => {
 			beforeAll(async () => {
 				await alice.client.request('following/create', { userId: bobInA.id });
 			});
 
 			test('Check consistency with `users/following` and `users/followers` endpoints', async () => {
-				await checkFollowState(true);
+				const [following, followers] = await checkFollowState(alice, bobInA.id, bob, aliceInB.id, true);
+				strictEqual(following.filter(v => v.followerId === alice.id && v.followeeId === bobInA.id).length, 1, 'users/following on a.test');
+				strictEqual(followers.filter(v => v.followerId === aliceInB.id && v.followeeId === bob.id).length, 1, 'users/followers on b.test');
 			});
 		});
 
@@ -255,7 +252,9 @@ describe('User', () => {
 			});
 
 			test('Check consistency with `users/following` and `users/followers` endpoints', async () => {
-				await checkFollowState(false);
+				const [following, followers] = await checkFollowState(alice, bobInA.id, bob, aliceInB.id, false);
+				strictEqual(following.filter(v => v.followerId === alice.id && v.followeeId === bobInA.id).length, 0, 'users/following on a.test');
+				strictEqual(followers.filter(v => v.followerId === aliceInB.id && v.followeeId === bob.id).length, 0, 'users/followers on b.test');
 			});
 		});
 	});
@@ -309,19 +308,28 @@ describe('User', () => {
 		describe('Send follow request from Bob to Alice and reject', () => {
 			beforeAll(async () => {
 				await bob.client.request('following/create', { userId: aliceInB.id });
-				await sleep();
+				await waitForFederation(
+					'the follow request from Bob to Alice in following/requests/list',
+					() => alice.client.request('following/requests/list', {}),
+					requests => requests.some(request => request.followee.id === alice.id && request.follower.id === bobInA.id),
+				);
 
 				await alice.client.request('following/requests/reject', { userId: bobInA.id });
-				await sleep();
 			});
 
 			test('Bob should have no requests', async () => {
+				await waitForFederation(
+					'hasPendingFollowRequestFromYou === false for Alice in users/relation as Bob',
+					() => bob.client.request('users/relation', { userId: [aliceInB.id] }),
+					relations => {
+						assert(Array.isArray(relations));
+						return relations.some(relation => relation.id === aliceInB.id && relation.hasPendingFollowRequestFromYou === false);
+					},
+				);
+
 				await rejects(
 					async () => await bob.client.request('following/requests/cancel', { userId: aliceInB.id }),
-					(err: any) => {
-						strictEqual(err.code, 'FOLLOW_REQUEST_NOT_FOUND');
-						return true;
-					},
+					{ code: 'FOLLOW_REQUEST_NOT_FOUND' },
 				);
 			});
 

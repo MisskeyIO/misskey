@@ -79,7 +79,12 @@ export class PushNotificationService implements OnApplicationShutdown {
 	}
 
 	@bindThis
-	public async pushNotification<T extends keyof PushNotificationsTypes>(userId: string, type: T, body: PushNotificationsTypes[T]) {
+	public async pushNotification<T extends keyof PushNotificationsTypes>(
+		userId: string,
+		type: T,
+		body: PushNotificationsTypes[T],
+		canSend?: () => Promise<boolean>,
+	) {
 		const { enableServiceWorker, swPublicKey, swPrivateKey } = this.meta;
 		if (!enableServiceWorker || swPublicKey == null || swPrivateKey == null) return;
 
@@ -90,6 +95,8 @@ export class PushNotificationService implements OnApplicationShutdown {
 			push.setVapidDetails(this.config.url, swPublicKey, swPrivateKey);
 
 			const subscriptions = await this.subscriptionsCache.fetch(userId);
+			// The notification may have been removed while loading subscriptions.
+			if (subscriptions.length > 0 && canSend && !await canSend()) return;
 
 			await Promise.all(subscriptions.map(async subscription => {
 				if ([

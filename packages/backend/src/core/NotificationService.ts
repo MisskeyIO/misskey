@@ -21,7 +21,12 @@ import { CacheService } from '@/core/CacheService.js';
 import type { Config } from '@/config.js';
 import { UserListService } from '@/core/UserListService.js';
 import { FilterUnionByProperty, groupedNotificationTypes, obsoleteNotificationTypes } from '@/types.js';
+import { appendFollowNotification, followDispatchWindowMs, readFollowForDispatch } from '@/misc/follow-notification.js';
+import type { PendingFollow } from '@/misc/follow-notification.js';
 import { trackPromise } from '@/misc/promise-tracker.js';
+import Logger from '@/logger.js';
+
+const logger = new Logger('notification');
 
 /**
  * Redis Stream ID (`<ms>-<seq>`) を数値として比較する。
@@ -40,6 +45,7 @@ export function compareRedisStreamIds(a: string, b: string): number {
 @Injectable()
 export class NotificationService implements OnApplicationShutdown {
 	#shutdownController = new AbortController();
+	private followReader?: Redis.Redis;
 
 	constructor(
 		@Inject(DI.config)
@@ -101,7 +107,8 @@ export class NotificationService implements OnApplicationShutdown {
 		notifierId?: MiUser['id'] | null,
 	) {
 		trackPromise(
-			this.#createNotificationInternal(notifieeId, type, data, notifierId),
+			this.#createNotificationInternal(notifieeId, type, data, notifierId)
+				.catch(() => logger.warn('Failed to create a notification.')),
 		);
 	}
 
@@ -121,6 +128,8 @@ export class NotificationService implements OnApplicationShutdown {
 		data: Omit<FilterUnionByProperty<MiNotification, 'type', T>, 'type' | 'id' | 'createdAt' | 'notifierId'>,
 		notifierId?: MiUser['id'] | null,
 	): Promise<MiNotification | null> {
+		// Keep the follow time stable across cache waits and stream ID retries.
+		const followStartedAt = type === 'follow' && notifierId ? new Date() : null;
 		const profile = await this.cacheService.userProfileCache.fetch(notifieeId);
 
 		// 古いMisskeyバージョンのキャッシュが残っている可能性がある
@@ -174,9 +183,11 @@ export class NotificationService implements OnApplicationShutdown {
 			}
 		}
 
-		const createdAt = new Date();
+		const createdAt = followStartedAt ?? new Date();
 		let notification: FilterUnionByProperty<MiNotification, 'type', T>;
 		let redisId: string;
+		let follow: PendingFollow | undefined;
+		let retriedWrite = false;
 
 		do {
 			notification = {
@@ -190,15 +201,28 @@ export class NotificationService implements OnApplicationShutdown {
 			} as unknown as FilterUnionByProperty<MiNotification, 'type', T>;
 
 			try {
-				redisId = (await this.redisClient.xadd(
-					`notificationTimeline:${notifieeId}`,
-					'MAXLEN', '~', this.config.perUserNotificationsMaxCount.toString(),
-					this.toXListId(notification.id),
-					'data', JSON.stringify(notification)))!;
+				const data = JSON.stringify(notification);
+				const streamId = this.toXListId(notification.id);
+				if (followStartedAt && notifierId) {
+					follow = { recipient: notifieeId, sender: notifierId, createdAt: createdAt.getTime(), streamId, data };
+					const id = await appendFollowNotification(this.redisClient, follow, this.config.perUserNotificationsMaxCount);
+					if (id == null) return null;
+					redisId = id;
+				} else {
+					redisId = (await this.redisClient.xadd(
+						`notificationTimeline:${notifieeId}`,
+						'MAXLEN', '~', this.config.perUserNotificationsMaxCount.toString(),
+						streamId, 'data', data))!;
+				}
 			} catch (e) {
-				// The ID specified in XADD is equal or smaller than the target stream top item で失敗することがあるのでリトライ
-				if (e instanceof ReplyError) continue;
-				throw e;
+				if (!(e instanceof Error && e instanceof ReplyError)) throw e;
+				if (e.message.includes('The ID specified in XADD is equal or smaller')) continue;
+				// Retry only explicit temporary refusals. A transport timeout may
+				// have happened after XADD, in which case retrying could duplicate it.
+				if (retriedWrite || !/^(?:TRYAGAIN|LOADING|BUSY|READONLY|CLUSTERDOWN|MASTERDOWN|NOREPLICAS)\b/.test(e.message)) throw e;
+				retriedWrite = true;
+				await setTimeout(50, undefined, { signal: this.#shutdownController.signal });
+				continue;
 			}
 
 			break;
@@ -207,7 +231,7 @@ export class NotificationService implements OnApplicationShutdown {
 
 		const packed = await this.notificationEntityService.pack(notification, notifieeId, {});
 
-		if (packed == null) return null;
+		if (packed == null || (follow && !await this.canDispatchFollow(follow, false))) return null;
 
 		// Publish notification event
 		this.globalEventService.publishMainStream(notifieeId, 'notification', packed);
@@ -216,17 +240,75 @@ export class NotificationService implements OnApplicationShutdown {
 		// テスト通知の場合は即時発行
 		const interval = notification.type === 'test' ? 0 : 2000;
 		setTimeout(interval, 'unread notification', { signal: this.#shutdownController.signal }).then(async () => {
-			const latestReadNotificationId = await this.redisClient.get(`latestReadNotification:${notifieeId}`);
-			if (latestReadNotificationId && compareRedisStreamIds(latestReadNotificationId, redisId) >= 0) return;
-
+			if (follow) {
+				if (!await this.canDispatchFollow(follow, true)) return;
+			} else {
+				const latestReadNotificationId = await this.redisClient.get(`latestReadNotification:${notifieeId}`);
+				if (latestReadNotificationId && compareRedisStreamIds(latestReadNotificationId, redisId) >= 0) return;
+			}
 			this.globalEventService.publishMainStream(notifieeId, 'unreadNotification', packed);
-			this.pushNotificationService.pushNotification(notifieeId, 'notification', packed);
+			const pending = follow;
+			if (pending) {
+				await this.pushNotificationService.pushNotification(notifieeId, 'notification', packed, () => this.canDispatchFollow(pending, true));
+			} else {
+				await this.pushNotificationService.pushNotification(notifieeId, 'notification', packed);
+			}
 
 			if (type === 'follow') this.emailNotificationFollow(notifieeId, await this.usersRepository.findOneByOrFail({ id: notifierId! }));
 			if (type === 'receiveFollowRequest') this.emailNotificationReceiveFollowRequest(notifieeId, await this.usersRepository.findOneByOrFail({ id: notifierId! }));
-		}, () => { /* aborted, ignore it */ });
+		}, () => { /* aborted, ignore it */ }).catch(() => logger.warn('Failed to dispatch an unread notification.'));
 
 		return notification;
+	}
+
+	// A stalled verification must not leave pending commands on the shared
+	// connection. Reuse one lazy reader and discard only that socket on timeout.
+	private getFollowReader(): Redis.Redis {
+		if (!this.followReader || this.followReader.status === 'end') {
+			this.followReader = this.redisClient.duplicate({
+				lazyConnect: true,
+				enableOfflineQueue: true,
+				autoResendUnfulfilledCommands: false,
+				retryStrategy: () => null,
+				sentinelRetryStrategy: () => null,
+				reconnectOnError: () => false,
+			});
+			this.followReader.on('error', () => logger.warn('Follow notification reader connection failed.'));
+		}
+		return this.followReader;
+	}
+
+	private closeFollowReader(reader: Redis.Redis | undefined): void {
+		// A concurrent check may already have replaced this socket.
+		if (!reader || this.followReader !== reader) return;
+		this.followReader = undefined;
+		reader.disconnect();
+	}
+
+	private async canDispatchFollow(follow: PendingFollow, unreadOnly: boolean): Promise<boolean> {
+		// Retry a transient read failure once. Never reuse an authorization
+		// that could predate a completed cleanup.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			if (this.#shutdownController.signal.aborted) return false;
+			let reader: Redis.Redis | undefined;
+			const started = performance.now();
+			const expired = Promise.withResolvers<never>();
+			const timer = globalThis.setTimeout(() => expired.reject(new Error('Follow notification check timed out.')), followDispatchWindowMs);
+			try {
+				reader = this.getFollowReader();
+				const state = await Promise.race([readFollowForDispatch(reader, follow, unreadOnly), expired.promise]);
+				this.#shutdownController.signal.throwIfAborted();
+				if (state === false) return false;
+				if (typeof state === 'string' && compareRedisStreamIds(state, follow.streamId) >= 0) return false;
+				if (performance.now() - started < followDispatchWindowMs) return true;
+			} catch {
+				this.closeFollowReader(reader);
+			} finally {
+				clearTimeout(timer);
+			}
+		}
+		logger.warn('Could not verify a pending follow notification. Skipping delivery.');
+		return false;
 	}
 
 	// TODO
@@ -270,6 +352,7 @@ export class NotificationService implements OnApplicationShutdown {
 	@bindThis
 	public dispose(): void {
 		this.#shutdownController.abort();
+		this.closeFollowReader(this.followReader);
 	}
 
 	private toXListId(id: string, sequenceBits = 64): string {

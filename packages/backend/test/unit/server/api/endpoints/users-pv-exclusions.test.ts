@@ -52,8 +52,19 @@ async function setup() {
 	const userEntityService = mock<ConstructorParameters<typeof UsersEndpoint>[2]>();
 	userEntityService.packMany.mockResolvedValue([]);
 	const endpoint = new UsersEndpoint(usersRepository, chart, userEntityService, queryService);
-	return { endpoint, redis, runner };
+	return { endpoint, chart, redis, runner };
 }
+
+test.each([
+	{ span: 'hour', amount: 12, from: '2026-12-31T13:00:00Z' },
+	{ span: 'day', amount: 7, from: '2026-12-26T00:00:00Z' },
+] as const)('preserves the $span ranking window across a year boundary', async ({ span, amount, from }) => {
+	const { chart, runner } = await setup();
+	const cursor = new Date(span === 'hour' ? '2026-12-31T23:00:00Z' : '2026-12-31T00:00:00Z');
+	await chart.getUsersRanking(span, 'ASC', amount, cursor);
+	const [, parameters] = runner.query.mock.calls[0];
+	expect(parameters).toEqual([Date.parse(from) / 1000, Date.parse('2026-12-31T23:59:59Z') / 1000]);
+});
 
 test('binds active exclusions and Explore filters before applying pagination once', async () => {
 	const now = Date.UTC(2026, 0, 1);

@@ -65,8 +65,6 @@ const scanNotificationPage = `
 	return { lastId, malformed, candidates }
 `;
 
-const scanNotificationPageSha = createHash('sha1').update(scanNotificationPage).digest('hex');
-
 const deleteIfUnchanged = `
 	${decodeNotification}
 	local id, target = ARGV[1], ARGV[2]
@@ -149,12 +147,12 @@ export const cleanupFollowNotificationsUsage = 'cleanup-follow-notifications --u
 
 function parseTimestamp(value: string, maxFractionDigits = Infinity): number {
 	const parts = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d+))?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
-	if (!parts || parts[0] !== value || (parts.at(1)?.length ?? 0) > maxFractionDigits) return NaN;
+	if (parts?.[0] !== value || (parts.at(1)?.length ?? 0) > maxFractionDigits) return Number.NaN;
 
 	// Date.parse can normalize invalid calendar dates and 24:00 to another day.
 	const wallTime = value.slice(0, 19);
 	const localMs = Date.parse(wallTime + 'Z');
-	if (!Number.isFinite(localMs) || new Date(localMs).toISOString().slice(0, 19) !== wallTime) return NaN;
+	if (!Number.isFinite(localMs) || new Date(localMs).toISOString().slice(0, 19) !== wallTime) return Number.NaN;
 	// The cutoff is inclusive and has millisecond precision. Keep later fractions outside it.
 	const subMillisecond = parts.at(1)?.slice(3) ?? '';
 	return Date.parse(value) + (/[1-9]/.test(subMillisecond) ? 1 : 0);
@@ -216,7 +214,7 @@ async function confirmTarget(db: CleanupDatabase, userId: string): Promise<void>
 			FROM "user" WHERE "id" = $1
 		`, [userId]);
 		const target = targets.at(0);
-		if (!target || target.host !== null) {
+		if (target?.host !== null) {
 			throw new CleanupFollowNotificationsError('The target must be an existing local account.');
 		}
 		if (target.inRecovery !== false) {
@@ -235,12 +233,12 @@ function readCandidateTimestamp(data: Buffer, target: string): number | null {
 	try {
 		notification = JSON.parse(dataDecoder.decode(data));
 	} catch {
-		return NaN;
+		return Number.NaN;
 	}
-	if (!notification || typeof notification !== 'object' || !('type' in notification) || typeof notification.type !== 'string') return NaN;
+	if (!notification || typeof notification !== 'object' || !('type' in notification) || typeof notification.type !== 'string') return Number.NaN;
 	if (notification.type !== 'follow' || !('notifierId' in notification) || notification.notifierId !== target) return null;
 	if (!('createdAt' in notification)) return 0;
-	return typeof notification.createdAt === 'string' ? parseTimestamp(notification.createdAt) : NaN;
+	return typeof notification.createdAt === 'string' ? parseTimestamp(notification.createdAt) : Number.NaN;
 }
 
 type NotificationCandidate = [data: Buffer] | [id: Buffer, fields: Buffer[], dataOffset: number];
@@ -248,6 +246,7 @@ type NotificationPage = [lastId: Buffer, malformed: number, candidates: Notifica
 
 async function readNotificationPage(
 	redis: Redis,
+	scriptId: string,
 	key: string,
 	lower: string,
 	upper: string,
@@ -256,10 +255,65 @@ async function readNotificationPage(
 ): Promise<NotificationPage> {
 	const args = [key, lower, upper, rangeCount, options.userId, includeBackup ? '1' : '0'];
 	try {
-		return await redis.callBuffer('evalsha', scanNotificationPageSha, 1, ...args) as NotificationPage;
+		return await redis.callBuffer('evalsha', scriptId, 1, ...args) as NotificationPage;
 	} catch (error) {
 		if (!(error instanceof Error) || !error.message.startsWith('NOSCRIPT')) throw error;
 		return await redis.callBuffer('eval', scanNotificationPage, 1, ...args) as NotificationPage;
+	}
+}
+
+async function* notificationKeys(redis: Redis, scratch: DatabaseSync, signal: AbortSignal) {
+	// SCAN can repeat keys. Keep exact counts using a disk-backed set with a bounded page cache.
+	scratch.exec('DELETE FROM scanned');
+	const addKey = scratch.prepare('INSERT OR IGNORE INTO scanned VALUES (?)');
+	const keyPrefix = redis.options.keyPrefix ?? '';
+	const physicalPrefix = keyPrefix + timelinePrefix;
+	const pattern = physicalPrefix.replace(/[\\*?[\]]/g, String.raw`\$&`) + '*';
+
+	let cursor = '0';
+	do {
+		signal.throwIfAborted();
+		const [nextCursor, physicalKeys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', scanCount);
+		cursor = nextCursor;
+		for (const physicalKey of physicalKeys) {
+			if (!physicalKey.startsWith(physicalPrefix) || addKey.run(physicalKey).changes === 0) continue;
+			// SCAN returns physical keys. ioredis prefixes EVAL key arguments.
+			yield physicalKey.slice(keyPrefix.length);
+		}
+		if (cursor !== '0') await setTimeout(5, undefined, { signal });
+	} while (cursor !== '0');
+}
+
+function nextStreamId(last: string, upper: string): string | undefined {
+	if (!last || last === upper) return undefined;
+	// Use an inclusive successor to support both Redis and Dragonfly without rounding the sequence.
+	const separator = last.indexOf('-');
+	const ms = last.slice(0, separator);
+	const sequence = last.slice(separator + 1);
+	return sequence === maxSequence ? `${BigInt(ms) + 1n}-0` : `${ms}-${BigInt(sequence) + 1n}`;
+}
+
+async function* notificationPages(
+	redis: Redis,
+	options: CleanupOptions,
+	signal: AbortSignal,
+	scratch: DatabaseSync,
+	includeBackup: boolean,
+) {
+	signal.throwIfAborted();
+	const scriptId = await redis.script('LOAD', scanNotificationPage);
+	if (typeof scriptId !== 'string' || !scriptId) {
+		throw new CleanupFollowNotificationsError('Redis did not return a script identifier.');
+	}
+	const upper = `${options.cutoffMs}-${maxSequence}`;
+	for await (const key of notificationKeys(redis, scratch, signal)) {
+		let lower: string | undefined = '-';
+		while (lower !== undefined) {
+			signal.throwIfAborted();
+			const [lastId, malformed, candidates] = await readNotificationPage(redis, scriptId, key, lower, upper, options, includeBackup);
+			yield { key, malformed, candidates };
+			lower = nextStreamId(lastId.toString(), upper);
+		}
 	}
 }
 
@@ -270,58 +324,27 @@ async function scanNotifications(
 	scratch: DatabaseSync,
 	onMatch?: (entry: BackupEntry) => Promise<void>,
 ): Promise<Counts> {
-	// SCAN can repeat keys. Keep exact counts using a disk-backed set with a bounded page cache.
-	scratch.exec('DELETE FROM scanned');
-	const addKey = scratch.prepare('INSERT OR IGNORE INTO scanned VALUES (?)');
-	const keyPrefix = redis.options.keyPrefix ?? '';
-	const physicalPrefix = keyPrefix + timelinePrefix;
-	const pattern = physicalPrefix.replace(/[\\*?[\]]/g, '\\$&') + '*';
-	const upper = `${options.cutoffMs}-${maxSequence}`;
 	const counts = { matched: 0, malformed: 0 };
+	for await (const { key, malformed, candidates } of notificationPages(redis, options, signal, scratch, !!onMatch)) {
+		counts.malformed += malformed;
+		for (const candidate of candidates) {
+			signal.throwIfAborted();
+			const data = candidate.length === 1 ? candidate[0] : candidate[1][candidate[2]];
+			const createdAt = readCandidateTimestamp(data, options.userId);
+			if (createdAt === null) continue;
+			if (Number.isNaN(createdAt)) {
+				counts.malformed++;
+				continue;
+			}
+			if (createdAt > options.cutoffMs) continue;
 
-	let cursor = '0';
-	do {
-		signal.throwIfAborted();
-		const [nextCursor, physicalKeys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', scanCount);
-		cursor = nextCursor;
-		for (const physicalKey of physicalKeys) {
-			if (!physicalKey.startsWith(physicalPrefix) || addKey.run(physicalKey).changes === 0) continue;
-			// SCAN returns physical keys. ioredis prefixes EVAL key arguments.
-			const key = physicalKey.slice(keyPrefix.length);
-			let lower = '-';
-			for (;;) {
-				signal.throwIfAborted();
-				const [lastId, malformed, candidates] = await readNotificationPage(redis, key, lower, upper, options, !!onMatch);
-				counts.malformed += malformed;
-				for (const candidate of candidates) {
-					signal.throwIfAborted();
-					const data = candidate.length === 1 ? candidate[0] : candidate[1][candidate[2]];
-					const createdAt = readCandidateTimestamp(data, options.userId);
-					if (createdAt === null) continue;
-					if (Number.isNaN(createdAt)) {
-						counts.malformed++;
-						continue;
-					}
-					if (createdAt > options.cutoffMs) continue;
-
-					counts.matched++;
-					if (onMatch && candidate.length === 3) {
-						const [id, fields] = candidate;
-						await onMatch({ key, id: id.toString(), fields: fields.map(field => field.toString('base64')) });
-					}
-				}
-				const last = lastId.toString();
-				if (!last || last === upper) break;
-				// Use an inclusive successor to support both Redis and Dragonfly without rounding the sequence.
-				const separator = last.indexOf('-');
-				const ms = last.slice(0, separator);
-				const sequence = last.slice(separator + 1);
-				lower = sequence === maxSequence ? `${BigInt(ms) + 1n}-0` : `${ms}-${BigInt(sequence) + 1n}`;
+			counts.matched++;
+			if (onMatch && candidate.length === 3) {
+				const [id, fields] = candidate;
+				await onMatch({ key, id: id.toString(), fields: fields.map(field => field.toString('base64')) });
 			}
 		}
-		if (cursor !== '0') await setTimeout(5, undefined, { signal });
-	} while (cursor !== '0');
-
+	}
 	return counts;
 }
 

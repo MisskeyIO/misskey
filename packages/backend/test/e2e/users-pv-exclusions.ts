@@ -130,7 +130,7 @@ test('paginates popular local users after applying all Explore visibility filter
 		});
 		return results.map(user => user.id);
 	};
-	const [firstTied, secondTied] = [tiedA.id, tiedB.id].sort();
+	const [firstTied, secondTied] = [tiedA.id, tiedB.id].sort((a, b) => a.localeCompare(b));
 	const redis = new Redis(config.redis);
 	try {
 		await redis.zadd(pvExclusionsKey, now + 12 * 60 * 60 * 1000, suppressed.id, now - 1, expired.id);

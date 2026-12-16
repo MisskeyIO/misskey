@@ -77,14 +77,11 @@ export default class PerUserPvChart extends Chart<typeof schema> { // eslint-dis
 	}
 
 	private createUsersRankingQuery(span: 'hour' | 'day', amount: number, cursor: Date | null) {
-		const [y, m, d, h, _m, _s, _ms] = cursor ? Chart.parseDate(subtractTime(addTime(cursor, 1, span), 1)) : Chart.getCurrentDate();
-		const [y2, m2, d2, h2] = cursor ? Chart.parseDate(addTime(cursor, 1, span)) : [] as never;
-
-		const lt = dateUTC([y, m, d, h, _m, _s, _ms]);
-
-		const gt = span === 'day'
-			? subtractTime(cursor ? dateUTC([y2, m2, d2, 0]) : dateUTC([y, m, d, 0]), amount - 1, 'day')
-			: subtractTime(cursor ? dateUTC([y2, m2, d2, h2]) : dateUTC([y, m, d, h]), amount - 1, 'hour');
+		const next = cursor ? addTime(cursor, 1, span) : null;
+		const end = next ? Chart.parseDate(subtractTime(next, 1)) : Chart.getCurrentDate();
+		const [year, month, day, hour] = next ? Chart.parseDate(next) : end;
+		const lt = dateUTC(end);
+		const gt = subtractTime(dateUTC([year, month, day, span === 'day' ? 0 : hour]), amount - 1, span);
 
 		const repository = span === 'hour' ? this.repositoryForHour : this.repositoryForDay;
 

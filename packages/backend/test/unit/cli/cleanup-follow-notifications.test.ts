@@ -102,6 +102,16 @@ describe('cleanup-follow-notifications primary check and scan', () => {
 		},
 	);
 
+	test('stops before scanning when the server does not return a script identifier', async () => {
+		const { db } = primary();
+		const redis = mock<Redis>({ options: {} });
+		vi.mocked(redis.script).mockResolvedValue(null);
+		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).rejects.toThrow('script identifier');
+		expect(redis.scan).not.toHaveBeenCalled();
+		expect(redis.callBuffer).not.toHaveBeenCalled();
+		expect(redis.eval).not.toHaveBeenCalled();
+	});
+
 	test('advances past empty SCAN pages, deduplicates keys and pages a boundary sequence exactly', async () => {
 		const { db } = primary();
 		const redis = mock<Redis>({ options: { keyPrefix: '*test?:' } });
@@ -114,15 +124,19 @@ describe('cleanup-follow-notifications primary check and scan', () => {
 			.mockResolvedValueOnce([cursor, []])
 			.mockResolvedValueOnce(['1', [prefix + 'old-recipient']])
 			.mockResolvedValueOnce(['0', [prefix + 'old-recipient', 'other:notificationTimeline:ignored']]);
+		vi.mocked(redis.script).mockResolvedValue('loaded-script-id');
 		vi.mocked(redis.callBuffer)
 			.mockRejectedValueOnce(new Error('NOSCRIPT No matching script.'))
 			.mockResolvedValueOnce([Buffer.from(`${cutoffMs - 1}-${maxSequence}`), 0, fullPage])
 			.mockResolvedValueOnce([Buffer.alloc(0), 0, [[data]]]);
 		await expect(cleanupFollowNotifications(redis, db, dryRun(), signal)).resolves.toEqual({ matched: 129, malformed: 0 });
 		expect(redis.scan).toHaveBeenNthCalledWith(2, cursor, 'MATCH', '\\*test\\?:notificationTimeline:*', 'COUNT', 256);
+		expect(redis.script).toHaveBeenCalledExactlyOnceWith('LOAD', expect.stringContaining('XRANGE'));
+		expect(redis.callBuffer).toHaveBeenNthCalledWith(1, 'evalsha', 'loaded-script-id', 1,
+			'notificationTimeline:old-recipient', '-', `${cutoffMs}-${maxSequence}`, 128, userId, '0');
 		expect(redis.callBuffer).toHaveBeenNthCalledWith(2, 'eval', expect.stringContaining('XRANGE'), 1,
 			'notificationTimeline:old-recipient', '-', `${cutoffMs}-${maxSequence}`, 128, userId, '0');
-		expect(redis.callBuffer).toHaveBeenNthCalledWith(3, 'evalsha', expect.any(String), 1,
+		expect(redis.callBuffer).toHaveBeenNthCalledWith(3, 'evalsha', 'loaded-script-id', 1,
 			'notificationTimeline:old-recipient', `${cutoffMs}-0`, `${cutoffMs}-${maxSequence}`, 128, userId, '0');
 		expect(redis.callBuffer).toHaveBeenCalledTimes(3);
 		expect(redis.xrangeBuffer).not.toHaveBeenCalled();

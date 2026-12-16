@@ -21,6 +21,7 @@ const scanCount = 256;
 const rangeCount = 128;
 const deleteBatchSize = 32;
 const deleteBatchMs = 250;
+const redisWriteWindowMs = 1000;
 const maxSequence = '18446744073709551615';
 
 const dataDecoder = new TextDecoder('utf-8', { fatal: true });
@@ -78,6 +79,12 @@ const scanNotificationPage = `
 	return { lastId, malformed, candidates }
 `;
 
+const checkWriteDeadline = `
+	local now = redis.call('TIME')
+	local nowMs = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
+	if nowMs >= tonumber(ARGV[#ARGV]) then return -1 end
+`;
+
 const deleteIfUnchanged = `
 	${decodeNotification}
 	local id, target = ARGV[1], ARGV[2]
@@ -85,7 +92,7 @@ const deleteIfUnchanged = `
 	local rows = redis.call('XRANGE', KEYS[1], id, id, 'COUNT', 1)
 	if #rows == 0 then return 0 end
 	local fields = rows[1][2]
-	if rows[1][1] ~= id or #fields ~= #ARGV - 3 then return 0 end
+	if rows[1][1] ~= id or #fields ~= #ARGV - 4 then return 0 end
 	local data
 	for i = 1, #fields, 2 do
 		if fields[i] ~= ARGV[i + 3] or fields[i + 1] ~= ARGV[i + 4] then return 0 end
@@ -98,10 +105,12 @@ const deleteIfUnchanged = `
 	local notification = decodeNotification(data)
 	if not notification or notification.type ~= 'follow' or notification.notifierId ~= target then return 0 end
 	if not withinStreamCutoff(notification, id, ARGV[3]) then return 0 end
+	${checkWriteDeadline}
 	return redis.call('XDEL', KEYS[1], id)
 `;
 
 const excludeFromPv = `
+	${checkWriteDeadline}
 	local key, target = KEYS[1], ARGV[1]
 	redis.call('ZREMRANGEBYSCORE', key, '-inf', ARGV[2])
 	local current = redis.call('ZSCORE', key, target)
@@ -392,6 +401,41 @@ function stageError(error: unknown, stage: string, signal: AbortSignal): never {
 	throw new CleanupFollowNotificationsError(`Follow notification cleanup failed while ${stage}.`);
 }
 
+// Use the same server clock here and inside Lua. A client timeout alone does
+// not cancel an EVAL that is still queued on the socket.
+async function prepareRedisWrite(redis: Redis, signal: AbortSignal) {
+	signal.throwIfAborted();
+	const [seconds, microseconds] = await redis.time();
+	const expiresAt = Number(seconds) * 1000 + Math.floor(Number(microseconds) / 1000) + redisWriteWindowMs;
+	if (!Number.isSafeInteger(expiresAt)) throw new CleanupFollowNotificationsError('Invalid Redis server time.');
+	// Count from receipt, after Redis sampled TIME. Elapsed time is monotonic
+	// even if the operator's wall clock is adjusted while the request is pending.
+	const releaseAfter = performance.now() + redisWriteWindowMs + 1;
+	return async (script: string, key: string, ...args: (string | number | Buffer)[]) => {
+		signal.throwIfAborted();
+		let result: unknown;
+		try {
+			result = await redis.eval(script, 1, key, ...args, expiresAt);
+		} catch (error) {
+			// Keep the primary lock until the server-side deadline on an uncertain
+			// outcome. An interrupt must not cancel this wait either.
+			const remaining = Math.ceil(releaseAfter - performance.now());
+			if (remaining > 0) await setTimeout(remaining);
+			throw error;
+		}
+		if (result === -1) throw new CleanupFollowNotificationsError('The Redis write deadline expired. Check remaining notifications before retrying.');
+		return result;
+	};
+}
+
+async function checkBackup(backup: NotificationBackup) {
+	// The read stream may already have buffered the entire deleted file.
+	const { size, nlink } = await backup.file.stat();
+	if (nlink === 0 || size < backup.bytes) {
+		throw new CleanupFollowNotificationsError('The notification backup was removed or truncated.');
+	}
+}
+
 async function deleteBackedUpNotifications(
 	redis: Redis,
 	db: CleanupDatabase,
@@ -412,25 +456,23 @@ async function deleteBackedUpNotifications(
 
 	async function flush() {
 		let index = 0;
-		// Keep file I/O outside the transaction. Recheck between short batches, even
-		// when a slow Redis command consumes the rest of the current time budget.
+		// Only take the row lock after reading and checking the batch contents.
 		while (index < batch.length) {
 			signal.throwIfAborted();
-			// The stream may already have buffered rows from a truncated or unlinked file.
 			stage = 'checking the notification backup before deletion';
-			const { size, nlink } = await backup.file.stat();
-			if (nlink === 0 || size < backup.bytes) {
-				throw new CleanupFollowNotificationsError('The notification backup was removed or truncated.');
-			}
+			await checkBackup(backup);
 			stage = 'rechecking the target before notification deletion';
 			await confirmTarget(db, options.userId, async () => {
 				const deadline = performance.now() + deleteBatchMs;
+				const write = await prepareRedisWrite(redis, signal);
 				do {
-					signal.throwIfAborted();
+					// A lock wait or the previous write may have outlived the backup.
+					stage = 'checking the notification backup before deletion';
+					await checkBackup(backup);
 					stage = 'deleting a backed-up notification in Redis';
 					const { key, id, fields } = batch[index++];
-					const removed = await redis.eval(
-						deleteIfUnchanged, 1, key, id, options.userId, options.cutoffMs,
+					const removed = await write(
+						deleteIfUnchanged, key, id, options.userId, options.cutoffMs,
 						...fields.map(field => Buffer.from(field, 'base64')),
 					);
 					if (removed === 1) deleted++;
@@ -516,13 +558,16 @@ export async function cleanupFollowNotifications(
 			await directory.sync();
 		}
 
+		const snapshot = { file: backup, bytes: backupBytes, lines: backupLines };
 		stage = 'rechecking the target on the database primary';
 		signal.throwIfAborted();
 		await confirmTarget(db, options.userId, async () => {
 			signal.throwIfAborted();
 			stage = 'setting the PV exclusion in Redis';
+			const write = await prepareRedisWrite(redis, signal);
+			await checkBackup(snapshot);
 			const now = Date.now();
-			if (await redis.eval(excludeFromPv, 1, pvExclusionsKey, options.userId, now, now + pvExclusionMs) !== 1) {
+			if (await write(excludeFromPv, pvExclusionsKey, options.userId, now, now + pvExclusionMs) !== 1) {
 				throw new CleanupFollowNotificationsError('Could not set the PV exclusion expiration.');
 			}
 			stage = 'releasing the database lock after PV exclusion';
@@ -530,7 +575,7 @@ export async function cleanupFollowNotifications(
 
 		stage = 'reading the notification backup';
 		const { deleted, changedOrMissing } = await deleteBackedUpNotifications(
-			redis, db, options, signal, { file: backup, bytes: backupBytes, lines: backupLines }, scratch,
+			redis, db, options, signal, snapshot, scratch,
 		);
 
 		stage = 'verifying remaining notifications in Redis';

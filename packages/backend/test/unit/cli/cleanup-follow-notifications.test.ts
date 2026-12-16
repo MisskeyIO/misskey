@@ -499,6 +499,91 @@ describe('cleanup-follow-notifications on Redis', () => {
 		expect(await redis.xlen(timeline)).toBe(33);
 	});
 
+	test.each(['truncated', 'removed'])('keeps a single notification if the backup is %s while waiting for the deletion lock', async change => {
+		const { db, runner } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		let lockCount = 0;
+		vi.mocked(runner.query).mockImplementation(async sql => {
+			if (sql.includes('FOR UPDATE') && ++lockCount === 2) {
+				if (change === 'removed') await rm(backupPath);
+				else await writeFile(backupPath, '');
+			}
+			return [eligible];
+		});
+
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('removed or truncated');
+		expect(lockCount).toBe(2);
+		expect(runner.rollbackTransaction).toHaveBeenCalledOnce();
+		expect(await redis.xlen(timeline)).toBe(1);
+	});
+
+	test('checks the backup under the lock even before excluding an account with zero matching notifications', async () => {
+		const { db, runner } = primary();
+		vi.mocked(runner.startTransaction).mockImplementationOnce(() => rm(backupPath));
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('removed or truncated');
+		expect(await redis.exists(exclusion)).toBe(0);
+		expect(runner.rollbackTransaction).toHaveBeenCalledOnce();
+	});
+
+	test('stops before the next deletion if the backup disappears during a batch', async () => {
+		const { db } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		await redis.xadd(timeline, boundaryId, 'data', follow());
+		const evalScript = redis.eval.bind(redis);
+		vi.spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<Redis['eval']>) => {
+			const result = await evalScript(...args);
+			if (args.includes(oldId)) await rm(backupPath);
+			return result;
+		});
+
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('removed or truncated');
+		expect((await redis.xrange(timeline, '-', '+')).map(([id]) => id)).toEqual([boundaryId]);
+	});
+
+	test('rejects invalid Redis time without changing an exclusion or notification', async () => {
+		const { db } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		vi.spyOn(redis, 'time').mockResolvedValueOnce([]);
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('Invalid Redis server time');
+		expect(await redis.exists(exclusion)).toBe(0);
+		expect(await redis.xlen(timeline)).toBe(1);
+	});
+
+	test.each(['exclusion', 'deletion'])('rejects a timed-out %s reaching Redis after the primary lock is released', async operation => {
+		const { db, runner } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		const evalScript = redis.eval.bind(redis);
+		let delayed: (() => Promise<unknown>) | undefined;
+		vi.spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<Redis['eval']>) => {
+			if (args[2] !== (operation === 'exclusion' ? exclusion : timeline)) return evalScript(...args);
+			// The socket has accepted the write, but the response deadline expires first.
+			delayed = () => evalScript(...args);
+			throw new Error('Command timed out');
+		});
+		let result: unknown;
+		vi.mocked(runner.rollbackTransaction).mockImplementation(async () => {
+			// A new follow can commit as soon as the lock is released.
+			result = await delayed?.();
+		});
+
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('Redis');
+		expect(runner.rollbackTransaction).toHaveBeenCalledOnce();
+		expect(result).toBe(-1);
+		expect(await redis.xlen(timeline)).toBe(1);
+		expect(await redis.exists(exclusion)).toBe(operation === 'exclusion' ? 0 : 1);
+	});
+
+	test('uses the Redis clock to reject an expired write even with a prompt reply', async () => {
+		const { db, runner } = primary();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		vi.spyOn(redis, 'time').mockResolvedValueOnce([1, 0]);
+
+		await expect(cleanupFollowNotifications(redis, db, apply(backupPath), signal)).rejects.toThrow('expired');
+		expect(runner.rollbackTransaction).toHaveBeenCalledOnce();
+		expect(await redis.exists(exclusion)).toBe(0);
+		expect(await redis.xlen(timeline)).toBe(1);
+	});
+
 	test('keeps the backup and notification if Redis cannot confirm the PV exclusion', async () => {
 		const { db, runner } = primary();
 		await redis.xadd(timeline, oldId, 'data', follow());

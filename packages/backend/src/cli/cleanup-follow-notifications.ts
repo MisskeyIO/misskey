@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { mkdtemp, open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -84,6 +85,7 @@ const checkWriteDeadline = `
 	local now = redis.call('TIME')
 	local nowMs = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000)
 	if nowMs >= tonumber(ARGV[#ARGV]) then return -1 end
+	if redis.call('EXISTS', KEYS[#KEYS]) == 1 then return -2 end
 `;
 
 const deleteIfUnchanged = `
@@ -411,6 +413,25 @@ function stageError(error: unknown, stage: string, signal: AbortSignal): never {
 	throw new CleanupFollowNotificationsError(`Follow notification cleanup failed while ${stage}.`);
 }
 
+// A PostgreSQL disconnect releases the row lock. Use a separate connection so
+// cancellation can reach Redis ahead of a write queued on the original socket.
+// Neither this nor a timeout can undo a script that has already executed.
+async function cancelPendingWrite(redis: Redis, key: string): Promise<void> {
+	const cancellation = redis.duplicate({
+		lazyConnect: true,
+		connectTimeout: redisWriteWindowMs,
+		commandTimeout: redisWriteWindowMs,
+		retryStrategy: () => null,
+		sentinelRetryStrategy: () => null,
+	});
+	cancellation.on('error', () => {});
+	try {
+		await cancellation.set(key, '1', 'PX', redisWriteWindowMs);
+	} finally {
+		cancellation.disconnect();
+	}
+}
+
 // Use the same server clock here and inside Lua. A client timeout alone does
 // not cancel an EVAL that is still queued on the socket.
 async function prepareRedisWrite(redis: Redis, signal: AbortSignal) {
@@ -421,18 +442,28 @@ async function prepareRedisWrite(redis: Redis, signal: AbortSignal) {
 	// Count from receipt, after Redis sampled TIME. Elapsed time is monotonic
 	// even if the operator's wall clock is adjusted while the request is pending.
 	const releaseAfter = performance.now() + redisWriteWindowMs + 1;
+	const cancellationKey = 'followCleanupAborted:' + randomUUID();
 	return async (script: string, keys: string[], ...args: (string | number | Buffer)[]) => {
 		signal.throwIfAborted();
+		let cancellation: Promise<void> | undefined;
+		using _abort = addAbortListener(signal, () => {
+			// The caller still reports an uncertain outcome if revocation fails.
+			cancellation = cancelPendingWrite(redis, cancellationKey).catch(() => {});
+		});
 		let result: unknown;
 		try {
-			result = await redis.eval(script, keys.length, ...keys, ...args, expiresAt);
+			result = await redis.eval(script, keys.length + 1, ...keys, cancellationKey, ...args, expiresAt);
 		} catch (error) {
 			// Keep the primary lock until the server-side deadline on an uncertain
 			// outcome. An interrupt must not cancel this wait either.
 			const remaining = Math.ceil(releaseAfter - performance.now());
 			if (remaining > 0) await setTimeout(remaining);
 			throw error;
+		} finally {
+			if (cancellation) await cancellation;
 		}
+		signal.throwIfAborted();
+		if (result === -2) throw new CleanupFollowNotificationsError('The Redis write was cancelled. Check remaining notifications before retrying.');
 		if (result === -1) throw new CleanupFollowNotificationsError('The Redis write deadline expired. Check remaining notifications before retrying.');
 		return result;
 	};

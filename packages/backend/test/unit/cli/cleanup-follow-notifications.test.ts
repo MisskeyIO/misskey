@@ -641,6 +641,44 @@ describe('cleanup-follow-notifications on Redis', () => {
 		expect(await redis.exists(exclusion)).toBe(operation === 'exclusion' ? 0 : 1);
 	});
 
+	test.each(['exclusion', 'deletion'])('revokes an outstanding %s over a separate connection when the primary lock is lost', async operation => {
+		const { db } = primary();
+		const abort = new AbortController();
+		await redis.xadd(timeline, oldId, 'data', follow());
+		const cancelled = Promise.withResolvers<void>();
+		const control = redis.duplicate({ lazyConnect: true });
+		vi.spyOn(redis, 'duplicate').mockReturnValueOnce(control);
+		const disconnect = control.disconnect.bind(control);
+		vi.spyOn(control, 'disconnect').mockImplementation(() => {
+			disconnect();
+			cancelled.resolve();
+		});
+		const execute = redis.eval.bind(redis);
+		let mutation: unknown;
+		let ttl: number | undefined;
+		vi.spyOn(redis, 'eval').mockImplementation(async (...args: Parameters<Redis['eval']>) => {
+			if (args[2] !== (operation === 'exclusion' ? exclusion : timeline)) return execute(...args);
+			// Delay the original socket until the independent cancellation has reached Redis.
+			abort.abort();
+			await cancelled.promise;
+			const marker = String(args[1 + Number(args[1])]);
+			ttl = await redis.pttl(marker);
+			mutation = await execute(...args);
+			return mutation;
+		});
+		try {
+			await expect(cleanupFollowNotifications(redis, db, apply(backupPath), abort.signal)).rejects.toMatchObject({ name: 'AbortError' });
+			expect(control.disconnect).toHaveBeenCalledOnce();
+			expect(mutation).toBe(-2);
+			expect(ttl).toBeGreaterThan(0);
+			expect(ttl).toBeLessThanOrEqual(1000);
+			expect(await redis.xlen(timeline)).toBe(1);
+			expect(await redis.exists(exclusion)).toBe(operation === 'exclusion' ? 0 : 1);
+		} finally {
+			disconnect();
+		}
+	});
+
 	test('uses the Redis clock to reject an expired write even with a prompt reply', async () => {
 		const { db, runner } = primary();
 		await redis.xadd(timeline, oldId, 'data', follow());

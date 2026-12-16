@@ -45,6 +45,7 @@ export function compareRedisStreamIds(a: string, b: string): number {
 @Injectable()
 export class NotificationService implements OnApplicationShutdown {
 	#shutdownController = new AbortController();
+	private followReader?: Redis.Redis;
 
 	constructor(
 		@Inject(DI.config)
@@ -106,7 +107,8 @@ export class NotificationService implements OnApplicationShutdown {
 		notifierId?: MiUser['id'] | null,
 	) {
 		trackPromise(
-			this.#createNotificationInternal(notifieeId, type, data, notifierId),
+			this.#createNotificationInternal(notifieeId, type, data, notifierId)
+				.catch(() => logger.warn('Failed to create a notification.')),
 		);
 	}
 
@@ -185,6 +187,7 @@ export class NotificationService implements OnApplicationShutdown {
 		let notification: FilterUnionByProperty<MiNotification, 'type', T>;
 		let redisId: string;
 		let follow: PendingFollow | undefined;
+		let retriedWrite = false;
 
 		do {
 			notification = {
@@ -212,9 +215,14 @@ export class NotificationService implements OnApplicationShutdown {
 						streamId, 'data', data))!;
 				}
 			} catch (e) {
-				// The ID specified in XADD is equal or smaller than the target stream top item で失敗することがあるのでリトライ
-				if (e instanceof Error && e instanceof ReplyError && e.message.includes('The ID specified in XADD is equal or smaller')) continue;
-				throw e;
+				if (!(e instanceof Error && e instanceof ReplyError)) throw e;
+				if (e.message.includes('The ID specified in XADD is equal or smaller')) continue;
+				// Retry only explicit temporary refusals. A transport timeout may
+				// have happened after XADD, in which case retrying could duplicate it.
+				if (retriedWrite || !/^(?:TRYAGAIN|LOADING|BUSY|READONLY|CLUSTERDOWN|MASTERDOWN|NOREPLICAS)\b/.test(e.message)) throw e;
+				retriedWrite = true;
+				await setTimeout(50, undefined, { signal: this.#shutdownController.signal });
+				continue;
 			}
 
 			break;
@@ -253,18 +261,48 @@ export class NotificationService implements OnApplicationShutdown {
 		return notification;
 	}
 
+	// A stalled verification must not leave pending commands on the shared
+	// connection. Reuse one lazy reader and discard only that socket on timeout.
+	private getFollowReader(): Redis.Redis {
+		if (!this.followReader || this.followReader.status === 'end') {
+			this.followReader = this.redisClient.duplicate({
+				lazyConnect: true,
+				enableOfflineQueue: true,
+				autoResendUnfulfilledCommands: false,
+				retryStrategy: () => null,
+				sentinelRetryStrategy: () => null,
+				reconnectOnError: () => false,
+			});
+			this.followReader.on('error', () => logger.warn('Follow notification reader connection failed.'));
+		}
+		return this.followReader;
+	}
+
 	private async canDispatchFollow(follow: PendingFollow, unreadOnly: boolean): Promise<boolean> {
-		// Retry a transient read failure once. Never retry a definite deletion
-		// or reuse an authorization that could predate a completed cleanup.
+		// Retry a transient read failure once. Never reuse an authorization
+		// that could predate a completed cleanup.
 		for (let attempt = 0; attempt < 2; attempt++) {
+			if (this.#shutdownController.signal.aborted) return false;
+			let reader: Redis.Redis | undefined;
 			const started = performance.now();
+			const expired = Promise.withResolvers<never>();
+			const timer = globalThis.setTimeout(() => expired.reject(new Error('Follow notification check timed out.')), followDispatchWindowMs);
 			try {
-				const state = await readFollowForDispatch(this.redisClient, follow, unreadOnly);
+				reader = this.getFollowReader();
+				const state = await Promise.race([readFollowForDispatch(reader, follow, unreadOnly), expired.promise]);
+				this.#shutdownController.signal.throwIfAborted();
 				if (state === false) return false;
 				if (typeof state === 'string' && compareRedisStreamIds(state, follow.streamId) >= 0) return false;
 				if (performance.now() - started < followDispatchWindowMs) return true;
 			} catch {
-				// The retry reads both the row and the read position again.
+				// Only retire this attempt's socket. A concurrent check may
+				// already have started a healthy replacement.
+				if (reader && this.followReader === reader) {
+					this.followReader = undefined;
+					reader.disconnect();
+				}
+			} finally {
+				clearTimeout(timer);
 			}
 		}
 		logger.warn('Could not verify a pending follow notification. Skipping delivery.');
@@ -312,6 +350,8 @@ export class NotificationService implements OnApplicationShutdown {
 	@bindThis
 	public dispose(): void {
 		this.#shutdownController.abort();
+		this.followReader?.disconnect();
+		this.followReader = undefined;
 	}
 
 	private toXListId(id: string, sequenceBits = 64): string {

@@ -70,20 +70,23 @@ function setup() {
 		if (!row.present || row.replaced) return 0;
 		return row.read ? streamId : 1;
 	});
-	redis.eval.mockImplementation(async (_script, keys) => keys === 2 ? streamId : check());
+	const reader = mock<Redis>();
+	reader.eval.mockImplementation(async () => check());
+	redis.duplicate.mockReturnValue(reader);
+	redis.eval.mockResolvedValue(streamId);
 	redis.get.mockImplementation(async key => {
 		if (key === `latestReadNotification:${recipient}`) return row.read ? streamId : null;
 		if (row.deleteDuringPush) row.present = false;
 		if (row.readDuringPush) row.read = true;
 		return JSON.stringify([{ endpoint: 'https://push.example.invalid/endpoint' }]);
 	});
-	return { service, push, events, webPush, row, users, redis, check, packer };
+	return { service, push, events, webPush, row, users, redis, reader, check, packer };
 }
 
 test.for([
 	'packing', 'removed', 'replaced', 'read', 'unavailable', 'transient', 'push-error', 'push', 'read-during-push', 'retained',
 ])('checks a pending follow notification at dispatch (%s)', async (mode, { onTestFinished }) => {
-	const { service, push, events, webPush, row, users, redis, check } = setup();
+	const { service, push, events, webPush, row, users, redis, reader, check } = setup();
 	onTestFinished(() => {
 		service.dispose();
 		push.dispose();
@@ -111,7 +114,8 @@ test.for([
 	if (mode === 'unavailable') expect(check).toHaveBeenCalledTimes(3);
 	if (mode === 'transient') expect(check).toHaveBeenCalledTimes(4);
 	if (mode === 'retained') {
-		const read = redis.eval.mock.calls.slice(1);
+		expect(redis.duplicate).toHaveBeenCalledOnce();
+		const read = reader.eval.mock.calls;
 		expect(read.map(args => args.at(-1))).toEqual(['0', '1', '1']);
 		expect(read.every(args => args[2] === timeline && args[4] === `latestReadNotification:${recipient}`)).toBe(true);
 	}
@@ -209,5 +213,116 @@ test('keeps the ordinary stream path and suppresses unread events on a read-posi
 	await new Promise<void>(resolve => setImmediate(resolve));
 	expect(redis.eval).not.toHaveBeenCalled();
 	expect(redis.xadd).toHaveBeenCalledOnce();
+	expect(events.publishMainStream.mock.calls.map(call => call[1])).toEqual(['notification']);
+});
+
+test('opens a fresh reader after a timeout and disposes it without closing the writer', async ({ onTestFinished }) => {
+	const { service, push, events, redis, reader, check } = setup();
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+	onTestFinished(() => {
+		service.dispose();
+		push.dispose();
+		vi.useRealTimers();
+	});
+	const next = mock<Redis>();
+	next.eval.mockResolvedValue(1);
+	redis.duplicate.mockReturnValueOnce(reader).mockReturnValueOnce(next);
+	const stalled = Promise.withResolvers<1>();
+	check.mockReturnValueOnce(stalled.promise);
+	const pending = service.createNotificationAsync(recipient, 'follow', {}, sender);
+	await vi.advanceTimersByTimeAsync(1001);
+	await expect(pending).resolves.toMatchObject({ type: 'follow' });
+	expect(reader.disconnect).toHaveBeenCalledOnce();
+	expect(next.eval).toHaveBeenCalledOnce();
+	stalled.resolve(1);
+	service.dispose();
+	expect(next.disconnect).toHaveBeenCalledOnce();
+	expect(redis.disconnect).not.toHaveBeenCalled();
+	expect(events.publishMainStream.mock.calls.map(call => call[1])).toEqual(['notification']);
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test.for(['setup', 'client-timeout'])('replaces a failed verification reader after %s without repeating the write', async (mode, { onTestFinished }) => {
+	const { service, push, redis, reader, events } = setup();
+	onTestFinished(() => {
+		service.dispose();
+		push.dispose();
+	});
+	const replacement = mock<Redis>();
+	replacement.eval.mockResolvedValue(1);
+	if (mode === 'setup') {
+		redis.duplicate.mockImplementationOnce(() => { throw new Error('Reader creation failed'); });
+	} else {
+		reader.eval.mockRejectedValueOnce(new Error('Command timed out'));
+		redis.duplicate.mockReturnValueOnce(reader);
+	}
+	redis.duplicate.mockReturnValueOnce(replacement);
+	await expect(service.createNotificationAsync(recipient, 'follow', {}, sender)).resolves.toMatchObject({ type: 'follow' });
+	expect(reader.disconnect).toHaveBeenCalledTimes(mode === 'setup' ? 0 : 1);
+	expect(replacement.eval).toHaveBeenCalledOnce();
+	expect(redis.eval).toHaveBeenCalledOnce();
+	expect(redis.disconnect).not.toHaveBeenCalled();
+	expect(events.publishMainStream).toHaveBeenCalledOnce();
+});
+
+test('limits retries for repeated temporary refusals and never retries an ambiguous timeout', async ({ onTestFinished }) => {
+	const { service, push, redis } = setup();
+	onTestFinished(() => {
+		service.dispose();
+		push.dispose();
+	});
+	redis.eval.mockRejectedValue(new ReplyError('LOADING dataset'));
+	await expect(service.createNotificationAsync(recipient, 'follow', {}, sender)).rejects.toThrow('LOADING');
+	expect(redis.eval).toHaveBeenCalledTimes(2);
+	redis.xadd.mockRejectedValueOnce(new Error('Command timed out'));
+	await expect(service.createNotificationAsync(recipient, 'test', {})).rejects.toThrow('Command timed out');
+	expect(redis.xadd).toHaveBeenCalledOnce();
+});
+
+test('stops waiting after two unanswered checks and ignores late success', async ({ onTestFinished }) => {
+	const { service, push, events, webPush, check, redis, reader } = setup();
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+	onTestFinished(() => {
+		service.dispose();
+		push.dispose();
+		vi.useRealTimers();
+	});
+	const unanswered = Promise.withResolvers<1>();
+	check.mockReturnValue(unanswered.promise);
+	let completed = false;
+	const pending = service.createNotificationAsync(recipient, 'follow', {}, sender).then(result => {
+		completed = true;
+		return result;
+	});
+	await vi.advanceTimersByTimeAsync(2100);
+	expect(completed).toBe(true);
+	await expect(pending).resolves.toBeNull();
+	expect(check).toHaveBeenCalledTimes(2);
+	expect(redis.duplicate).toHaveBeenCalledTimes(2);
+	expect(reader.disconnect).toHaveBeenCalledTimes(2);
+	expect(redis.disconnect).not.toHaveBeenCalled();
+	unanswered.resolve(1);
+	unread.delivery.resolve();
+	await vi.advanceTimersByTimeAsync(1);
+	expect(events.publishMainStream).not.toHaveBeenCalled();
+	expect(webPush.sendNotification).not.toHaveBeenCalled();
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test.for(['follow', 'test'] as const)('recovers from a transient Redis refusal when storing a %s notification', async (type, { onTestFinished }) => {
+	const { service, push, redis, events } = setup();
+	onTestFinished(() => {
+		service.dispose();
+		push.dispose();
+	});
+	const temporary = new ReplyError('TRYAGAIN retry later');
+	if (type === 'follow') {
+		redis.eval.mockRejectedValueOnce(temporary);
+	} else {
+		redis.xadd.mockRejectedValueOnce(temporary).mockResolvedValueOnce(streamId);
+	}
+	await expect(service.createNotificationAsync(recipient, type, {}, sender)).resolves.toMatchObject({ type });
+	const writes = type === 'follow' ? redis.eval.mock.calls.filter(args => args[1] === 2) : redis.xadd.mock.calls;
+	expect(writes).toHaveLength(2);
 	expect(events.publishMainStream.mock.calls.map(call => call[1])).toEqual(['notification']);
 });

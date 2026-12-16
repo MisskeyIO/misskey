@@ -229,6 +229,21 @@ describe('cleanup CLI startup', () => {
 		expect(postgres.end).toHaveBeenCalledOnce();
 	});
 
+	test.each(['error', 'end'])('reports uncertain Redis updates on PostgreSQL %s during apply', async event => {
+		const { runCleanupFollowNotifications } = await import('@/cli/run-cleanup-follow-notifications.js');
+		cleanupFollowNotifications.mockImplementation(async (_client, _database, _options, signal: AbortSignal) => {
+			const listener = postgres.on.mock.calls.find(([name]) => name === event)?.[1];
+			listener(new Error('dummy-password'));
+			expect(signal.aborted).toBe(true);
+			// Even an apparent success must not override the lost primary session.
+			return summary;
+		});
+		await expect(runCleanupFollowNotifications({ ...options, backupPath: 'dummy.ndjson' }, new AbortController().signal))
+			.rejects.toThrow(/^Primary connection lost during apply\. Redis updates may have completed\. Keep the backup/);
+		expect(redis.disconnect).toHaveBeenCalledOnce();
+		expect(postgres.end).toHaveBeenCalledOnce();
+	});
+
 	test('waits for a pending mutation on interruption before disconnecting the primary', async () => {
 		const { runCleanupFollowNotifications } = await import('@/cli/run-cleanup-follow-notifications.js');
 		const controller = new AbortController();

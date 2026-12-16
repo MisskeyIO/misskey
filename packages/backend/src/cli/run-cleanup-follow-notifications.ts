@@ -20,6 +20,7 @@ function boundedTimeout(value: unknown): number {
 
 export async function runCleanupFollowNotifications(options: CleanupOptions, signal: AbortSignal) {
 	let stage = 'loading the configuration';
+	const connectionLost = new AbortController();
 	try {
 		signal.throwIfAborted();
 		const config = loadConfig();
@@ -37,16 +38,22 @@ export async function runCleanupFollowNotifications(options: CleanupOptions, sig
 			query_timeout: boundedTimeout(config.db.extra?.query_timeout),
 		});
 		// Losing the database connection also loses any row lock held during apply.
-		const connectionLost = new AbortController();
-		client.on('error', () => connectionLost.abort());
-		client.on('end', () => connectionLost.abort());
+		let applying = false;
+		const onConnectionLost = () => {
+			if (applying && options.backupPath) {
+				connectionLost.abort(new CleanupFollowNotificationsError('Primary connection lost during apply. Redis updates may have completed. Keep the backup and recheck follow counts, pending notifications and PV exclusion before retrying.'));
+			} else {
+				connectionLost.abort();
+			}
+		};
+		client.on('error', onConnectionLost);
+		client.on('end', onConnectionLost);
 
 		const disconnected = Promise.withResolvers<void>();
 		const forceDisconnect = () => {
 			client.connection.stream.destroy();
 			disconnected.resolve();
 		};
-		let applying = false;
 		using _abortDatabase = addAbortListener(signal, () => {
 			// Let an in-flight Redis mutation finish before releasing its database lock.
 			if (!applying) forceDisconnect();
@@ -96,6 +103,7 @@ export async function runCleanupFollowNotifications(options: CleanupOptions, sig
 					release: async () => {},
 				}),
 			}, options, AbortSignal.any([signal, connectionLost.signal]));
+			connectionLost.signal.throwIfAborted();
 		} finally {
 			applying = false;
 			// pg waits for the peer to close its socket after sending Terminate.
@@ -114,6 +122,7 @@ export async function runCleanupFollowNotifications(options: CleanupOptions, sig
 		if (failure) throw failure.reason;
 		return summary;
 	} catch (error) {
+		if (connectionLost.signal.reason instanceof CleanupFollowNotificationsError) throw connectionLost.signal.reason;
 		if (error instanceof CleanupFollowNotificationsError || signal.aborted) throw error;
 		throw new CleanupFollowNotificationsError(`Follow notification cleanup failed while ${stage}.`);
 	}

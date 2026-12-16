@@ -34,6 +34,25 @@ describe('notes/search-by-tag', () => {
 		assert.deepStrictEqual(await searchIds({ tag: 'ＡＬＰＨＡ' }), [partial.id, both.id, left.id]);
 	});
 
+	test('正規化後に検索対象外のタグを含む条件は空配列を返し、併記時は tag を優先する', async () => {
+		const tag = 'sampletag';
+		const excludedTag = '100％';
+		const note = await post(author, { text: `#${tag}` });
+
+		for (const params of [
+			{ tag: excludedTag },
+			{ query: [[tag, excludedTag]] },
+			{ query: [[tag], [excludedTag]] },
+			{ tag: excludedTag, query: [[tag]] },
+		]) {
+			const res = await api('notes/search-by-tag', params);
+			assert.strictEqual(res.status, 200);
+			assert.deepStrictEqual(res.body, []);
+		}
+
+		assert.deepStrictEqual(await searchIds({ tag, query: [[excludedTag]] }), [note.id]);
+	});
+
 	test('すべてのOR条件に公開範囲・ミュート・被ブロック・返信フィルターとページ指定を適用する', async () => {
 		const [viewer, muted, blocker] = await Promise.all([signup(), signup(), signup()]);
 		const first = await post(author, { text: '#red #blue' });

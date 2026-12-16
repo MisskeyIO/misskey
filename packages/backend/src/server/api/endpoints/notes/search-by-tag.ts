@@ -108,9 +108,13 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			this.queryService.generateVisibilityQuery(query, me);
 			this.queryService.generateBaseNoteFilteringQuery(query, me);
 
+			const isFirstTagPage = 'tag' in ps && !('query' in ps)
+				&& ps.sinceId === undefined && ps.untilId === undefined
+				&& ps.sinceDate === undefined && ps.untilDate === undefined;
 			try {
 				if ('tag' in ps) {
-					query.andWhere(':tag <@ note.tags', { tag: [normalizeAndValidateTag(ps.tag)] });
+					query.setParameter('tag', [normalizeAndValidateTag(ps.tag)]);
+					if (!isFirstTagPage) query.andWhere(':tag <@ note.tags');
 				} else {
 					query.andWhere(new Brackets(qb => {
 						for (const [i, tags] of ps.query.entries()) {
@@ -156,8 +160,34 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				}
 			}
 
-			// Search notes
-			const notes = await query.limit(ps.limit).getMany();
+			query.limit(ps.limit);
+			let notes;
+			if (isFirstTagPage) {
+				// 最新16,384件に絞ってから、タグや可視性などの条件を適用する。
+				const recentCandidates = this.notesRepository.createQueryBuilder('candidate')
+					.select('candidate.id', 'id')
+					.addSelect('candidate.tags', 'tags')
+					.orderBy('candidate.id', 'DESC')
+					.limit(16384);
+				notes = await query.clone()
+					.innerJoin(`(${recentCandidates.getQuery()})`, 'tagged', 'tagged.id = note.id AND :tag <@ tagged.tags')
+					.getMany();
+
+				if (notes.length < ps.limit) {
+					// GINで絞ったIDを先に並べ、可視性などの条件を適用してページ全体を取り直す。
+					const taggedCandidates = this.notesRepository.createQueryBuilder('candidate')
+						.select('candidate.id', 'id')
+						.addSelect('CONCAT(candidate.id)', 'sort_key')
+						.where(':tag <@ candidate.tags')
+						.orderBy('sort_key', 'DESC');
+					notes = await query
+						.innerJoin(`(${taggedCandidates.getQuery()})`, 'tagged', 'tagged.id = note.id')
+						.orderBy('tagged.sort_key', 'DESC')
+						.getMany();
+				}
+			} else {
+				notes = await query.getMany();
+			}
 
 			return await this.noteEntityService.packMany(notes, me);
 		});

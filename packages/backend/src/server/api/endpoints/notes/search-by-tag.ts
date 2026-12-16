@@ -105,12 +105,13 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 				.leftJoinAndSelect('reply.user', 'replyUser')
 				.leftJoinAndSelect('renote.user', 'renoteUser');
 
-			this.queryService.generateVisibilityQuery(query, me);
-			this.queryService.generateBaseNoteFilteringQuery(query, me);
-
 			const isFirstTagPage = 'tag' in ps && !('query' in ps)
 				&& ps.sinceId === undefined && ps.untilId === undefined
 				&& ps.sinceDate === undefined && ps.untilDate === undefined;
+
+			this.queryService.generateVisibilityQuery(query, me);
+			this.queryService.generateBaseNoteFilteringQuery(query, me, { useBlockedHostSubquery: isFirstTagPage });
+
 			try {
 				if ('tag' in ps) {
 					query.setParameter('tag', [normalizeAndValidateTag(ps.tag)]);
@@ -163,6 +164,8 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			query.limit(ps.limit);
 			let notes;
 			if (isFirstTagPage) {
+				// 候補ごとにIDを単要素配列で比較し、本文側の広い先行走査を避けて主キーで取得できるようにする。
+				const noteIdMatch = 'note.id = ANY(ARRAY[tagged.id])';
 				// 最新16,384件に絞ってから、タグや可視性などの条件を適用する。
 				const recentCandidates = this.notesRepository.createQueryBuilder('candidate')
 					.select('candidate.id', 'id')
@@ -170,7 +173,8 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 					.orderBy('candidate.id', 'DESC')
 					.limit(16384);
 				notes = await query.clone()
-					.innerJoin(`(${recentCandidates.getQuery()})`, 'tagged', 'tagged.id = note.id AND :tag <@ tagged.tags')
+					.innerJoin(`(${recentCandidates.getQuery()})`, 'tagged', `${noteIdMatch} AND :tag <@ tagged.tags`)
+					.orderBy('tagged.id', 'DESC')
 					.getMany();
 
 				if (notes.length < ps.limit) {
@@ -181,7 +185,7 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 						.where(':tag <@ candidate.tags')
 						.orderBy('sort_key', 'DESC');
 					notes = await query
-						.innerJoin(`(${taggedCandidates.getQuery()})`, 'tagged', 'tagged.id = note.id')
+						.innerJoin(`(${taggedCandidates.getQuery()})`, 'tagged', noteIdMatch)
 						.orderBy('tagged.sort_key', 'DESC')
 						.getMany();
 				}

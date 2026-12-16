@@ -776,7 +776,7 @@ export class MiMeta {
 		default: { },
 	})
 	public clientOptions: {
-		entrancePageStyle: 'classic' | 'simple';
+		entrancePageStyle: 'classic' | 'simple' | 'special';
 		showTimelineForVisitor: boolean;
 		showActivitiesForVisitor: boolean;
 	};

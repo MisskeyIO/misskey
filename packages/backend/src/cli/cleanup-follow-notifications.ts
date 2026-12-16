@@ -10,6 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { followCutoffKey, followDispatchWindowMs, followWriteLifetimeMs } from '@/misc/follow-notification.js';
 import type { Redis } from 'ioredis';
 import type { FileHandle } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
@@ -109,16 +110,25 @@ const deleteIfUnchanged = `
 	return redis.call('XDEL', KEYS[1], id)
 `;
 
-const excludeFromPv = `
+const startCleanup = `
 	${checkWriteDeadline}
 	local key, target = KEYS[1], ARGV[1]
+	local previous = redis.call('GET', KEYS[2])
+	local cutoff = ARGV[4]
+	if previous and tonumber(previous) > tonumber(cutoff) then cutoff = previous end
 	redis.call('ZREMRANGEBYSCORE', key, '-inf', ARGV[2])
 	local current = redis.call('ZSCORE', key, target)
 	if not current or tonumber(current) < tonumber(ARGV[3]) then
 		redis.call('ZADD', key, ARGV[3], target)
 	end
 	local latest = redis.call('ZREVRANGE', key, 0, 0, 'WITHSCORES')
-	return redis.call('PEXPIREAT', key, latest[2])
+	local registered = redis.call('PEXPIREAT', key, latest[2])
+	if registered == 1 then
+		-- Bound retention while covering an app clock ahead of the Redis clock.
+		local ttl = math.max(0, tonumber(cutoff) - nowMs) + ${followWriteLifetimeMs}
+		redis.call('SET', KEYS[2], cutoff, 'PX', ttl)
+	end
+	return registered
 `;
 
 export interface CleanupOptions {
@@ -411,11 +421,11 @@ async function prepareRedisWrite(redis: Redis, signal: AbortSignal) {
 	// Count from receipt, after Redis sampled TIME. Elapsed time is monotonic
 	// even if the operator's wall clock is adjusted while the request is pending.
 	const releaseAfter = performance.now() + redisWriteWindowMs + 1;
-	return async (script: string, key: string, ...args: (string | number | Buffer)[]) => {
+	return async (script: string, keys: string[], ...args: (string | number | Buffer)[]) => {
 		signal.throwIfAborted();
 		let result: unknown;
 		try {
-			result = await redis.eval(script, 1, key, ...args, expiresAt);
+			result = await redis.eval(script, keys.length, ...keys, ...args, expiresAt);
 		} catch (error) {
 			// Keep the primary lock until the server-side deadline on an uncertain
 			// outcome. An interrupt must not cancel this wait either.
@@ -472,7 +482,7 @@ async function deleteBackedUpNotifications(
 					stage = 'deleting a backed-up notification in Redis';
 					const { key, id, fields } = batch[index++];
 					const removed = await write(
-						deleteIfUnchanged, key, id, options.userId, options.cutoffMs,
+						deleteIfUnchanged, [key], id, options.userId, options.cutoffMs,
 						...fields.map(field => Buffer.from(field, 'base64')),
 					);
 					if (removed === 1) deleted++;
@@ -567,12 +577,19 @@ export async function cleanupFollowNotifications(
 			const write = await prepareRedisWrite(redis, signal);
 			await checkBackup(snapshot);
 			const now = Date.now();
-			if (await write(excludeFromPv, pvExclusionsKey, options.userId, now, now + pvExclusionMs) !== 1) {
+			const keys = [pvExclusionsKey, followCutoffKey(options.userId)];
+			if (await write(startCleanup, keys, options.userId, now, now + pvExclusionMs, options.cutoffMs) !== 1) {
 				throw new CleanupFollowNotificationsError('Could not set the PV exclusion expiration.');
 			}
 			stage = 'releasing the database lock after PV exclusion';
 		});
 
+		// After registering the cutoff, new dispatch checks for these rows fail.
+		// Let pre-existing decisions expire outside the database transaction.
+		if (backupLines > 0) {
+			stage = 'waiting for pending follow deliveries';
+			await setTimeout(followDispatchWindowMs, undefined, { signal });
+		}
 		stage = 'reading the notification backup';
 		const { deleted, changedOrMissing } = await deleteBackedUpNotifications(
 			redis, db, options, signal, snapshot, scratch,

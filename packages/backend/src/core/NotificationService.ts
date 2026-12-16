@@ -21,6 +21,8 @@ import { CacheService } from '@/core/CacheService.js';
 import type { Config } from '@/config.js';
 import { UserListService } from '@/core/UserListService.js';
 import { FilterUnionByProperty, groupedNotificationTypes, obsoleteNotificationTypes } from '@/types.js';
+import { appendFollowNotification, followDispatchWindowMs, readFollowForDispatch } from '@/misc/follow-notification.js';
+import type { PendingFollow } from '@/misc/follow-notification.js';
 import { trackPromise } from '@/misc/promise-tracker.js';
 import Logger from '@/logger.js';
 
@@ -124,6 +126,8 @@ export class NotificationService implements OnApplicationShutdown {
 		data: Omit<FilterUnionByProperty<MiNotification, 'type', T>, 'type' | 'id' | 'createdAt' | 'notifierId'>,
 		notifierId?: MiUser['id'] | null,
 	): Promise<MiNotification | null> {
+		// Keep the follow time stable across cache waits and stream ID retries.
+		const followStartedAt = type === 'follow' && notifierId ? new Date() : null;
 		const profile = await this.cacheService.userProfileCache.fetch(notifieeId);
 
 		// 古いMisskeyバージョンのキャッシュが残っている可能性がある
@@ -177,10 +181,10 @@ export class NotificationService implements OnApplicationShutdown {
 			}
 		}
 
-		const createdAt = new Date();
+		const createdAt = followStartedAt ?? new Date();
 		let notification: FilterUnionByProperty<MiNotification, 'type', T>;
 		let redisId: string;
-		let checkFollow: (() => Promise<boolean>) | undefined;
+		let follow: PendingFollow | undefined;
 
 		do {
 			notification = {
@@ -195,15 +199,21 @@ export class NotificationService implements OnApplicationShutdown {
 
 			try {
 				const data = JSON.stringify(notification);
-				redisId = (await this.redisClient.xadd(
-					`notificationTimeline:${notifieeId}`,
-					'MAXLEN', '~', this.config.perUserNotificationsMaxCount.toString(),
-					this.toXListId(notification.id),
-					'data', data))!;
-				if (type === 'follow') checkFollow = this.followDeliveryCheck(notifieeId, redisId, data);
+				const streamId = this.toXListId(notification.id);
+				if (followStartedAt && notifierId) {
+					follow = { recipient: notifieeId, sender: notifierId, createdAt: createdAt.getTime(), streamId, data };
+					const id = await appendFollowNotification(this.redisClient, follow, this.config.perUserNotificationsMaxCount);
+					if (id == null) return null;
+					redisId = id;
+				} else {
+					redisId = (await this.redisClient.xadd(
+						`notificationTimeline:${notifieeId}`,
+						'MAXLEN', '~', this.config.perUserNotificationsMaxCount.toString(),
+						streamId, 'data', data))!;
+				}
 			} catch (e) {
 				// The ID specified in XADD is equal or smaller than the target stream top item で失敗することがあるのでリトライ
-				if (e instanceof ReplyError) continue;
+				if (e instanceof Error && e instanceof ReplyError && e.message.includes('The ID specified in XADD is equal or smaller')) continue;
 				throw e;
 			}
 
@@ -213,7 +223,7 @@ export class NotificationService implements OnApplicationShutdown {
 
 		const packed = await this.notificationEntityService.pack(notification, notifieeId, {});
 
-		if (packed == null || (checkFollow && !await checkFollow())) return null;
+		if (packed == null || (follow && !await this.canDispatchFollow(follow, false))) return null;
 
 		// Publish notification event
 		this.globalEventService.publishMainStream(notifieeId, 'notification', packed);
@@ -222,15 +232,16 @@ export class NotificationService implements OnApplicationShutdown {
 		// テスト通知の場合は即時発行
 		const interval = notification.type === 'test' ? 0 : 2000;
 		setTimeout(interval, 'unread notification', { signal: this.#shutdownController.signal }).then(async () => {
-			const latestReadNotificationId = await this.redisClient.get(`latestReadNotification:${notifieeId}`);
-			if (latestReadNotificationId && compareRedisStreamIds(latestReadNotificationId, redisId) >= 0) return;
-
-			// Cleanup may remove the row during the unread delay. Don't dispatch
-			// events or start a push for a notification that no longer exists.
-			if (checkFollow && !await checkFollow()) return;
+			if (follow) {
+				if (!await this.canDispatchFollow(follow, true)) return;
+			} else {
+				const latestReadNotificationId = await this.redisClient.get(`latestReadNotification:${notifieeId}`);
+				if (latestReadNotificationId && compareRedisStreamIds(latestReadNotificationId, redisId) >= 0) return;
+			}
 			this.globalEventService.publishMainStream(notifieeId, 'unreadNotification', packed);
-			if (checkFollow) {
-				await this.pushNotificationService.pushNotification(notifieeId, 'notification', packed, checkFollow);
+			const pending = follow;
+			if (pending) {
+				await this.pushNotificationService.pushNotification(notifieeId, 'notification', packed, () => this.canDispatchFollow(pending, true));
 			} else {
 				await this.pushNotificationService.pushNotification(notifieeId, 'notification', packed);
 			}
@@ -242,16 +253,22 @@ export class NotificationService implements OnApplicationShutdown {
 		return notification;
 	}
 
-	private followDeliveryCheck(userId: MiUser['id'], streamId: string, data: string) {
-		return async () => {
-			// The same stream ID may be reused if the stream was recreated.
-			const entries = await this.redisClient.xrange(`notificationTimeline:${userId}`, streamId, streamId).catch(() => {
-				logger.warn('Could not verify a pending follow notification. Skipping delivery.');
-				return [];
-			});
-			const entry = entries.at(0);
-			return entry?.[0] === streamId && entry[1].length === 2 && entry[1][0] === 'data' && entry[1][1] === data;
-		};
+	private async canDispatchFollow(follow: PendingFollow, unreadOnly: boolean): Promise<boolean> {
+		// Retry a transient read failure once. Never retry a definite deletion
+		// or reuse an authorization that could predate a completed cleanup.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const started = performance.now();
+			try {
+				const state = await readFollowForDispatch(this.redisClient, follow, unreadOnly);
+				if (state === false) return false;
+				if (typeof state === 'string' && compareRedisStreamIds(state, follow.streamId) >= 0) return false;
+				if (performance.now() - started < followDispatchWindowMs) return true;
+			} catch {
+				// The retry reads both the row and the read position again.
+			}
+		}
+		logger.warn('Could not verify a pending follow notification. Skipping delivery.');
+		return false;
 	}
 
 	// TODO

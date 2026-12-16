@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { mock } from 'vitest-mock-extended';
 import { cleanupFollowNotifications, parseCleanupFollowNotificationsArgs } from '@/cli/cleanup-follow-notifications.js';
 import { loadConfig } from '@/config.js';
+import { appendFollowNotification, followCutoffKey, followWriteLifetimeMs, readFollowForDispatch } from '@/misc/follow-notification.js';
 import type { RedisOptions } from 'ioredis';
 import type { DataSource, QueryRunner } from 'typeorm';
 
@@ -378,6 +379,73 @@ describe('cleanup-follow-notifications on Redis', () => {
 			id: oldId,
 			fields: [Buffer.from('data'), data].map(field => field.toString('base64')),
 		});
+	});
+
+	test('rejects in-flight writes through the cutoff, preserves later and unrelated follows, and expires the cutoff', async () => {
+		const { db } = primary();
+		const now = Date.now();
+		const key = followCutoffKey(userId);
+		const row = {
+			recipient: 'old-recipient', sender: userId, createdAt: now,
+			streamId: `${now + 1}-1`, data: follow(userId, new Date(now).toISOString()),
+		};
+		await cleanupFollowNotifications(redis, db, { userId, cutoffMs: now }, signal);
+		expect(await redis.exists(key)).toBe(0);
+		const summary = await cleanupFollowNotifications(redis, db, { userId, cutoffMs: now, backupPath }, signal);
+		expect(summary).toMatchObject({ deleted: 0, remaining: 0 });
+		expect(await redis.get(key)).toBe(String(now));
+		const ttl = await redis.pttl(key);
+		expect(ttl).toBeGreaterThan(followWriteLifetimeMs - 30_000);
+		expect(ttl).toBeLessThanOrEqual(followWriteLifetimeMs + 30_000);
+		await expect(appendFollowNotification(redis, row, 100)).resolves.toBeNull();
+		expect(await redis.xlen(timeline)).toBe(0);
+
+		// A new apply with an older cutoff must not reopen a window for retries.
+		await cleanupFollowNotifications(redis, db, { userId, cutoffMs: now - 1, backupPath: join(workdir, 'older.ndjson') }, signal);
+		await expect(appendFollowNotification(redis, row, 100)).resolves.toBeNull();
+		const later = { ...row, createdAt: now + 1, data: follow(userId, new Date(now + 1).toISOString()) };
+		await expect(appendFollowNotification(redis, later, 100)).resolves.toBe(row.streamId);
+		const other = { ...row, sender: 'testuser02', data: follow('testuser02', new Date(now).toISOString()), streamId: `${now + 2}-1` };
+		await expect(appendFollowNotification(redis, other, 100)).resolves.toBe(other.streamId);
+		expect(await redis.xlen(timeline)).toBe(2);
+	});
+
+	test('prevents an old pending write from outliving the cutoff key', async () => {
+		const createdAt = Date.now() - followWriteLifetimeMs - 30_000;
+		const row = {
+			recipient: 'old-recipient', sender: userId, createdAt, streamId: `${Date.now()}-1`,
+			data: follow(userId, new Date(createdAt).toISOString()),
+		};
+		expect(await redis.exists(followCutoffKey(userId))).toBe(0);
+		await expect(appendFollowNotification(redis, row, 100)).resolves.toBeNull();
+		expect(await redis.xlen(timeline)).toBe(0);
+	});
+
+	test('reads the exact stored row and the full read position together and suppresses dispatch as cleanup begins', async () => {
+		const now = Date.now();
+		const row = {
+			recipient: 'old-recipient', sender: userId, createdAt: now, streamId: `${now}-18446744073709551614`,
+			data: follow(userId, new Date(now).toISOString()),
+		};
+		await appendFollowNotification(redis, row, 100);
+		await expect(readFollowForDispatch(redis, row, true)).resolves.toBe(true);
+		await expect(readFollowForDispatch(redis, { ...row, data: '{}' }, true)).resolves.toBe(false);
+		const readPosition = `${now}-18446744073709551615`;
+		await redis.set('latestReadNotification:old-recipient', readPosition);
+		await expect(readFollowForDispatch(redis, row, true)).resolves.toBe(readPosition);
+		await expect(readFollowForDispatch(redis, row, false)).resolves.toBe(true);
+
+		const { db, runner } = primary();
+		const decisions: boolean[] = [];
+		vi.mocked(runner.commitTransaction).mockImplementationOnce(async () => {
+			// The row still exists when the first transaction is released.
+			decisions.push(await redis.xlen(timeline) === 1, await readFollowForDispatch(redis, row, false) === false);
+		});
+		await cleanupFollowNotifications(redis, db, { userId, cutoffMs: now, backupPath }, signal);
+		expect(decisions).toEqual([true, true]);
+		expect(await redis.xlen(timeline)).toBe(0);
+		await redis.del(followCutoffKey(userId));
+		await expect(readFollowForDispatch(redis, row, false)).resolves.toBe(false);
 	});
 
 	test('sets the PV exclusion when no notifications remain', async () => {

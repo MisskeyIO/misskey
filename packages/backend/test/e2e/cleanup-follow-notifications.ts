@@ -10,6 +10,7 @@ import { Redis } from 'ioredis';
 import { expect, test, vi } from 'vitest';
 import { cleanupFollowNotifications } from '@/cli/cleanup-follow-notifications.js';
 import { loadConfig } from '@/config.js';
+import { followCutoffKey } from '@/misc/follow-notification.js';
 import { createPostgresDataSource } from '@/postgres.js';
 import { signup } from '../utils.js';
 
@@ -26,7 +27,7 @@ test('both following foreign keys protect the target during PV exclusion and not
 	const exclusion = 'explore:pvExclusions';
 	onTestFinished(async () => {
 		try {
-			await redis.del(timeline, exclusion);
+			await redis.del(timeline, exclusion, followCutoffKey(target.id));
 		} finally {
 			redis.disconnect();
 		}

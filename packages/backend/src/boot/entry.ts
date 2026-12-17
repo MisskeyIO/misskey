@@ -13,6 +13,7 @@ import { writeHeapSnapshot } from 'node:v8';
 import Xev from 'xev';
 import Logger from '@/logger.js';
 import { envOption } from '../env.js';
+import { installNodeMemoryLogging } from './node-memory-logger.js';
 import { installProcessErrorHandlers } from './process-error-handler.js';
 import { isShutdownInProgress } from './shutdown-handler.js';
 
@@ -78,6 +79,13 @@ if (!envOption.disableClustering) {
 	await masterMain();
 	ev.mount();
 }
+
+const clusterRole = cluster.isPrimary ? 'primary' : 'worker';
+installNodeMemoryLogging({
+	enabled: envOption.logMemory,
+	logger: logger.createSubLogger('memory'),
+	processRole: envOption.disableClustering ? 'standalone' : clusterRole,
+});
 
 process.on('message', msg => {
 	if (msg === 'gc') {

@@ -11,8 +11,9 @@ import type { Packed } from '@/misc/json-schema.js';
 import { awaitAll } from '@/misc/prelude/await-all.js';
 import type { MiUser } from '@/models/User.js';
 import type { MiNote, MiNoteWithDimension } from '@/models/Note.js';
-import type { UsersRepository, NotesRepository, FollowingsRepository, PollsRepository, PollVotesRepository, NoteReactionsRepository, ChannelsRepository, MiMeta } from '@/models/_.js';
+import type { UsersRepository, NotesRepository, FollowingsRepository, PollsRepository, PollVotesRepository, NoteReactionsRepository, ChannelsRepository, MiChannel, MiMeta, MiUserLanguage } from '@/models/_.js';
 import { bindThis } from '@/decorators.js';
+import { isNotNull } from '@/misc/is-not-null.js';
 import { DebounceLoader } from '@/misc/loader.js';
 import { IdService } from '@/core/IdService.js';
 import { normalizeDimension, shouldDeliverByDimension } from '@/misc/dimension.js';
@@ -25,6 +26,8 @@ import type { CustomEmojiService } from '../CustomEmojiService.js';
 import type { ReactionService } from '../ReactionService.js';
 import type { UserEntityService } from './UserEntityService.js';
 import type { DriveFileEntityService } from './DriveFileEntityService.js';
+
+type LanguageReads = Map<MiUser['id'], Promise<MiUserLanguage | null>>;
 
 // is-renote.tsとよしなにリンク
 function isPureRenote(note: MiNote): note is MiNote & { renoteId: MiNote['id']; renote: MiNote } {
@@ -122,13 +125,24 @@ export class NoteEntityService implements OnModuleInit {
 		return packedNote.visibility;
 	}
 
+	private getUserLanguage(id: MiUser['id'], reads?: LanguageReads) {
+		const pending = reads?.get(id);
+		if (pending) {
+			// A failed first read must not discard the other notes in the batch.
+			return pending.catch(() => this.cacheService.userLanguageCache.fetch(id));
+		}
+		const language = this.cacheService.userLanguageCache.fetch(id);
+		reads?.set(id, language);
+		return language;
+	}
+
 	@bindThis
-	public async isLanguageVisibleToMe(note: MiNote | Packed<'Note'>, meId: MiUser['id'] | null | undefined): Promise<boolean> {
+	public async isLanguageVisibleToMe(note: MiNote | Packed<'Note'>, meId: MiUser['id'] | null | undefined, reads?: LanguageReads): Promise<boolean> {
 		if (!meId) return true;
 		if (note.mentions?.includes(meId)) return true;
 		if (note.visibleUserIds?.includes(meId)) return true;
 
-		const languageConfig = await this.cacheService.userLanguageCache.fetch(meId);
+		const languageConfig = await this.getUserLanguage(meId, reads);
 		const viewingLangs = languageConfig?.viewingLangs ?? null;
 		if (viewingLangs == null) return true;
 		if (viewingLangs.length === 0) return true;
@@ -149,7 +163,7 @@ export class NoteEntityService implements OnModuleInit {
 		if (((note as MiNote).userHost ?? note.user?.host ?? null) != null) noteLang = 'remote';
 
 		noteLang ??= await this.cacheService.noteLanguageCache.fetch(note.id);
-		noteLang ??= await this.cacheService.userLanguageCache.fetch(note.userId).then(c => c?.postingLang ?? null);
+		noteLang ??= (await this.getUserLanguage(note.userId, reads))?.postingLang ?? null;
 		noteLang ??= 'unknown';
 
 		return viewingLangs.includes(noteLang) || viewingLangs.some(l => l.startsWith(`${noteLang}-`) || noteLang.startsWith(`${l}-`));
@@ -374,12 +388,17 @@ export class NoteEntityService implements OnModuleInit {
 	}
 
 	@bindThis
-	private async extractNoteDimension(note: MiNote | MiNoteWithDimension): Promise<number | undefined> {
+	private async extractNoteDimension(
+		note: MiNote | MiNoteWithDimension,
+		noteDimensions?: ReadonlyMap<MiNote['id'], number | null | undefined>,
+	): Promise<number | undefined> {
 		if (typeof (note as MiNoteWithDimension).dimension === 'number') {
 			return (note as MiNoteWithDimension).dimension;
 		}
 
-		const cachedDimension = await this.cacheService.noteDimensionCache.get(note.id);
+		const cachedDimension = noteDimensions?.has(note.id)
+			? noteDimensions.get(note.id)
+			: await this.cacheService.noteDimensionCache.get(note.id);
 		if (typeof cachedDimension === 'number') return cachedDimension;
 
 		return undefined;
@@ -390,6 +409,7 @@ export class NoteEntityService implements OnModuleInit {
 		note: MiNote | MiNoteWithDimension,
 		viewerDimension: number | null,
 		viewerId: MiUser['id'] | null,
+		noteDimensions?: ReadonlyMap<MiNote['id'], number | null | undefined>,
 	): Promise<boolean> {
 		if (viewerDimension == null) return true;
 
@@ -406,13 +426,13 @@ export class NoteEntityService implements OnModuleInit {
 			return viewerDimension === targetDimension;
 		};
 
-		const dimension = await this.extractNoteDimension(note);
+		const dimension = await this.extractNoteDimension(note, noteDimensions);
 		if (isVisible(typeof dimension === 'number' ? dimension : 0)) return true;
 
 		if (note.renoteId != null && note.renote == null) return true;
 
 		if (note.renote) {
-			const renoteDimension = await this.extractNoteDimension(note.renote);
+			const renoteDimension = await this.extractNoteDimension(note.renote, noteDimensions);
 			if (isVisible(typeof renoteDimension === 'number' ? renoteDimension : 0)) return true;
 		}
 
@@ -433,7 +453,11 @@ export class NoteEntityService implements OnModuleInit {
 				bufferedReactions: Map<MiNote['id'], { deltas: Record<string, number>; pairs: ([MiUser['id'], string])[] }> | null;
 				myReactions: Map<MiNote['id'], string | null>;
 				packedFiles: Map<MiNote['fileIds'][number], Packed<'DriveFile'> | null>;
-				packedUsers: Map<MiUser['id'], Packed<'UserLite'>>
+				packedUsers: Map<MiUser['id'], Packed<'UserLite'>>;
+				userLanguages?: LanguageReads;
+				channels?: ReadonlyMap<MiChannel['id'], MiChannel | null>;
+				prefetchedEmojiNotes?: ReadonlySet<MiNote>;
+				noteDimensions?: ReadonlyMap<MiNote['id'], number | null | undefined>;
 			};
 		},
 	): Promise<Packed<'Note'>> {
@@ -446,13 +470,13 @@ export class NoteEntityService implements OnModuleInit {
 		const meId = me ? me.id : null;
 		const note = typeof src === 'object' ? src : await this.noteLoader.load(src);
 
-		if (!opts.skipLanguageCheck && meId && !(await this.isLanguageVisibleToMe(note, meId))) {
+		if (!opts.skipLanguageCheck && meId && !(await this.isLanguageVisibleToMe(note, meId, opts._hint_?.userLanguages))) {
 			throw new IdentifiableError('ab3e8c80-9d5b-4fb8-9ee0-089ed96d07e0', 'Note language is not visible for you.');
 		}
 
 		if (opts?.viewerDimension != null) {
 			const viewerDimension = normalizeDimension(opts.viewerDimension, this.meta.dimensions ?? 1);
-			if (!(await this.shouldDeliverByDimensionPreview(note, viewerDimension, meId))) {
+			if (!(await this.shouldDeliverByDimensionPreview(note, viewerDimension, meId, opts._hint_?.noteDimensions))) {
 				throw new IdentifiableError('b74b13d0-49ee-4eac-a75a-48247c16d17a', 'Note is not visible in this dimension.');
 			}
 		}
@@ -474,18 +498,22 @@ export class NoteEntityService implements OnModuleInit {
 			text = `【${note.name}】\n${(note.text ?? '').trim()}\n\n${note.url ?? note.uri}`;
 		}
 
-		const channel = note.channelId
-			? note.channel
-				? note.channel
-				: await this.channelsRepository.findOneBy({ id: note.channelId })
-			: null;
+		let channel = note.channelId ? note.channel : null;
+		if (note.channelId && !channel) {
+			const channels = opts._hint_?.channels;
+			channel = channels?.has(note.channelId)
+				? channels.get(note.channelId) ?? null
+				: await this.channelsRepository.findOneBy({ id: note.channelId });
+		}
 
-		const dimension = await this.extractNoteDimension(note);
+		const dimension = await this.extractNoteDimension(note, opts._hint_?.noteDimensions);
 
 		const reactionEmojiNames = Object.keys(reactions)
 			.filter(x => x.startsWith(':') && x.includes('@') && !x.includes('@.')) // リモートカスタム絵文字のみ
 			.map(x => this.reactionService.decodeReaction(x).reaction.replaceAll(':', ''));
-		await this.customEmojiService.prefetchEmojis(this.aggregateNoteEmojis([note]));
+		if (!opts._hint_?.prefetchedEmojiNotes?.has(note)) {
+			await this.customEmojiService.prefetchEmojis(this.aggregateNoteEmojis([note]));
+		}
 		const packedFiles = options?._hint_?.packedFiles;
 		const packedUsers = options?._hint_?.packedUsers;
 
@@ -643,23 +671,63 @@ export class NoteEntityService implements OnModuleInit {
 				noteId: In(Array.from(idsNeedFetchMyReaction)),
 			}) : [];
 
+			const fetchedReactions = new Map(myReactions.map(({ noteId, reaction }) => [noteId, reaction]));
 			for (const id of idsNeedFetchMyReaction) {
-				myReactionsMap.set(id, myReactions.find(reaction => reaction.noteId === id)?.reaction ?? null);
+				myReactionsMap.set(id, fetchedReactions.get(id) ?? null);
 			}
 		}
 
-		await this.customEmojiService.prefetchEmojis(this.aggregateNoteEmojis(notes));
+		const notesWithRelations = new Set(notes.flatMap(note => [note, note.renote, note.reply]).filter(isNotNull));
+		await this.customEmojiService.prefetchEmojis(this.aggregateNoteEmojis([...notesWithRelations]));
 		// TODO: 本当は renote とか reply がないのに renoteId とか replyId があったらここで解決しておく
-		const fileIds = notes.map(n => [n.fileIds, n.renote?.fileIds, n.reply?.fileIds]).flat(2).filter(x => x != null);
+		const fileIds = [...new Set([...notesWithRelations].flatMap(note => note.fileIds))];
 		const packedFiles = fileIds.length > 0 ? await this.driveFileEntityService.packManyByIdsMap(fileIds, me) : new Map();
-		const users = [
-			...notes.map(({ user, userId }) => user ?? userId),
-			...notes.map(({ replyUserId }) => replyUserId).filter(x => x != null),
-			...notes.map(({ renoteUserId }) => renoteUserId).filter(x => x != null),
-		];
-		const packedUsers = await this.userEntityService.packMany(users, me)
+		const users = new Map<MiUser['id'], MiUser | string>();
+		for (const note of notes) {
+			for (const user of [
+				note.user ?? note.userId,
+				note.reply?.user ?? note.reply?.userId ?? note.replyUserId,
+				note.renote?.user ?? note.renote?.userId ?? note.renoteUserId,
+			]) {
+				if (user == null) continue;
+				const id = typeof user === 'string' ? user : user.id;
+				const existingUser = users.get(id);
+				if (existingUser == null || typeof existingUser === 'string') users.set(id, user);
+			}
+		}
+		const packedUsers = await this.userEntityService.packMany([...users.values()], me)
 			.then(users => new Map(users.map(u => [u.id, u])));
 
+		const dimensionIds = new Set<MiNote['id']>();
+		for (const note of notesWithRelations) {
+			if (typeof (note as MiNoteWithDimension).dimension !== 'number') dimensionIds.add(note.id);
+			if (note.renote === undefined && note.renoteId != null) dimensionIds.add(note.renoteId);
+		}
+		let noteDimensions: ReadonlyMap<MiNote['id'], number | null | undefined> | undefined;
+		try {
+			noteDimensions = await this.cacheService.noteDimensionCache.getMany([...dimensionIds]);
+		} catch {
+			// Keep per-note failure handling when the batch read or decoding fails.
+		}
+
+		const channels = new Map<MiChannel['id'], MiChannel | null>();
+		for (const note of options?.detail === false ? notes : notesWithRelations) {
+			if (note.channelId && !note.channel) channels.set(note.channelId, null);
+		}
+		if (channels.size > 0) {
+			try {
+				const rows = await this.channelsRepository.find({
+					where: { id: In([...channels.keys()]) },
+					select: { id: true, name: true, color: true, isSensitive: true, allowRenoteToExternal: true, userId: true },
+				});
+				for (const row of rows) channels.set(row.id, row);
+			} catch {
+				// Retry individually so one unavailable channel only affects its own notes.
+				channels.clear();
+			}
+		}
+
+		const userLanguages: LanguageReads = new Map();
 		const packed = (await Promise.allSettled(notes.map(n => this.pack(n, me, {
 			...options,
 			skipHide: true,
@@ -668,6 +736,10 @@ export class NoteEntityService implements OnModuleInit {
 				myReactions: myReactionsMap,
 				packedFiles,
 				packedUsers,
+				userLanguages,
+				channels,
+				prefetchedEmojiNotes: notesWithRelations,
+				noteDimensions,
 			},
 		}))))
 			.filter(result => result.status === 'fulfilled')

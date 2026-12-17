@@ -19,22 +19,24 @@ export function setSensitiveContentConsent(value: boolean): void {
 	sensitiveContentConsent.value = value;
 }
 
-async function openSensitiveContentConsent(): Promise<boolean> {
-	return await new Promise<boolean>((resolve) => {
+function openSensitiveContentConsent(onDecided?: () => void): Promise<boolean> {
+	return new Promise<boolean>((resolve) => {
 		os.popup(defineAsyncComponent(() => import('@/components/MkSensitiveContentConsent.vue')), {}, {
 			decided: (allowed: boolean) => {
 				resolve(allowed);
+				// The dialog has committed the preferences, but Vue has not replaced the opener yet.
+				onDecided?.();
 			},
 		}, 'closed');
 	});
 }
 
-export async function requestSensitiveContentConsent(): Promise<boolean> {
-	if (sensitiveContentConsent.value !== null) return sensitiveContentConsent.value;
+export function requestSensitiveContentConsent(onDecided?: () => void): Promise<boolean> {
+	if (sensitiveContentConsent.value !== null) return Promise.resolve(sensitiveContentConsent.value);
 
-	return await openSensitiveContentConsent();
+	return openSensitiveContentConsent(onDecided);
 }
 
-export async function configureSensitiveContentConsent(): Promise<boolean> {
-	return await openSensitiveContentConsent();
+export function configureSensitiveContentConsent(): Promise<boolean> {
+	return openSensitiveContentConsent();
 }

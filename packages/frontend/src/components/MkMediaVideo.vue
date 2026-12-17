@@ -31,7 +31,6 @@ SPDX-License-Identifier: AGPL-3.0-only
 		/>
 		<video
 			v-else
-			crossorigin="anonymous"
 			:class="$style.video"
 			:alt="video.comment"
 			preload="metadata"

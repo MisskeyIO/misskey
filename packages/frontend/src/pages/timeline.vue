@@ -49,7 +49,7 @@ import { deviceKind } from '@/utility/device-kind.js';
 import { deepMerge } from '@/utility/merge.js';
 import { miLocalStorage } from '@/local-storage.js';
 import { claimAchievement } from '@/utility/achievements.js';
-import { selectDimension } from '@/utility/dimension.js';
+import { isDimensionEnabled, selectDimension } from '@/utility/dimension.js';
 import {
 	availableBasicTimelines,
 	hasWithReplies,
@@ -250,7 +250,7 @@ const headerActions = computed<PageHeaderItem[]>(() => {
 		handler: (ev) => {
 			const menuItems: MenuItem[] = [];
 
-			if ($i && hasDimension(src.value)) {
+			if ($i && isDimensionEnabled.value && hasDimension(src.value)) {
 				menuItems.push({
 					icon: 'ti ti-cube',
 					text: i18n.tsx.dimensionWithNumber({ dimension: dimension.value }),
@@ -307,7 +307,7 @@ const headerActions = computed<PageHeaderItem[]>(() => {
 			},
 		});
 
-		if ($i && hasDimension(src.value)) {
+		if ($i && isDimensionEnabled.value && hasDimension(src.value)) {
 			items.unshift({
 				icon: 'ti ti-cube',
 				label: String(dimension.value),

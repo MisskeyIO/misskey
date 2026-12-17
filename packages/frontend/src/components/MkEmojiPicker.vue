@@ -4,7 +4,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 -->
 
 <template>
-<div class="omfetrab" :class="['s' + size, 'w' + width, 'h' + height, { asDrawer, asWindow }]" :style="{ maxHeight: maxHeight ? maxHeight + 'px' : undefined }">
+<div ref="pickerEl" class="omfetrab" :class="['s' + size, 'w' + width, 'h' + height, { asDrawer, asWindow }]" :style="{ maxHeight: maxHeight ? maxHeight + 'px' : undefined }">
 	<input
 		ref="searchEl"
 		:value="q"
@@ -162,6 +162,7 @@ const emit = defineEmits<{
 	(ev: 'esc'): void;
 }>();
 
+const pickerEl = useTemplateRef('pickerEl');
 const searchEl = useTemplateRef('searchEl');
 const emojisEl = useTemplateRef('emojisEl');
 
@@ -376,7 +377,7 @@ watch(q, () => {
 
 	searchResultCustom.value = Array.from(searchCustom());
 	searchResultUnicode.value = Array.from(searchUnicode());
-});
+}, { flush: 'sync' });
 
 function canReact(emoji: string | UnicodeEmojiDef | Misskey.entities.EmojiSimple): boolean {
 	return !props.targetNote || typeof emoji === 'string' || Object.hasOwn(emoji, 'char') || checkReactionPermissions($i!, props.targetNote, emoji);
@@ -387,6 +388,7 @@ function filterCategory(emoji: Misskey.entities.EmojiSimple, category: string): 
 }
 
 function focus() {
+	if (pickerEl.value?.contains(window.document.activeElement)) return;
 	if (!['smartphone', 'tablet'].includes(deviceKind) && !isTouchUsing) {
 		searchEl.value?.focus({
 			preventScroll: true,

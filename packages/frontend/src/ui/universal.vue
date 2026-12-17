@@ -20,7 +20,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</div>
 			<StackingRouterView v-if="prefer.s['experimental.stackingRouterView']" :class="$style.content"/>
 			<RouterView v-else :class="$style.content"/>
-			<XMobileFooterMenu v-if="isMobile" ref="navFooter" v-model:drawerMenuShowing="drawerMenuShowing" v-model:widgetsShowing="widgetsShowing"/>
+			<XMobileFooterMenu v-if="isMobile" ref="navFooter" v-model:drawerMenuShowing="drawerMenuShowing" v-model:widgetsShowing="widgetsShowing" compactWhenShort/>
 		</div>
 
 		<div v-if="showWidgetsSide && !pageMetadata?.needWideArea" :class="$style.widgets">
@@ -129,8 +129,11 @@ $widgets-hide-threshold: 1090px;
 
 .root {
 	height: 100dvh;
+	box-sizing: border-box;
+	padding-top: var(--MI-safeAreaTop);
 	overflow: clip;
-	contain: strict;
+	// contain: strict は layout を含み Safari 26+ でバグるため除外 (https://bugs.webkit.org/show_bug.cgi?id=297186)
+	contain: size style paint;
 	display: flex;
 	flex-direction: column;
 	background: var(--MI_THEME-navBg);

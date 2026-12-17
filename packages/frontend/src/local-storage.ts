@@ -55,15 +55,36 @@ export type Keys = (
 // セッション毎に廃棄されるLocalStorage代替（セーフモードなどで使用できそう）
 //const safeSessionStorage = new Map<Keys, string>();
 
+const gtagConsentListeners = new Set<(value: string | null) => void>();
+
+function notifyGtagConsentChange(value: string | null): void {
+	for (const listener of gtagConsentListeners) listener(value);
+}
+
+export function onGtagConsentChange(listener: (value: string | null) => void): void {
+	if (gtagConsentListeners.size === 0) {
+		window.addEventListener('storage', event => {
+			if (event.key !== 'gtagConsent' && event.key !== null) return;
+			if (event.storageArea !== window.localStorage) return;
+
+			// 再許可がすでに保存されていても、通知された撤回を反映する。
+			notifyGtagConsentChange(event.newValue);
+		});
+	}
+	gtagConsentListeners.add(listener);
+}
+
 export const miLocalStorage = {
 	getItem: (key: Keys): string | null => {
 		return window.localStorage.getItem(key);
 	},
 	setItem: (key: Keys, value: string): void => {
 		window.localStorage.setItem(key, value);
+		if (key === 'gtagConsent') notifyGtagConsentChange(value);
 	},
 	removeItem: (key: Keys): void => {
 		window.localStorage.removeItem(key);
+		if (key === 'gtagConsent') notifyGtagConsentChange(null);
 	},
 	getItemAsJson: (key: Keys): any | undefined => {
 		const item = miLocalStorage.getItem(key);

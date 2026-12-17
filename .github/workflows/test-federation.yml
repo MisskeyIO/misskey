@@ -54,6 +54,9 @@ jobs:
       - name: Setup
         run: |
           echo "NODE_VERSION=$(cat ${{ matrix.node-version-file }})" >> $GITHUB_ENV
+          # Both test servers bind their own config over the same path in the shared built directory.
+          # Create the mount point once so the runtimes cannot race to create it.
+          touch built/._config_.json
           cd packages/backend/test-federation
           bash ./setup.sh
           sudo chmod 644 ./certificates/*.test.key

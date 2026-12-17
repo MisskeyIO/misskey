@@ -1,6 +1,6 @@
-import { describe, test, beforeAll, afterAll } from 'vitest';
+import { describe, test, beforeAll } from 'vitest';
 import * as Misskey from 'misskey-js';
-import { assertNotificationReceived, createAccount, type LoginUser, resolveRemoteNote, resolveRemoteUser, sleep } from './utils.js';
+import { assertNotificationReceived, checkFollowState, createAccount, type LoginUser, resolveRemoteNote, resolveRemoteUser } from './utils.js';
 
 describe('Notification', () => {
 	let alice: LoginUser, bob: LoginUser;
@@ -19,6 +19,12 @@ describe('Notification', () => {
 	});
 
 	describe('Follow', () => {
+		async function unfollow(follower: LoginUser, followeeId: string, followee: LoginUser, followerId: string) {
+			await checkFollowState(follower, followeeId, followee, followerId, true);
+			await follower.client.request('following/delete', { userId: followeeId });
+			await checkFollowState(follower, followeeId, followee, followerId, false);
+		}
+
 		test('Get notification when follow', async () => {
 			await assertNotificationReceived(
 				'b.test', bob,
@@ -27,20 +33,20 @@ describe('Notification', () => {
 				true,
 			);
 
-			await bob.client.request('following/delete', { userId: aliceInB.id });
-			await sleep();
+			await unfollow(bob, aliceInB.id, alice, bobInA.id);
 		});
 
 		test('Get notification when get followed', async () => {
+			// Use the reverse relationship so a delayed Reject from the first test cannot affect this follow.
 			await assertNotificationReceived(
-				'a.test', alice,
-				async () => await bob.client.request('following/create', { userId: aliceInB.id }),
-				notification => notification.type === 'follow' && notification.userId === bobInA.id,
+				'b.test', bob,
+				async () => await alice.client.request('following/create', { userId: bobInA.id }),
+				notification => notification.type === 'follow' && notification.userId === aliceInB.id,
 				true,
 			);
-		});
 
-		afterAll(async () => await bob.client.request('following/delete', { userId: aliceInB.id }));
+			await unfollow(alice, bobInA.id, bob, aliceInB.id);
+		});
 	});
 
 	describe('Note', () => {

@@ -113,6 +113,16 @@ SPDX-License-Identifier: AGPL-3.0-only
 			</template>
 		</XFolder>
 
+		<XFolder v-if="matchQuery([i18n.ts._role._options.canFollow, 'canFollow'])" v-model:policyMeta="policyMetaModel.canFollow" :isBaseRole="isBaseRole" :readonly="readonly">
+			<template #label>{{ i18n.ts._role._options.canFollow }}</template>
+			<template #valueText>{{ valuesModel.canFollow ? i18n.ts.yes : i18n.ts.no }}</template>
+			<template #default="{ disabled }">
+				<MkSwitch v-model="valuesModel.canFollow" :disabled="disabled">
+					<template #label>{{ i18n.ts.enable }}</template>
+				</MkSwitch>
+			</template>
+		</XFolder>
+
 		<XFolder v-if="matchQuery([i18n.ts._role._options.canPurgeAccount, 'canPurgeAccount'])" v-model:policyMeta="policyMetaModel.canPurgeAccount" :isBaseRole="isBaseRole" :readonly="readonly">
 			<template #label>{{ i18n.ts._role._options.canPurgeAccount }}</template>
 			<template #valueText>{{ valuesModel.canPurgeAccount ? i18n.ts.yes : i18n.ts.no }}</template>

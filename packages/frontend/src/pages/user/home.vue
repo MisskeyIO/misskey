@@ -230,7 +230,7 @@ import { i18n } from '@/i18n.js';
 import { instance } from '@/instance.js';
 import { $i, iAmModerator } from '@/i.js';
 import { dateString } from '@/filters/date.js';
-import { confetti } from '@/utility/confetti.js';
+import { birthdayConfetti } from '@/utility/confetti.js';
 import { misskeyApi, misskeyApiGet } from '@/utility/misskey-api.js';
 import { isFollowingVisibleForMe, isFollowersVisibleForMe } from '@/utility/isFfVisibleForMe.js';
 import { useRouter } from '@/router.js';
@@ -240,7 +240,6 @@ import { prefer } from '@/preferences.js';
 import MkLink from '@/components/MkLink.vue';
 import MkContainer from '@/components/MkContainer.vue';
 import MkPullToRefresh from '@/components/MkPullToRefresh.vue';
-import { isBirthday } from '@/utility/is-birthday.js';
 
 function calcAge(birthdate: string): number {
 	const date = new Date(birthdate);
@@ -436,11 +435,7 @@ function disposeBannerParallaxResizeObserver() {
 onMounted(() => {
 	narrow.value = rootEl.value!.clientWidth < 1000;
 
-	if (isBirthday(user.value)) {
-		confetti({
-			duration: 1000 * 4,
-		});
-	}
+	birthdayConfetti(user.value);
 	fetchSkebStatus();
 	if ($i?.isModerator) {
 		fetchMovedFromLog();

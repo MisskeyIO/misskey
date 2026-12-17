@@ -321,7 +321,8 @@ function onDrop(ev: DragEvent) {
 
 	height: 100%;
 	overflow: clip;
-	contain: strict;
+	// contain: strict は layout を含み Safari 26+ でバグるため除外 (https://bugs.webkit.org/show_bug.cgi?id=297186)
+	contain: size style paint;
 	border-radius: 10px;
 
 	&.draghover {

@@ -7,7 +7,6 @@ import * as crypto from 'node:crypto';
 import { IncomingMessage } from 'node:http';
 import { Inject, Injectable } from '@nestjs/common';
 import fastifyAccepts from '@fastify/accepts';
-import httpSignature from '@peertube/http-signature';
 import { Brackets, In, IsNull, LessThan, Not } from 'typeorm';
 import accepts from 'accepts';
 import vary from 'vary';
@@ -33,6 +32,9 @@ import * as Acct from '@/misc/acct.js';
 import { FanoutTimelineEndpointService } from '@/core/FanoutTimelineEndpointService.js';
 import type { FastifyInstance, FastifyRequest, FastifyReply, FastifyPluginOptions, FastifyBodyParser } from 'fastify';
 import type { FindOptionsWhere } from 'typeorm';
+
+type HttpSignature = typeof import('@peertube/http-signature');
+let httpSignatureModule: Promise<HttpSignature> | undefined;
 
 const ACTIVITY_JSON = 'application/activity+json; charset=utf-8';
 const LD_JSON = 'application/ld+json; profile="https://www.w3.org/ns/activitystreams"; charset=utf-8';
@@ -113,6 +115,11 @@ export class ActivityPubServerService {
 		}
 
 		const userId = (request.params as { user: string; } | undefined)?.user;
+		const signatureModule = await (httpSignatureModule ??= import('@peertube/http-signature').catch(err => {
+			httpSignatureModule = undefined;
+			throw err;
+		}));
+		const { default: httpSignature } = signatureModule as HttpSignature & { default: HttpSignature };
 		let signature;
 
 		try {

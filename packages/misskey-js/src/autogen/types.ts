@@ -4053,7 +4053,7 @@ export type paths = {
     '/users/search': {
         /**
          * users/search
-         * @description Search for users.
+         * @description Search for users. When IP rate limiting is enabled, anonymous searches are limited to 60 requests per minute per IPv4 address or IPv6 /64 prefix.
          *
          *     **Credential required**: *No*
          */
@@ -5642,6 +5642,7 @@ export type components = {
             canCreateContent: boolean;
             canUpdateContent: boolean;
             canDeleteContent: boolean;
+            canFollow: boolean;
             canPurgeAccount: boolean;
             canUpdateAvatar: boolean;
             canUpdateBanner: boolean;
@@ -12110,7 +12111,7 @@ export interface operations {
                     policies: {
                         id?: string | null;
                         /** @enum {string} */
-                        policy: 'gtlAvailable' | 'ltlAvailable' | 'canPublicNote' | 'canScheduleNote' | 'scheduleNoteLimit' | 'scheduleNoteMaxDays' | 'canInitiateConversation' | 'canCreateContent' | 'canUpdateContent' | 'canDeleteContent' | 'canPurgeAccount' | 'canUpdateAvatar' | 'canUpdateBanner' | 'mentionLimit' | 'canInvite' | 'inviteLimit' | 'inviteLimitCycle' | 'inviteExpirationTime' | 'canManageCustomEmojis' | 'canManageAvatarDecorations' | 'canSearchNotes' | 'canSearchUsers' | 'canUseTranslator' | 'canUseDriveFileInSoundSettings' | 'canUseReaction' | 'canHideAds' | 'canCreateChannel' | 'driveCapacityMb' | 'maxFileSizeMb' | 'alwaysMarkNsfw' | 'canUpdateBioMedia' | 'skipNsfwDetection' | 'pinLimit' | 'antennaLimit' | 'antennaNotesLimit' | 'wordMuteLimit' | 'webhookLimit' | 'clipLimit' | 'noteEachClipsLimit' | 'userListLimit' | 'userEachUserListsLimit' | 'rateLimitFactor' | 'avatarDecorationLimit' | 'canImportAntennas' | 'canImportBlocking' | 'canImportFollowing' | 'canImportMuting' | 'canImportUserLists' | 'mutualLinkSectionLimit' | 'mutualLinkLimit' | 'chatAvailability' | 'uploadableFileTypes' | 'noteDraftLimit' | 'watermarkAvailable';
+                        policy: 'gtlAvailable' | 'ltlAvailable' | 'canPublicNote' | 'canScheduleNote' | 'scheduleNoteLimit' | 'scheduleNoteMaxDays' | 'canInitiateConversation' | 'canCreateContent' | 'canUpdateContent' | 'canDeleteContent' | 'canFollow' | 'canPurgeAccount' | 'canUpdateAvatar' | 'canUpdateBanner' | 'mentionLimit' | 'canInvite' | 'inviteLimit' | 'inviteLimitCycle' | 'inviteExpirationTime' | 'canManageCustomEmojis' | 'canManageAvatarDecorations' | 'canSearchNotes' | 'canSearchUsers' | 'canUseTranslator' | 'canUseDriveFileInSoundSettings' | 'canUseReaction' | 'canHideAds' | 'canCreateChannel' | 'driveCapacityMb' | 'maxFileSizeMb' | 'alwaysMarkNsfw' | 'canUpdateBioMedia' | 'skipNsfwDetection' | 'pinLimit' | 'antennaLimit' | 'antennaNotesLimit' | 'wordMuteLimit' | 'webhookLimit' | 'clipLimit' | 'noteEachClipsLimit' | 'userListLimit' | 'userEachUserListsLimit' | 'rateLimitFactor' | 'avatarDecorationLimit' | 'canImportAntennas' | 'canImportBlocking' | 'canImportFollowing' | 'canImportMuting' | 'canImportUserLists' | 'mutualLinkSectionLimit' | 'mutualLinkLimit' | 'chatAvailability' | 'uploadableFileTypes' | 'noteDraftLimit' | 'watermarkAvailable';
                         /**
                          * @default set
                          * @enum {string}
@@ -20378,6 +20379,8 @@ export interface operations {
                     comment?: string | null;
                     /** @default false */
                     isSensitive?: boolean;
+                    /** @default false */
+                    ignoreAlwaysMarkNsfw?: boolean;
                     /** @default false */
                     force?: boolean;
                     /**
@@ -35905,6 +35908,7 @@ export interface operations {
                         originalNotesCount: number;
                         usersCount: number;
                         originalUsersCount: number;
+                        /** @description Total number of current local and remote reactions. On large instances this can be a PostgreSQL estimate. */
                         reactionsCount: number;
                         instances: number;
                         driveUsageLocal: number;
@@ -35972,6 +35976,7 @@ export interface operations {
                         originalNotesCount: number;
                         usersCount: number;
                         originalUsersCount: number;
+                        /** @description Total number of current local and remote reactions. On large instances this can be a PostgreSQL estimate. */
                         reactionsCount: number;
                         instances: number;
                         driveUsageLocal: number;
@@ -38849,6 +38854,15 @@ export interface operations {
             };
             /** @description I'm Ai */
             418: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    'application/json': components['schemas']['Error'];
+                };
+            };
+            /** @description Too many requests */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

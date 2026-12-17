@@ -1,14 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import * as jose from 'jose';
 import * as Redis from 'ioredis';
-import * as saml from 'samlify';
-import * as validator from '@authenio/samlify-node-xmllint';
 import fastifyCors from '@fastify/cors';
 import fastifyFormbody from '@fastify/formbody';
 import fastifyHttpErrorsEnhanced from 'fastify-http-errors-enhanced';
 import xmlbuilder from 'xmlbuilder';
 import { Inject, Injectable } from '@nestjs/common';
 import { IsNull, Not } from 'typeorm';
+import { loadSaml } from '@/misc/lazy-runtime-libraries.js';
 import Logger from '@/logger.js';
 import type {
 	MiSingleSignOnServiceProvider,
@@ -50,7 +49,6 @@ export class SAMLIdentifyProviderService {
 		private htmlTemplateService: HtmlTemplateService,
 	) {
 		this.#logger = this.loggerService.getLogger('sso:saml');
-		saml.setSchemaValidator(validator);
 	}
 
 	public async createIdPMetadataXml(
@@ -227,6 +225,7 @@ export class SAMLIdentifyProviderService {
 				return;
 			}
 
+			const saml = await loadSaml();
 			const idp = saml.IdentityProvider({
 				metadata: await this.createIdPMetadataXml(ssoServiceProvider),
 				privateKey: await jose
@@ -395,6 +394,7 @@ export class SAMLIdentifyProviderService {
 			const roles = await this.roleService.getUserRoles(user.id);
 
 			try {
+				const saml = await loadSaml();
 				const idp = saml.IdentityProvider({
 					metadata: await this.createIdPMetadataXml(ssoServiceProvider),
 					privateKey: await jose

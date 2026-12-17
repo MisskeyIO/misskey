@@ -7,7 +7,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 <component :is="prefer.s.enablePullToRefresh ? MkPullToRefresh : 'div'" :refresher="() => reload()">
 	<MkLoading v-if="paginator.fetching.value"/>
 
-	<MkError v-else-if="paginator.error.value" @retry="paginator.init()"/>
+	<MkError v-else-if="paginator.error.value" @retry="init()"/>
 
 	<div v-else-if="displayedNotifications.length === 0" key="_empty_">
 		<slot name="empty"><MkResult type="empty" :text="i18n.ts.noNotifications"/></slot>
@@ -42,7 +42,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { onUnmounted, onMounted, computed, useTemplateRef, TransitionGroup, markRaw, watch } from 'vue';
+import { onUnmounted, onMounted, onActivated, onDeactivated, computed, useTemplateRef, TransitionGroup, markRaw, watch } from 'vue';
 import * as Misskey from 'misskey-js';
 import { notificationTypes } from 'misskey-js';
 import { useDocumentVisibility } from '@@/js/use-document-visibility.js';
@@ -57,6 +57,8 @@ import { isSeparatorNeeded, getSeparatorInfo } from '@/utility/timeline-date-sep
 import { filterMutedNotification } from '@/utility/filter-muted-notification.js';
 import type { IPaginator } from '@/utility/paginator.js';
 import { Paginator } from '@/utility/paginator.js';
+import { $i } from '@/i.js';
+import { markNotificationsReadLocally } from '@/accounts.js';
 
 const props = defineProps<{
 	excludeTypes?: typeof notificationTypes[number][] | null;
@@ -123,6 +125,22 @@ watch(rootEl, (el) => {
 
 const visibility = useDocumentVisibility();
 let isPausingUpdate = false;
+// <KeepAlive> でキャッシュされて画面外にある間は false
+let isActive = true;
+// 画面外にある間に受信し、まだ既読にしていない通知があるか
+let hasUnreadOffscreen = false;
+
+function isOnScreen() {
+	return isActive && window.document.visibilityState === 'visible';
+}
+
+function readNotificationsOnScreen() {
+	const hasUnread = hasUnreadOffscreen || ($i != null && ($i.hasUnreadNotification || $i.unreadNotificationsCount > 0));
+	if (!hasUnread) return;
+	hasUnreadOffscreen = false;
+	useStream().send('readNotification');
+	markNotificationsReadLocally();
+}
 
 watch(visibility, () => {
 	if (visibility.value === 'hidden') {
@@ -132,13 +150,18 @@ watch(visibility, () => {
 		if (isTop()) {
 			releaseQueue();
 		}
+		if (isActive) {
+			readNotificationsOnScreen();
+		}
 	}
 });
 
 function onNotification(notification: Misskey.entities.Notification) {
 	const isMuted = props.excludeTypes?.some(type => type === notification.type) ?? false;
-	if (isMuted || window.document.visibilityState === 'visible') {
+	if (isMuted || isOnScreen()) {
 		useStream().send('readNotification');
+	} else {
+		hasUnreadOffscreen = true;
 	}
 
 	if (!isMuted && filterMutedNotification(notification)) {
@@ -150,24 +173,55 @@ function onNotification(notification: Misskey.entities.Notification) {
 	}
 }
 
+async function fetchNotifications(load: () => Promise<void>) {
+	await load();
+	// 取得が後続の init/reload に置き換えられた場合 (fetching のまま) や失敗時は何もしない
+	if (paginator.fetching.value || paginator.error.value) return;
+	// i/notifications(-grouped) は通知を返したときにサーバー側で既読化するので、
+	// WebSocket の readAllNotifications を待たずに未読バッジを消す
+	if (paginator.items.value.length > 0) {
+		markNotificationsReadLocally();
+	}
+}
+
+function init() {
+	return fetchNotifications(() => paginator.init());
+}
+
 function reload() {
-	return paginator.reload();
+	return fetchNotifications(() => paginator.reload());
 }
 
 let connection: Misskey.IChannelConnection<Misskey.Channels['main']> | null = null;
 
 onMounted(() => {
-	paginator.init();
+	init();
 
 	if (paginator.computedParams) {
 		watch(paginator.computedParams, () => {
-			paginator.reload();
+			reload();
 		}, { immediate: false, deep: true });
 	}
 
 	connection = useStream().useChannel('main');
 	connection.on('notification', onNotification);
 	connection.on('notificationFlushed', reload);
+});
+
+onDeactivated(() => {
+	isActive = false;
+});
+
+onActivated(() => {
+	// 初回マウント時は init() が既読化するので、<KeepAlive> からの復帰時のみ処理する
+	if (isActive) return;
+	isActive = true;
+	if (isTop()) {
+		paginator.releaseQueue();
+	}
+	if (window.document.visibilityState === 'visible') {
+		readNotificationsOnScreen();
+	}
 });
 
 onUnmounted(() => {

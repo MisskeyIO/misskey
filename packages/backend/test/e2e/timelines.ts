@@ -84,6 +84,29 @@ describe('Timelines', () => {
 		root = await signup({ username: 'root' });
 	}, 1000 * 60 * 2);
 
+	test('notes/search-by-tag は公開範囲・ミュート・被ブロックを適用し、ページ順とチャンネルを保つ', async () => {
+		const [viewer, author, muted, blocker] = await Promise.all([signup(), signup(), signup(), signup()]);
+		const channel = await createChannel('channel-a', author);
+		const tag = 'packingtest';
+		const first = await post(author, { text: `first #${tag}`, channelId: channel.id });
+		await post(author, { text: `private #${tag}`, visibility: 'followers' });
+		const direct = await post(author, { text: `direct #${tag}`, visibility: 'specified', visibleUserIds: [viewer.id] });
+		const last = await post(viewer, { text: `last #${tag}` });
+		await post(muted, { text: `muted #${tag}` });
+		await post(blocker, { text: `blocked #${tag}` });
+		assert.strictEqual((await api('mute/create', { userId: muted.id }, viewer)).status, 204);
+		assert.strictEqual((await api('blocking/create', { userId: viewer.id }, blocker)).status, 200);
+
+		const page = await api('notes/search-by-tag', { tag }, viewer);
+		assert.strictEqual(page.status, 200);
+		assert.deepStrictEqual(page.body.map(item => item.id), [last.id, direct.id, first.id]);
+		assert.strictEqual(page.body[2].channel?.id, channel.id);
+		const newer = await api('notes/search-by-tag', { tag, sinceId: first.id }, viewer);
+		assert.deepStrictEqual(newer.body.map(item => item.id), [direct.id, last.id]);
+		const guest = await api('notes/search-by-tag', { tag, untilId: last.id });
+		assert.deepStrictEqual(guest.body.map(item => item.id), [first.id]);
+	});
+
 	// afterEach(async () => {
 	// 	// テスト中に作ったノートをきれいにする。
 	// 	// ユーザも作っているが、時間差で動く通知系処理などがあり、このタイミングで消すとエラー落ちするので消さない（ノートさえ消えていれば支障はない）
@@ -2246,6 +2269,83 @@ describe('Timelines', () => {
 		});
 
 		describe('User List TL', () => {
+			test('リストの新着は表示可能なノートを投稿者をまたいで古い順に返す', async () => {
+				const [viewer, first, second, outsider] = await Promise.all([signup(), signup(), signup(), signup()]);
+				const list = await createList('list', viewer);
+				await pushList(list.id, [first.id, second.id], viewer);
+				const start = await post(first, { text: 'start' });
+				const unrelated = await post(outsider, { text: 'other' });
+				await post(first, { text: 'private', visibility: 'followers' });
+				const one = await post(second, { text: 'one' });
+				await post(first, { text: 'reply', replyId: unrelated.id });
+				const two = await post(first, { text: 'two', visibility: 'home' });
+				const three = await post(second, { text: 'three' });
+
+				const newer = (sinceId: string, untilId?: string) => api('notes/user-list-timeline', { listId: list.id, sinceId, untilId, limit: 2 }, viewer);
+				const firstPage = await api('notes/user-list-timeline', { listId: list.id, sinceDate: Date.now() - 5 * 60 * 1000, limit: 2 }, viewer);
+				assert.strictEqual(firstPage.status, 200);
+				assert.deepStrictEqual(firstPage.body.map(n => n.id), [start.id, one.id]);
+
+				const page = await newer(start.id);
+				assert.strictEqual(page.status, 200);
+				assert.deepStrictEqual(page.body.map(n => n.id), [one.id, two.id]);
+				assert.deepStrictEqual((await newer(two.id)).body.map(n => n.id), [three.id]);
+				assert.deepStrictEqual((await newer(three.id)).body, []);
+				assert.deepStrictEqual((await newer(start.id, three.id)).body.map(n => n.id), [two.id, one.id]);
+			});
+
+			test('新着の先頭が公開範囲やリノートの条件で除外されても、後の該当ノートを返す', async () => {
+				const [viewer, member, other] = await Promise.all([signup(), signup(), signup()]);
+				const list = await createList('list', viewer);
+				await pushList(list.id, [member.id], viewer);
+				const start = await post(other, { text: 'start' });
+				await Promise.all(['private-1', 'private-2', 'private-3'].map(text => post(member, { text, visibility: 'followers' })));
+				const shared = await renote(start.id, member);
+				const one = await post(member, { text: 'one' });
+				const two = await post(member, { text: 'two' });
+
+				// 直近の更新確認の範囲外から取得して、候補の先読みで足りないページを検証する。
+				const params = { listId: list.id, sinceDate: Date.now() - 5 * 60 * 1000, limit: 2 };
+				const all = await api('notes/user-list-timeline', params, viewer);
+				assert.strictEqual(all.status, 200);
+				assert.deepStrictEqual(all.body.map(n => n.id), [shared.id, one.id]);
+				const originals = await api('notes/user-list-timeline', { ...params, withRenotes: false }, viewer);
+				assert.strictEqual(originals.status, 200);
+				assert.deepStrictEqual(originals.body.map(n => n.id), [one.id, two.id]);
+			});
+
+			test.skipIf(enableFanoutTimeline)('リストの表示条件やメンバーを変更するとDB取得のページに反映される', async () => {
+				const [viewer, member, quiet, muted] = await Promise.all([signup(), signup(), signup(), signup()]);
+				const list = await createList('list', viewer);
+				const page = async (params: { sinceId?: string, untilId?: string } = {}) => {
+					const res = await api('notes/user-list-timeline', { listId: list.id, limit: 2, ...params }, viewer);
+					assert.strictEqual(res.status, 200);
+					return res.body.map(note => note.id);
+				};
+
+				assert.deepStrictEqual(await page(), []);
+				await pushList(list.id, [member.id, quiet.id, muted.id], viewer);
+				const start = await post(quiet, { text: 'start' });
+				await post(member, { text: 'followers only', visibility: 'followers' });
+				await post(muted, { text: 'muted' });
+				assert.strictEqual((await api('mute/create', { userId: muted.id }, viewer)).status, 204);
+				assert.deepStrictEqual(await page({ sinceId: start.id }), []);
+
+				const direct = await post(member, { text: 'direct', visibility: 'specified', visibleUserIds: [viewer.id] });
+				const reply = await post(member, { text: 'reply', replyId: start.id });
+				const last = await post(quiet, { text: 'last' });
+				assert.deepStrictEqual(await page({ sinceId: start.id, untilId: last.id }), [direct.id]);
+
+				const updated = await api('users/lists/update-membership', { listId: list.id, userId: member.id, withReplies: true }, viewer);
+				assert.strictEqual(updated.status, 204);
+				assert.deepStrictEqual(await page({ sinceId: start.id }), [direct.id, reply.id]);
+				assert.deepStrictEqual(await page({ untilId: last.id }), [reply.id, direct.id]);
+
+				const removed = await api('users/lists/pull', { listId: list.id, userId: member.id }, viewer);
+				assert.strictEqual(removed.status, 204);
+				assert.deepStrictEqual(await page({ sinceId: start.id }), [last.id]);
+			});
+
 			test('リスインしているフォローしていないユーザーのノートが含まれる', async () => {
 				const [alice, bob] = await Promise.all([signup(), signup()]);
 
@@ -3064,6 +3164,20 @@ describe('Timelines', () => {
 
 				const res = await api('users/notes', { userId: alice.id, sinceId: noteSince.id, untilId: noteUntil.id });
 				assert.deepStrictEqual(res.body, [note3, note2, note1]);
+			});
+
+			/** @see https://github.com/misskey-dev/misskey/issues/18247 */
+			test('FTT: チャンネル投稿のFTTだけ古いノートまで残っていても、途中のノートが飛ばされない', async () => {
+				const alice = await signup();
+				const channel = await createChannel('channel', alice);
+				const channelNote = await post(alice, { text: 'channel', channelId: channel.id });
+				const note1 = await post(alice, { text: '1' });
+				const note2 = await post(alice, { text: '2' });
+				await redisForTimelines.del('list:userTimeline:' + alice.id);
+				const note3 = await post(alice, { text: '3' });
+
+				const res = await api('users/notes', { userId: alice.id, withChannelNotes: true }, alice);
+				assert.deepStrictEqual(res.body.map(note => note.id), [note3.id, note2.id, note1.id, channelNote.id]);
 			});
 
 			describe('Channel', () => {

@@ -57,8 +57,9 @@ https://developer.mozilla.org/en-US/docs/Web/Media/Formats/Containers
 export const DEFAULT_SERVER_ERROR_IMAGE_URL = 'https://xn--931a.moe/assets/error.jpg';
 export const DEFAULT_INFO_IMAGE_URL = 'https://xn--931a.moe/assets/info.jpg';
 
-export const MFM_TAGS = ['tada', 'jelly', 'twitch', 'shake', 'spin', 'jump', 'bounce', 'flip', 'x2', 'x3', 'x4', 'scale', 'position', 'fg', 'bg', 'border', 'font', 'blur', 'rainbow', 'sparkle', 'rotate', 'ruby', 'unixtime'];
-export const MFM_PARAMS: Record<typeof MFM_TAGS[number], string[]> = {
+export const MFM_TAGS = ['tada', 'jelly', 'twitch', 'shake', 'spin', 'jump', 'bounce', 'flip', 'x2', 'x3', 'x4', 'scale', 'position', 'fg', 'bg', 'border', 'font', 'blur', 'rainbow', 'sparkle', 'rotate', 'ruby', 'unixtime'] as const;
+export type MfmTag = typeof MFM_TAGS[number];
+export const MFM_PARAMS: Record<MfmTag, string[]> = {
 	tada: ['speed=', 'delay='],
 	jelly: ['speed=', 'delay='],
 	twitch: ['speed=', 'delay='],
@@ -78,6 +79,7 @@ export const MFM_PARAMS: Record<typeof MFM_TAGS[number], string[]> = {
 	font: ['serif', 'monospace', 'cursive', 'fantasy', 'emoji', 'math'],
 	blur: [],
 	rainbow: ['speed=', 'delay='],
+	sparkle: [],
 	rotate: ['deg='],
 	ruby: [],
 	unixtime: [],

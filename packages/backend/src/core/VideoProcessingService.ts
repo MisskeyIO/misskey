@@ -4,7 +4,7 @@
  */
 
 import { Inject, Injectable } from '@nestjs/common';
-import FFmpeg from 'fluent-ffmpeg';
+import { loadFFmpeg } from '@/misc/lazy-runtime-libraries.js';
 import { DI } from '@/di-symbols.js';
 import type { Config } from '@/config.js';
 import { ImageProcessingService } from '@/core/ImageProcessingService.js';
@@ -28,6 +28,7 @@ export class VideoProcessingService {
 		const [dir, cleanup] = await createTempDir();
 
 		try {
+			const FFmpeg = await loadFFmpeg();
 			await new Promise((res, rej) => {
 				FFmpeg({
 					source,

@@ -96,12 +96,14 @@ export class QueryService {
 		{
 			excludeUserFromMute,
 			excludeAuthor,
+			useBlockedHostSubquery,
 		}: {
 			excludeUserFromMute?: MiUser['id'],
 			excludeAuthor?: boolean,
+			useBlockedHostSubquery?: boolean,
 		} = {},
 	): void {
-		this.generateBlockedHostQueryForNote(query, excludeAuthor);
+		this.generateBlockedHostQueryForNote(query, excludeAuthor, useBlockedHostSubquery);
 		this.generateSuspendedUserQueryForNote(query, excludeAuthor);
 		if (me) {
 			this.generateMutedUserQueryForNotes(query, me, { excludeUserFromMute });
@@ -323,12 +325,14 @@ export class QueryService {
 	}
 
 	@bindThis
-	public generateBlockedHostQueryForNote(q: SelectQueryBuilder<any>, excludeAuthor?: boolean): void {
+	public generateBlockedHostQueryForNote(q: SelectQueryBuilder<any>, excludeAuthor?: boolean, useBlockedHostSubquery = false): void {
 		let nonBlockedHostQuery: (part: string) => string;
 		if (this.meta.blockedHosts.length === 0) {
 			nonBlockedHostQuery = () => '1=1';
 		} else {
-			nonBlockedHostQuery = (match: string) => `${match} NOT ILIKE ALL(ARRAY[:...blocked])`;
+			// 非相関のスカラー副問い合わせで、計画時にパターンごとの ILIKE 選択率推定を避ける。
+			const patternsSql = useBlockedHostSubquery ? '(SELECT CAST(:blocked AS text[]))::text[]' : 'ARRAY[:...blocked]';
+			nonBlockedHostQuery = (match: string) => `${match} NOT ILIKE ALL(${patternsSql})`;
 			q.setParameters({ blocked: this.meta.blockedHosts.flatMap(x => [x, `%.${x}`]) });
 		}
 

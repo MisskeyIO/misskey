@@ -86,6 +86,8 @@ onMounted(() => {
 .root {
 	display: flex;
 	height: 100dvh;
+	box-sizing: border-box;
+	padding-top: var(--MI-safeAreaTop);
 	overflow: clip;
 }
 
@@ -144,6 +146,7 @@ onMounted(() => {
 .content {
 	display: flex;
 	flex-direction: column;
-	height: 100dvh;
+	flex: 1;
+	min-height: 0;
 }
 </style>

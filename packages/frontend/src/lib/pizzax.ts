@@ -36,7 +36,7 @@ type PizzaxChannelMessage<T extends StateDef> = {
 
 export class Pizzax<T extends StateDef> {
 	public readonly ready: Promise<void>;
-	public readonly loaded: Promise<void>;
+	public readonly loaded: Promise<boolean>;
 
 	public readonly key: string;
 	public readonly deviceStateKeyName: `pizzax::${this['key']}`;
@@ -135,36 +135,33 @@ export class Pizzax<T extends StateDef> {
 		});
 	}
 
-	private load(): Promise<void> {
-		return new Promise((resolve, reject) => {
-			if ($i) {
-				// api関数と循環参照なので一応setTimeoutしておく
-				window.setTimeout(async () => {
-					await store.ready;
+	private async load(): Promise<boolean> {
+		if (!$i) return true;
+		const accountKeys = (Object.keys(this.def) as (keyof T)[]).filter(key => this.def[key].where === 'account');
+		if (accountKeys.length === 0) return true;
 
-					misskeyApi('i/registry/get-all', { scope: ['client', this.key] })
-						.then(kvs => {
-							const cache: Partial<T> = {};
-							for (const [k, v] of Object.entries(this.def) as [keyof T, T[keyof T]['default']][]) {
-								if (v.where === 'account') {
-									if (Object.prototype.hasOwnProperty.call(kvs, k)) {
-										this.r[k].value = this.s[k] = (kvs as Partial<T>)[k];
-										cache[k] = (kvs as Partial<T>)[k];
-									} else {
-										// 参照渡しになるのを防ぐためclone
-										this.r[k].value = this.s[k] = deepClone(v.default);
-									}
-								}
-							}
+		// API 関数との循環参照を避けるため、初期化の次のタスクで取得する。
+		await new Promise(resolve => window.setTimeout(resolve, 1));
+		await store.ready;
 
-							return set(this.registryCacheKeyName, cache);
-						})
-						.then(() => resolve());
-				}, 1);
-			} else {
-				resolve();
+		try {
+			const kvs = await misskeyApi('i/registry/get-all', { scope: ['client', this.key] });
+			const cache: Partial<T> = {};
+			for (const key of accountKeys) {
+				if (Object.hasOwn(kvs, key)) {
+					this.r[key].value = this.s[key] = (kvs as Partial<T>)[key];
+					cache[key] = (kvs as Partial<T>)[key];
+				} else {
+					this.r[key].value = this.s[key] = deepClone(this.def[key].default);
+				}
 			}
-		});
+
+			await set(this.registryCacheKeyName, cache);
+			return true;
+		} catch {
+			console.warn('Failed to load account state:', this.key);
+			return false;
+		}
 	}
 
 	public set<K extends keyof T>(key: K, value: T[K]['default']): Promise<void> {

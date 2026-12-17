@@ -158,16 +158,26 @@ export default class extends Endpoint<typeof meta, typeof paramDef> { // eslint-
 			if (isFirstTagPage) {
 				// 候補ごとにIDを単要素配列で比較し、本文側の広い先行走査を避けて主キーで取得できるようにする。
 				const noteIdMatch = 'note.id = ANY(ARRAY[tagged.id])';
-				// 最新16,384件に絞ってから、タグや可視性などの条件を適用する。
-				const recentCandidates = this.notesRepository.createQueryBuilder('candidate')
-					.select('candidate.id', 'id')
-					.addSelect('candidate.tags', 'tags')
-					.orderBy('candidate.id', 'DESC')
-					.limit(16384);
-				notes = await query.clone()
-					.innerJoin(`(${recentCandidates.getQuery()})`, 'tagged', `${noteIdMatch} AND :tag <@ tagged.tags`)
-					.orderBy('tagged.id', 'DESC')
-					.getMany();
+				// 最新の候補に絞ってから、タグや可視性などの条件を適用する。
+				const recentTagQuery = (candidateLimit: number) => {
+					const recentCandidates = this.notesRepository.createQueryBuilder('candidate')
+						.select('candidate.id', 'id')
+						.addSelect('candidate.tags', 'tags')
+						.orderBy('candidate.id', 'DESC')
+						.limit(candidateLimit);
+					return query.clone()
+						.innerJoin(`(${recentCandidates.getQuery()})`, 'tagged', `${noteIdMatch} AND :tag <@ tagged.tags`)
+						.orderBy('tagged.id', 'DESC');
+				};
+				const { entities, raw } = await recentTagQuery(16_384)
+					.addSelect('EXISTS (SELECT 1 FROM "hashtag" WHERE "name" = ANY(CAST(:tag AS varchar[])) AND "mentionedUsersCount" >= 500)', 'hasManyTagUsers')
+					.getRawAndEntities<{ hasManyTagUsers: boolean }>();
+				notes = entities;
+
+				// 直近に一定数の結果があり、利用者の多いタグなら、全期間を検索する前に候補を広げる。
+				if (notes.length >= ps.limit / 4 && notes.length < ps.limit && raw[0]?.hasManyTagUsers) {
+					notes = await recentTagQuery(65_536).getMany();
+				}
 
 				if (notes.length < ps.limit) {
 					// GINで絞ったIDを先に並べ、可視性などの条件を適用してページ全体を取り直す。

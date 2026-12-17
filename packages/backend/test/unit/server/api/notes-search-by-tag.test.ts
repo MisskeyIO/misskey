@@ -12,12 +12,16 @@ import { IdService } from '@/core/IdService.js';
 import { QueryService } from '@/core/QueryService.js';
 import { NoteEntityService } from '@/core/entities/NoteEntityService.js';
 import { DI } from '@/di-symbols.js';
+import { MiBlocking } from '@/models/Blocking.js';
+import { MiHashtag } from '@/models/Hashtag.js';
+import { MiMuting } from '@/models/Muting.js';
 import { MiNote } from '@/models/Note.js';
 import { MiUser } from '@/models/User.js';
 import SearchByTag from '@/server/api/endpoints/notes/search-by-tag.js';
 import type { paramDef } from '@/server/api/endpoints/notes/search-by-tag.js';
 import type { Packed, SchemaType } from '@/misc/json-schema.js';
 import type { MiMeta } from '@/models/Meta.js';
+import type { MiLocalUser } from '@/models/User.js';
 import type { TestingModule } from '@nestjs/testing';
 import type { DataSource } from 'typeorm';
 
@@ -28,11 +32,21 @@ describe('notes/search-by-tag のDB取得', () => {
 	let noteEntityService: NoteEntityService;
 	let meta: MiMeta;
 	let ids: IdService;
+	const userId = 'user-1';
 	const recentWindowSize = 16_384;
+	const extendedWindowSize = 65_536;
 	const boundaryTime = Date.UTC(2024, 0, 1);
 	let oldIds: string[];
 	let boundaryId: string;
 	let recentSparseIds: string[];
+	let baseNoteCount: number;
+
+	async function insertFillerNotes(fillerIds: string[]) {
+		await db.query(`
+			INSERT INTO "note" ("id", "userId", "visibility", "tags")
+			SELECT id, $2, 'public', '{}' FROM unnest($1::varchar[]) AS ids(id)
+		`, [fillerIds, userId]);
+	}
 
 	beforeAll(async () => {
 		app = await Test.createTestingModule({ imports: [GlobalModule, CoreModule] }).compile();
@@ -49,19 +63,17 @@ describe('notes/search-by-tag のDB取得', () => {
 		const fillerIds = Array.from({ length: recentWindowSize - 2 }, (_, i) => ids.gen(boundaryTime + (i + 1) * 1000));
 		recentSparseIds = [latestId, ...fillerIds.splice(-8).reverse()];
 
-		const userId = 'user-1';
 		await db.getRepository(MiUser).insert({ id: userId, username: userId, usernameLower: userId });
-		await db.query(`
-			INSERT INTO "note" ("id", "userId", "visibility", "tags")
-			SELECT id, $2, 'public', '{}' FROM unnest($1::varchar[]) AS ids(id)
-		`, [fillerIds, userId]);
-		await db.getRepository(MiNote).insert([
+		await insertFillerNotes(fillerIds);
+		const taggedNotes = [
 			...oldIds.map((id, i) => ({ id, tags: i === 0 ? ['tag-sparse', 'tag-rare', 'tag-with-hidden'] : ['tag-sparse'] })),
 			{ id: hiddenId, visibility: 'specified' as const, tags: ['tag-with-hidden'] },
 			{ id: boundaryId, tags: ['tag-dense'] },
 			...recentSparseIds.slice(1).map(id => ({ id, tags: ['tag-sparse', 'tag-with-hidden'] })),
 			{ id: latestId, tags: ['tag-dense', 'tag-sparse', 'tag-with-hidden'] },
-		].map(note => ({ userId, visibility: 'public' as const, text: 'test note', ...note })));
+		];
+		await db.getRepository(MiNote).insert(taggedNotes.map(note => ({ userId, visibility: 'public' as const, text: 'test note', ...note })));
+		baseNoteCount = fillerIds.length + taggedNotes.length;
 	});
 
 	afterAll(async () => {
@@ -71,16 +83,18 @@ describe('notes/search-by-tag のDB取得', () => {
 	async function expectSearch(
 		params: Partial<SchemaType<typeof paramDef>>,
 		expectedIds: string[],
-		paths: ('recent' | 'fallback' | 'legacy')[],
+		paths: ('recent' | 'extended' | 'fallback' | 'legacy')[],
+		viewer: MiLocalUser | null = null,
 	) {
 		const sql = vi.spyOn(db.logger, 'logQuery');
 		const packMany = vi.spyOn(noteEntityService, 'packMany');
 		let reads: typeof sql.mock.calls;
 		try {
-			const notes: Packed<'Note'>[] = await endpoint.exec(params, null, null);
+			const notes: Packed<'Note'>[] = await endpoint.exec(params, viewer, null);
 			expect(notes.map(note => note.id)).toEqual(expectedIds);
 			expect(packMany).toHaveBeenCalledTimes(1);
-			reads = sql.mock.calls.filter(([statement]) => statement.includes('FROM "note" "note"'));
+			expect(packMany.mock.calls[0][0].map(note => note.id)).toEqual(expectedIds);
+			reads = sql.mock.calls.filter(([statement]) => statement.includes('FROM "note" "note"') || statement.includes('FROM "hashtag"'));
 		} finally {
 			packMany.mockRestore();
 			sql.mockRestore();
@@ -88,12 +102,20 @@ describe('notes/search-by-tag のDB取得', () => {
 		expect(reads).toHaveLength(paths.length);
 		for (const [index, path] of paths.entries()) {
 			const [statement] = reads[index];
-			expect(/\bORDER BY "?candidate"?\."?id"? DESC LIMIT 16384\s*\)/i.test(statement)).toBe(path === 'recent');
-			const idJoin = statement.match(/\bON\s+"?note"?\."?id"?\s*=\s*ANY\(ARRAY\["?tagged"?\."?id"?\]\)(\s+AND\s+\$\d+\s*<@\s*"?tagged"?\."?tags"?)?(?=\s|$)/i);
+			const candidateLimit = statement.match(/\bORDER BY "?candidate"?\."?id"? DESC LIMIT (\d+)\s*\)/i)?.[1];
+			const windowSize = { recent: recentWindowSize, extended: extendedWindowSize, fallback: undefined, legacy: undefined }[path];
+			expect(candidateLimit).toBe(windowSize?.toString());
+			const idJoin = statement.match(/\bON\s+"?note"?\."?id"?\s*=\s*ANY\(ARRAY\["?tagged"?\."?id"?\]\)(?:\s+AND\s+(\$\d+)\s*<@\s*"?tagged"?\."?tags"?)?(?=\s|$)/i);
 			expect(idJoin !== null).toBe(path !== 'legacy');
-			expect(idJoin?.[1] !== undefined).toBe(path === 'recent');
+			expect(idJoin?.[1] !== undefined).toBe(windowSize !== undefined);
 			const recentLimit = statement.match(/\bORDER BY "?tagged"?\."?id"? DESC LIMIT (\d+)$/i)?.[1];
-			expect(recentLimit).toBe(path === 'recent' ? String(params.limit ?? 10) : undefined);
+			expect(recentLimit).toBe(windowSize === undefined ? undefined : String(params.limit ?? 10));
+
+			expect(statement.includes('FROM "hashtag"')).toBe(path === 'recent');
+			if (path === 'recent') {
+				const hashtagUsers = statement.match(/\bEXISTS\s*\(\s*SELECT 1 FROM "hashtag"\s+WHERE\s+"name"\s*=\s*ANY\(CAST\((\$\d+) AS varchar\[\]\)\)\s+AND\s+"mentionedUsersCount"\s*>=\s*500\s*\)/i);
+				expect(hashtagUsers?.[1]).toBe(idJoin?.[1]);
+			}
 			expect(/\bORDER BY "?tagged"?\."?sort_key"? DESC\b/i.test(statement)).toBe(path === 'fallback');
 			if (path === 'fallback') {
 				expect(statement).toMatch(/\bWHERE\s+\(?\$\d+\s*<@\s*"?candidate"?\."?tags"?\)?\s+ORDER BY "?sort_key"? DESC\s*\)/i);
@@ -250,5 +272,110 @@ describe('notes/search-by-tag のDB取得', () => {
 			await notes.delete([literalNote.id, ...fixtures.map(note => note.id)]);
 			await users.delete(remoteUsers.map(user => user.id));
 		}
+	});
+
+	describe('利用者数に応じた直近期間の拡張', () => {
+		const activeTag = 'tag-active';
+		const lessUsedTag = 'tag-less-used';
+		const hiddenTag = 'tag-hidden';
+		const tags = [activeTag, lessUsedTag];
+		const remoteUserId = 'user-7';
+		const remoteHost = 'remote.invalid';
+		let recentIds: string[];
+		let remoteNoteId: string;
+		let extendedBoundaryId: string;
+		let outsideId: string;
+		let fixtureIds: string[] = [];
+
+		beforeAll(async () => {
+			const recentTime = boundaryTime + recentWindowSize * 1000;
+			recentIds = [ids.gen(recentTime + 1000), ids.gen(recentTime)];
+			remoteNoteId = ids.gen(boundaryTime - 13_000);
+			const matchingNotes = [
+				...recentIds.map(id => ({ id, tags })),
+				{ id: ids.gen(recentTime + 2000), visibility: 'specified' as const, tags: [...tags, hiddenTag] },
+				{ id: ids.gen(boundaryTime - 12_000), visibility: 'specified' as const, tags },
+				{ id: remoteNoteId, userId: remoteUserId, userHost: remoteHost, tags },
+			];
+			// 既存の投稿も含め、extendedBoundaryId を新しい順でちょうど65,536件目にする。
+			const fillerStart = boundaryTime - 14_000;
+			const fillerCount = extendedWindowSize - baseNoteCount - matchingNotes.length - 1;
+			const fillerIds = Array.from({ length: fillerCount }, (_, i) => ids.gen(fillerStart - i * 1000));
+			extendedBoundaryId = ids.gen(fillerStart - fillerCount * 1000);
+			outsideId = ids.gen(fillerStart - (fillerCount + 1) * 1000);
+			matchingNotes.push({ id: extendedBoundaryId, tags: [...tags, hiddenTag] }, { id: outsideId, tags });
+			fixtureIds = [...matchingNotes.map(note => note.id), ...fillerIds];
+
+			await db.getRepository(MiUser).insert({ id: remoteUserId, username: remoteUserId, usernameLower: remoteUserId, host: remoteHost });
+			await db.getRepository(MiHashtag).insert([
+				{ id: activeTag, name: activeTag, mentionedUsersCount: 500 },
+				{ id: lessUsedTag, name: lessUsedTag, mentionedUsersCount: 499, attachedUsersCount: 500 },
+				{ id: hiddenTag, name: hiddenTag, mentionedUsersCount: 500 },
+			]);
+			await insertFillerNotes(fillerIds);
+			await db.getRepository(MiNote).insert(matchingNotes.map(note => ({ userId, visibility: 'public' as const, text: 'test note', ...note })));
+		});
+
+		afterAll(async () => {
+			if (fixtureIds.length === 0) return;
+			await db.query('DELETE FROM "note" WHERE "id" = ANY($1::varchar[])', [fixtureIds]);
+			await db.getRepository(MiHashtag).delete([activeTag, lessUsedTag, hiddenTag]);
+			await db.getRepository(MiUser).delete(remoteUserId);
+		});
+
+		test.each([false, true])('GIN索引の有無で65,536件目の取得と範囲外からの再取得が変わらない (索引あり: %s)', async withIndex => {
+			if (withIndex) await db.query('CREATE INDEX "notes_search_by_tag_test_gin" ON "note" USING gin ("tags")');
+			try {
+				const params = { tag: 'ＴＡＧ－ＡＣＴＩＶＥ', local: true };
+				const extendedIds = [...recentIds, extendedBoundaryId];
+				await expectSearch({ ...params, limit: 3 }, extendedIds, ['recent', 'extended']);
+				await expectSearch({ ...params, limit: 4 }, [...extendedIds, outsideId], ['recent', 'extended', 'fallback']);
+			} finally {
+				if (withIndex) await db.query('DROP INDEX "notes_search_by_tag_test_gin"');
+			}
+		});
+
+		test.each(['mute', 'block'])('拡張範囲でもミュート・被ブロックを反映する (%s)', async relation => {
+			const users = db.getRepository(MiUser);
+			const id = `viewer-${relation}`;
+			const viewer = await users.save({ id, username: id, usernameLower: id, host: null, uri: null });
+			try {
+				const params = { tag: activeTag, limit: 3 };
+				await expectSearch(params, [...recentIds, remoteNoteId], ['recent', 'extended']);
+				if (relation === 'mute') {
+					await db.getRepository(MiMuting).insert({ id: 'mute-1', muterId: id, muteeId: remoteUserId });
+				} else {
+					await db.getRepository(MiBlocking).insert({ id: 'block-1', blockerId: remoteUserId, blockeeId: id });
+				}
+				await expectSearch(params, [...recentIds, extendedBoundaryId], ['recent', 'extended'], viewer);
+			} finally {
+				await users.delete(id);
+			}
+		});
+
+		test.each([7, 8])('limit=%i の4分の1以上に当たる2件が表示可能なら候補を広げる', async limit => {
+			await expectSearch(
+				{ tag: activeTag, local: true, limit },
+				[...recentIds, extendedBoundaryId, outsideId],
+				['recent', 'extended', 'fallback'],
+			);
+		});
+
+		test.each([
+			{ tag: activeTag, limit: 9, reason: '表示可能な2件が指定数の4分の1未満' },
+			{ tag: lessUsedTag, limit: 8, reason: '利用者数が499人' },
+		])('$reason なら直近の次に全期間を検索する', async ({ tag, limit }) => {
+			await expectSearch({ tag, local: true, limit }, [...recentIds, extendedBoundaryId, outsideId], ['recent', 'fallback']);
+		});
+
+		test('利用者数が500人でも直近が表示可能な0件または満数なら候補を広げない', async () => {
+			await expectSearch({ tag: hiddenTag, limit: 1 }, [extendedBoundaryId], ['recent', 'fallback']);
+			await expectSearch({ tag: activeTag, local: true, limit: 2 }, recentIds, ['recent']);
+		});
+
+		test('利用者数が500人でもカーソルと query 配列は従来どおり1回検索する', async () => {
+			await expectSearch({ tag: activeTag, local: true, untilId: recentIds[1], limit: 2 }, [extendedBoundaryId, outsideId], ['legacy']);
+			await expectSearch({ query: [[activeTag, lessUsedTag]], local: true, limit: 3 }, [...recentIds, extendedBoundaryId], ['legacy']);
+		});
 	});
 });

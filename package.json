@@ -56,7 +56,7 @@
 	},
 	"dependencies": {
 		"@opentelemetry/api": "^1.9.0",
-		"@opentelemetry/auto-instrumentations-node": "^0.69.0",
+		"@opentelemetry/auto-instrumentations-node": "^0.75.0",
 		"@opentelemetry/exporter-metrics-otlp-http": "^0.211.0",
 		"@opentelemetry/exporter-trace-otlp-http": "^0.211.0",
 		"@opentelemetry/resources": "^2.2.0",

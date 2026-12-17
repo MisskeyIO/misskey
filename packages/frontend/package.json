@@ -140,7 +140,7 @@
 		"rolldown": "1.1.5",
 		"rollup-plugin-visualizer": "7.0.1",
 		"sass-embedded": "1.100.0",
-		"storybook": "10.5.0",
+		"storybook": "10.6.2",
 		"storybook-addon-misskey-theme": "github:misskey-dev/storybook-addon-misskey-theme",
 		"tsx": "4.23.0",
 		"typescript": "6.0.2",

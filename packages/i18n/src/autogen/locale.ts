@@ -5207,6 +5207,10 @@ export interface Locale extends ILocale {
      */
     "authentication": string;
     /**
+     * シングルサインオン
+     */
+    "singleSignOn": string;
+    /**
      * 続けるには認証を行ってください
      */
     "authenticationRequiredToContinue": string;
@@ -14456,5 +14460,47 @@ export interface Locale extends ILocale {
          * MFM
          */
         "mfm": string;
+    };
+    "_recap2026": {
+        /**
+         * わたしの一年 2026
+         */
+        "title": string;
+        /**
+         * 現在このアカウントでは振り返りをご利用いただけません。
+         */
+        "unavailable": string;
+        /**
+         * 振り返りを読み込めませんでした。しばらくしてからもう一度お試しください。
+         */
+        "connectionError": string;
+        /**
+         * Misskey.ioでログイン
+         */
+        "continue": string;
+        /**
+         * 振り返り専用のログイン画面へ進みます。
+         */
+        "loginDescription": string;
+        /**
+         * 投稿する内容を確認
+         */
+        "confirmTitle": string;
+        /**
+         * 続けるとこのファイルをドライブに保存して投稿画面を開きます。公開範囲と本文は投稿画面で変更できます。
+         */
+        "confirmDescription": string;
+        /**
+         * ドライブに保存して投稿画面へ
+         */
+        "openComposer": string;
+        /**
+         * ファイルの説明
+         */
+        "caption": string;
+        /**
+         * ドライブに保存しています
+         */
+        "uploading": string;
     };
 }

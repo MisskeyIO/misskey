@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: syuilo and misskey-project
+SPDX-License-Identifier: AGPL-3.0-only
+-->
+
 <template>
 <div>
 	<MkAnimBg style="position: fixed; top: 0;"/>
@@ -17,6 +22,7 @@
 <script lang="ts" setup>
 import { nextTick, onMounted, useTemplateRef } from 'vue';
 import MkAnimBg from '@/components/MkAnimBg.vue';
+import { i18n } from '@/i18n.js';
 import { definePage } from '@/page.js';
 import MkAuthConfirm from '@/components/MkAuthConfirm.vue';
 import { $i } from '@/i.js';
@@ -45,11 +51,13 @@ async function onAccept(token: string) {
 			transaction_id: transactionIdMeta?.content,
 			login_token: token,
 		}),
-	}).then(res => res.json()).catch(() => {
-		authRoot.value?.showUI('failed');
-	});
+	}).then(res => res.ok ? res.json() : null).catch(() => null);
 
-	if (!result) return;
+	if (typeof result?.action !== 'string' || !result.action || !['post', 'redirect'].includes(result.binding) ||
+		(result.binding === 'post' && (result.context == null || typeof result.context !== 'object' || Array.isArray(result.context)))) {
+		authRoot.value?.showUI('failed');
+		return;
+	}
 	authRoot.value?.showUI('success');
 
 	if (result.binding === 'post') {
@@ -88,7 +96,7 @@ onMounted(() => {
 	});
 });
 definePage(() => ({
-	title: 'Single Sign-On',
+	title: i18n.ts.singleSignOn,
 	icon: 'ti ti-apps',
 }));
 </script>
@@ -107,7 +115,7 @@ definePage(() => ({
 	z-index: 10;
 	border-radius: var(--MI-radius);
 	background-color: var(--MI_THEME-panel);
-	box-shadow: 0 8px 16px rgba(0, 0, 0, 0.1);
+	box-shadow: 0 8px 16px var(--MI_THEME-shadow);
 	overflow: clip;
 	max-width: 500px;
 	width: calc(100vw - 64px);

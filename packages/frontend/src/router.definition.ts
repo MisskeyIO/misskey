@@ -214,6 +214,10 @@ export const ROUTE_DEF: RouteDef[] = [{
 	path: '/ads',
 	component: page(() => import('@/pages/ads.vue')),
 }, {
+	path: '/recap/2026',
+	component: page(() => import('@/pages/recap-2026.vue')),
+	loginRequired: true,
+}, {
 	path: '/theme-editor',
 	component: page(() => import('@/pages/theme-editor.vue')),
 	loginRequired: true,

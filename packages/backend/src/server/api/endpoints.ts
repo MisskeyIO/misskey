@@ -106,6 +106,9 @@ interface IEndpointMetaBase {
 	 */
 	readonly allowGet?: boolean;
 
+	/** Web クライアント専用の GET エンドポイント。クエリや本文での認証を許可しない。 */
+	readonly nativeGetOnly?: boolean;
+
 	/**
 	 * 正常応答をキャッシュ (Cache-Control: public) する秒数
 	 */

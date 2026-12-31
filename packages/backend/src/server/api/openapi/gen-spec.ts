@@ -43,6 +43,8 @@ export function genOpenapiSpec(config: Config, includeSelfRef = false) {
 	// 書き換えたりするのでディープコピーしておく。そのまま編集するとメモリ上の値が汚れて次回以降の出力に影響する
 	const copiedEndpoints = JSON.parse(JSON.stringify(endpoints)) as IEndpoint[];
 	for (const endpoint of copiedEndpoints) {
+		// Native session handshakes do not support the POST-based SDK.
+		if (endpoint.meta.nativeGetOnly) continue;
 		const errors = {} as any;
 
 		if (endpoint.meta.errors) {

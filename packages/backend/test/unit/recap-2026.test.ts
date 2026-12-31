@@ -11,7 +11,7 @@ import { MiUser } from '@/models/User.js';
 import { MiUserProfile } from '@/models/UserProfile.js';
 import { MiSingleSignOnServiceProvider } from '@/models/SingleSignOnServiceProvider.js';
 import { JWTIdentifyProviderService } from '@/server/sso/JWTIdentifyProviderService.js';
-import { recapAssertion } from '@/misc/recap-2026.js';
+import { publicRecapWindow, recapAssertion } from '@/misc/recap-2026.js';
 
 const member = { id: 'user-1', host: null, isDeleted: false, isSuspended: false, isBot: false, movedToUri: null };
 const settings = {
@@ -28,6 +28,29 @@ const start = Date.parse(settings.MK_RECAP_OPEN_AT);
 const end = Date.parse(settings.MK_RECAP_CLOSE_AT);
 const pass = (me: Parameters<typeof recapAssertion>[0], now = start, config = {}) =>
 	recapAssertion(me, settings.MK_RECAP_APP_ORIGIN, { ...settings, ...config }, now, 'n'.repeat(43));
+
+describe('year in review navigation', () => {
+	test('only publishes the actual opening and closing times', () => {
+		const origin = settings.MK_RECAP_APP_ORIGIN;
+		const window = { ...settings, MK_RECAP_OPEN_AT: '2027-01-01T00:00:00+09:00', MK_RECAP_CLOSE_AT: '2027-02-01T00:00:00+09:00' };
+		expect(publicRecapWindow(origin, window)).toStrictEqual({
+			opensAt: Date.parse(window.MK_RECAP_OPEN_AT),
+			closesAt: Date.parse(window.MK_RECAP_CLOSE_AT),
+		});
+		expect(publicRecapWindow(origin, { ...window, MK_RECAP_CLOSE_AT: window.MK_RECAP_OPEN_AT })).toBeNull();
+		expect(publicRecapWindow('https://example.test', window)).toBeNull();
+		for (const setting of Object.keys(settings)) {
+			expect(publicRecapWindow(origin, { ...settings, [setting]: undefined })).toBeNull();
+		}
+	});
+
+	test('hides disabled and preview campaigns without blocking a tester’s direct link', () => {
+		const preview = { ...settings, MK_RECAP_AUDIENCE: 'preview', MK_RECAP_TESTERS: member.id };
+		expect(publicRecapWindow(settings.MK_RECAP_APP_ORIGIN, { ...settings, MK_RECAP_ENABLED: '0' })).toBeNull();
+		expect(publicRecapWindow(settings.MK_RECAP_APP_ORIGIN, preview)).toBeNull();
+		expect(pass(member, start, preview)).not.toBeNull();
+	});
+});
 
 describe('year in review SSO assertion', () => {
 	test('does not expose the local account and gives every session a different reference', () => {

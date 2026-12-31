@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { publicRecapWindow } from '@/misc/recap-2026.js';
 import { comment, defaultDescription } from '@/server/web/views/_.js';
 import { Splash } from '@/server/web/views/_splash.js';
 import type { CommonProps } from '@/server/web/views/_.js';
@@ -25,6 +26,7 @@ export function Layout(props: PropsWithChildren<CommonProps<{
 	ogSlot?: Children;
 }>>) {
 	const now = Date.now();
+	const recap = publicRecapWindow(props.instanceUrl, process.env);
 
 	// 変数名をsafeで始めることでエラーをスキップ
 	const safeMetaJson = props.metaJson;
@@ -44,6 +46,7 @@ export function Layout(props: PropsWithChildren<CommonProps<{
 					<meta name="theme-color-orig" content={props.themeColor ?? '#86b300'} />
 					<meta property="og:site_name" content={props.instanceName || 'Misskey'} />
 					<meta property="instance_url" content={props.instanceUrl} />
+					{recap && now < recap.closesAt ? <meta name="misskey:recap:2026" content={`${recap.opensAt}/${recap.closesAt}`} /> : null}
 					<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
 					<meta name="format-detection" content="telephone=no,date=no,address=no,email=no,url=no" />
 					<link rel="icon" href={props.icon || '/favicon.ico'} />

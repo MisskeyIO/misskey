@@ -85,6 +85,15 @@ test('the JWT SSO provider signs only a single-use, pseudonymous, short-lived as
 	const roles = mockDeep<Dependencies[5]>();
 	const cache = mockDeep<Dependencies[6]>();
 	const log = mockDeep<Dependencies[7]>();
+	const html = mockDeep<Dependencies[8]>();
+	html.getCommonData.mockResolvedValue({
+		version: 'test', config: mockDeep<Dependencies[0]>({ url: settings.MK_RECAP_APP_ORIGIN }),
+		langs: [], instanceName: 'Test', instanceUrl: settings.MK_RECAP_APP_ORIGIN,
+		icon: null, appleTouchIcon: null, themeColor: null, now: start, federationEnabled: true,
+		serverErrorImageUrl: '', infoImageUrl: '', notFoundImageUrl: '',
+		frontendViteFiles: null, frontendBootloaderJs: null, frontendBootloaderCss: null,
+		frontendEmbedViteFiles: null, frontendEmbedBootloaderJs: null, frontendEmbedBootloaderCss: null,
+	});
 	log.getLogger.mockReturnValue(mockDeep());
 	const nonce = 'n'.repeat(43);
 	redis.get.mockResolvedValue(JSON.stringify({ serviceId: provider.id, returnTo: nonce }));
@@ -93,7 +102,7 @@ test('the JWT SSO provider signs only a single-use, pseudonymous, short-lived as
 	cache.localUserByNativeTokenCache.fetch.mockResolvedValue(Object.assign(new MiUser({ ...member, username: 'sample', createdAt: new Date(start) }), { host: null, uri: null }));
 	const service = new JWTIdentifyProviderService(
 		mockDeep<Dependencies[0]>({ url: settings.MK_RECAP_APP_ORIGIN }),
-		redis, providers, mockDeep(), profiles, roles, cache, log, mockDeep(),
+		redis, providers, mockDeep(), profiles, roles, cache, log, html,
 	);
 	app.register(service.createServer, { prefix: '/sso/jwt' });
 	const authorize = () => app.inject({
@@ -109,6 +118,10 @@ test('the JWT SSO provider signs only a single-use, pseudonymous, short-lived as
 			expect((await app.inject({ url: '/sso/jwt/' + provider.id + '?' + params })).statusCode).toBe(403);
 		}
 		expect(redis.set).not.toHaveBeenCalled();
+		const consent = await app.inject({ url: '/sso/jwt/' + provider.id + '?prompt=consent&return_to=' + nonce });
+		expect(consent.statusCode).toBe(200);
+		expect(consent.body).toContain('<meta name="referrer" content="strict-origin"');
+		expect(consent.body).not.toContain(nonce);
 		const response = await authorize();
 		expect(response.statusCode).toBe(200);
 		const result = response.json();
@@ -138,6 +151,9 @@ test('the JWT SSO provider signs only a single-use, pseudonymous, short-lived as
 		roles.isAdministrator.mockResolvedValue(false);
 		roles.isModerator.mockResolvedValue(false);
 		roles.getUserRoles.mockResolvedValue([]);
+		const otherConsent = await app.inject({ url: '/sso/jwt/' + provider.id });
+		expect(otherConsent.statusCode).toBe(200);
+		expect(otherConsent.body).not.toContain('<meta name="referrer" content="strict-origin"');
 		const other = await authorize();
 		expect(other.statusCode).toBe(200);
 		const original = await jose.jwtVerify(other.json().context.jwt, pair.publicKey, { audience: 'another-service' });

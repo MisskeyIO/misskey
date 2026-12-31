@@ -11,12 +11,14 @@ export function SsoPage(props: CommonProps<{
 	serviceName: string;
 	kind: 'jwt' | 'saml';
 	prompt: string;
+	referrerPolicy?: 'strict-origin';
 }>) {
 	return (
 		<Layout
 			{...props}
 			metaSlot={(
 				<>
+					{props.referrerPolicy ? <meta name="referrer" content={props.referrerPolicy} /> : null}
 					<meta name="misskey:sso:transaction-id" content={props.transactionId} />
 					<meta name="misskey:sso:service-name" content={props.serviceName} />
 					<meta name="misskey:sso:kind" content={props.kind} />

@@ -12,6 +12,64 @@ export type RecapMedia = {
 type Account = { id: string; username: string; token: string };
 type Context = { origin: string; subject: string; closesAt: number; serverTime: number };
 
+// Drive can return either a legacy ?url= proxy or a typed /avatar/<encoded>
+// path. Only unwrap our own proxies, once. Keep the media's query intact.
+export function recapAvatarUrls(avatar: string, mediaProxy: string): string[] {
+	const origin = window.location.origin;
+	const input = new URL(avatar, origin);
+	const prefix = [origin + '/proxy/', new URL(mediaProxy, origin).href.replace(/\/$/, '') + '/']
+		.find(p => input.href.startsWith(p));
+	let source = input.href;
+	if (prefix) {
+		const path = input.href.slice(prefix.length).split(/[?#]/, 1)[0];
+		source = input.searchParams.get('url') || decodeURIComponent(path.replace(/^(?:avatar|image|static)\//, ''));
+	}
+	if (!source) return [];
+	const url = new URL('/proxy/image/' + encodeURIComponent(source.replace(/^https:\/\//i, '')), origin);
+	url.searchParams.set('avatar', '1');
+	url.searchParams.set('origin', '1');
+	// Prefer a single still frame. Retry the original avatar conversion on
+	// a different cache key if the static variant is unavailable.
+	return [url.href + '&static=1', url.href];
+}
+
+export async function recapPortrait(avatar: string, mediaProxy: string): Promise<string | null> {
+	let urls: string[];
+	try {
+		urls = recapAvatarUrls(avatar, mediaProxy);
+	} catch {
+		return null;
+	}
+	for (const url of urls) {
+		const img = new Image();
+		img.crossOrigin = 'anonymous';
+		img.referrerPolicy = 'no-referrer';
+		let timer: number | undefined;
+		try {
+			img.src = url;
+			// Both attempts must finish within the frame's ten-second deadline.
+			await Promise.race([img.decode(), new Promise<never>((_, reject) => {
+				timer = window.setTimeout(() => reject(new Error('timeout')), 4000);
+			})]);
+			const side = Math.min(img.naturalWidth, img.naturalHeight);
+			if (!side) continue;
+			const canvas = window.document.createElement('canvas');
+			canvas.width = canvas.height = 384;
+			const g = canvas.getContext('2d');
+			if (!g) return null;
+			g.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, 384, 384);
+			const icon = canvas.toDataURL('image/png');
+			if (icon.startsWith('data:image/png;base64,')) return icon;
+		} catch {
+			// Missing or undecodable media should not block the rest of the recap.
+		} finally {
+			window.clearTimeout(timer);
+			img.removeAttribute('src');
+		}
+	}
+	return null;
+}
+
 type Host<FileType> = {
 	frame: HTMLIFrameElement;
 	account: () => Account | null;

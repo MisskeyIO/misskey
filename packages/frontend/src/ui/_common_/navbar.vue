@@ -6,11 +6,17 @@ SPDX-License-Identifier: AGPL-3.0-only
 <template>
 <div :class="[$style.root, { [$style.iconOnly]: iconOnly }]">
 	<div :class="$style.body">
-		<div :class="$style.top">
-			<button v-tooltip.noDelay.right="instance.name ?? i18n.ts.instance" class="_button" :class="$style.instance" @click="openInstanceMenu">
+		<div :class="[$style.top, { [$style.withRecap]: showRecap }]">
+			<button v-tooltip.noDelay.right="instance.name ?? i18n.ts.instance" type="button" class="_button" :class="$style.instance" :aria-label="instance.name ?? i18n.ts.instance" @click="openInstanceMenu">
 				<img v-if="kawaiiMode" src="/client-assets/kawaii/misskey-io.png" alt="" :class="$style.instanceIconAlt"/>
 				<img v-else :src="instance.iconUrl || '/favicon.ico'" alt="" :class="$style.instanceIcon" style="view-transition-name: navbar-serverIcon;"/>
 			</button>
+			<MkRecapBanner
+				v-if="showRecap"
+				:class="$style.recap"
+				:layout="iconOnly ? 'tile' : showWidgetButton ? 'bar' : 'wide'"
+				@click="emit('navigate')"
+			/>
 			<button v-if="!iconOnly && showWidgetButton" v-tooltip.noDelay.right="i18n.ts.widgets" class="_button" :class="[$style.widget]" @click="() => emit('widgetButtonClick')">
 				<i class="ti ti-apps ti-fw"></i>
 			</button>
@@ -100,7 +106,7 @@ SPDX-License-Identifier: AGPL-3.0-only
 </template>
 
 <script lang="ts" setup>
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { openInstanceMenu } from './common.js';
 import * as os from '@/os.js';
 import { navbarItemDef } from '@/navbar.js';
@@ -114,8 +120,11 @@ import { getAccountMenu } from '@/accounts.js';
 import { $i } from '@/i.js';
 import { miLocalStorage } from '@/local-storage.js';
 import { openIoFeedbackModal } from '@/utility/io-feedback.js';
+import MkRecapBanner from '@/components/MkRecapBanner.vue';
+import { useRecapBanner } from '@/composables/use-recap-banner.js';
 
 const router = useRouter();
+const showRecap = useRecapBanner();
 
 const props = defineProps<{
 	showWidgetButton?: boolean;
@@ -125,6 +134,7 @@ const kawaiiMode = miLocalStorage.getItem('kawaii') === 'true';
 
 const emit = defineEmits<{
 	(ev: 'widgetButtonClick'): void;
+	(ev: 'navigate'): void;
 }>();
 
 const forceIconOnly = ref(!props.asDrawer && window.innerWidth <= 1279);
@@ -145,6 +155,7 @@ function calcViewState() {
 }
 
 window.addEventListener('resize', calcViewState);
+onBeforeUnmount(() => window.removeEventListener('resize', calcViewState));
 
 watch(store.r.menuDisplay, () => {
 	calcViewState();
@@ -402,6 +413,24 @@ function menuEdit() {
 		padding-left: 6px;
 	}
 
+	.withRecap {
+		align-items: center;
+
+		.instance {
+			width: 66px;
+			height: 100%;
+		}
+
+		.widget {
+			width: 56px;
+			height: 100%;
+		}
+	}
+
+	.recap {
+		flex-shrink: 0;
+	}
+
 	.instance {
 		position: relative;
 		width: var(--top-height);
@@ -616,6 +645,15 @@ function menuEdit() {
 		top: 0;
 		z-index: 1;
 		padding: 20px 0;
+	}
+
+	.withRecap {
+		padding-bottom: 10px;
+	}
+
+	.recap {
+		display: flex;
+		margin: 14px auto 0;
 	}
 
 	.instance {

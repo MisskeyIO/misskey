@@ -7,9 +7,10 @@ SPDX-License-Identifier: AGPL-3.0-only
 <div :class="[$style.root, acrylic ? $style.acrylic : null]">
 	<div :class="$style.body">
 		<div>
-			<button v-click-anime :class="[$style.item, $style.instance]" class="_button" @click="openInstanceMenu">
-				<img :class="$style.instanceIcon" :src="instance.iconUrl ?? '/favicon.ico'" draggable="false"/>
+			<button v-click-anime type="button" :class="[$style.item, $style.instance]" class="_button" :aria-label="instance.name ?? i18n.ts.instance" @click="openInstanceMenu">
+				<img :class="$style.instanceIcon" :src="instance.iconUrl ?? '/favicon.ico'" alt="" draggable="false"/>
 			</button>
+			<MkRecapBanner v-if="showRecap" layout="bar"/>
 			<MkA v-click-anime v-tooltip="i18n.ts.timeline" :class="$style.item" :activeClass="$style.active" to="/" exact>
 				<i :class="$style.itemIcon" class="ti ti-home ti-fw"></i>
 			</MkA>
@@ -62,8 +63,11 @@ import { getAccountMenu } from '@/accounts.js';
 import { $i } from '@/i.js';
 import { getHTMLElementOrNull } from '@/utility/get-dom-node-or-null.js';
 import { openIoFeedbackModal } from '@/utility/io-feedback.js';
+import MkRecapBanner from '@/components/MkRecapBanner.vue';
+import { useRecapBanner } from '@/composables/use-recap-banner.js';
 
 const WINDOW_THRESHOLD = 1400;
+const showRecap = useRecapBanner();
 
 const props = defineProps<{
 	acrylic?: boolean;

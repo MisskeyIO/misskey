@@ -3860,6 +3860,9 @@ _qr:
 
 _recap2026:
   title: "わたしの一年 2026"
+  openBanner: "RECAP 2026年の振り返りを見る"
+  banner: "振り返りを見る"
+  shortBanner: "振り返り"
   unavailable: "現在このアカウントでは振り返りをご利用いただけません。"
   connectionError: "振り返りを読み込めませんでした。しばらくしてからもう一度お試しください。"
   continue: "Misskey.ioでログイン"

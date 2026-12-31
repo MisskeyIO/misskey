@@ -14467,6 +14467,18 @@ export interface Locale extends ILocale {
          */
         "title": string;
         /**
+         * RECAP 2026年の振り返りを見る
+         */
+        "openBanner": string;
+        /**
+         * 振り返りを見る
+         */
+        "banner": string;
+        /**
+         * 振り返り
+         */
+        "shortBanner": string;
+        /**
          * 現在このアカウントでは振り返りをご利用いただけません。
          */
         "unavailable": string;

@@ -45,9 +45,8 @@ import * as os from '@/os.js';
 import MkInfo from '@/components/MkInfo.vue';
 import MkButton from '@/components/MkButton.vue';
 import { generateClientTransactionId } from '@/utility/misskey-api.js';
-import { getProxiedImageUrl } from '@/utility/media-proxy.js';
 import { uploadFile, UploadAbortedError } from '@/utility/drive.js';
-import { attachRecap, recapContext } from '@/utility/recap-2026.js';
+import { attachRecap, recapContext, recapPortrait } from '@/utility/recap-2026.js';
 import type { RecapMedia } from '@/utility/recap-2026.js';
 
 const t = i18n.ts._recap2026;
@@ -67,27 +66,6 @@ let cancelUpload: (() => void) | null = null;
 function account() {
 	const saved = miLocalStorage.getItemAsJson('account');
 	return saved?.id === owner.id && saved.token === owner.token && me.id === owner.id && me.token === owner.token ? me : null;
-}
-
-async function portrait(): Promise<string | null> {
-	const canvas = window.document.createElement('canvas');
-	canvas.width = canvas.height = 384;
-	const g = canvas.getContext('2d');
-	if (!g) return null;
-	const img = new Image();
-	img.crossOrigin = 'anonymous';
-	img.referrerPolicy = 'no-referrer';
-	const deadline = AbortSignal.timeout(5000);
-	try {
-		if (!me.avatarUrl) return null;
-		img.src = getProxiedImageUrl(me.avatarUrl, 'avatar', true);
-		await Promise.race([img.decode(), new Promise((_, reject) => deadline.addEventListener('abort', () => reject(new Error('timeout')), { once: true }))]);
-		const side = Math.min(img.naturalWidth, img.naturalHeight);
-		g.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, 384, 384);
-		return canvas.toDataURL('image/png');
-	} catch {
-		return null;
-	}
 }
 
 function clearPreview() {
@@ -143,7 +121,7 @@ async function start() {
 			account,
 			maxText: instance.maxNoteTextLength,
 			maxBytes: Math.min(instance.maxFileSize, me.policies.maxFileSizeMb * 1024 * 1024),
-			portrait,
+			portrait: async () => me.avatarUrl ? recapPortrait(me.avatarUrl, instance.mediaProxy) : null,
 			connected: () => {
 				state.value = 'open';
 			},

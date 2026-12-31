@@ -4,7 +4,7 @@
  */
 
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { attachRecap, mediaName, recapContext } from '@/utility/recap-2026.js';
+import { attachRecap, mediaName, recapAvatarUrls, recapContext, recapPortrait } from '@/utility/recap-2026.js';
 
 const current = { id: 'user-1', username: 'sample', token: 'native-session' };
 const origin = 'https://worker.' + window.location.hostname;
@@ -49,8 +49,63 @@ function mount(settings = context) {
 afterEach(() => {
 	vi.useRealTimers();
 	vi.unstubAllGlobals();
+	vi.restoreAllMocks();
 	vi.clearAllMocks();
 });
+describe('recap avatar', () => {
+	const proxy = 'https://media.example.invalid';
+	const source = 'files.example.invalid/folder/photo%20test.jpg?size=512&version=2';
+	const encoded = encodeURIComponent(source);
+	const expected = window.location.origin + '/proxy/image/' + encoded + '?avatar=1&origin=1';
+	test.each([
+		proxy + '/avatar/' + encoded + '?avatar=1',
+		proxy + '/image/' + encoded + '?static=1',
+		proxy + '/static/' + encodeURIComponent('https://' + source),
+		proxy + '/image.webp?url=' + encodeURIComponent('https://' + source) + '&avatar=1',
+		proxy + '/' + encoded + '?avatar=1',
+		'/proxy/avatar/' + encoded + '?avatar=1',
+		window.location.origin + '/proxy/image/' + encoded + '?avatar=1&origin=1',
+		'https://' + source,
+	])('uses the source once for %s', avatar => {
+		expect(recapAvatarUrls(avatar, proxy)).toEqual([expected + '&static=1', expected]);
+	});
+	test('preserves identicons and does not unwrap an unrelated host', () => {
+		for (const avatar of ['/identicon/sample', proxy + '.example.invalid/avatar/file?url=unrelated']) {
+			const request = new URL(recapAvatarUrls(avatar, proxy)[0]);
+			expect(request.origin).toBe(window.location.origin);
+			expect(decodeURIComponent(request.pathname.slice('/proxy/image/'.length))).toBe(new URL(avatar, window.location.origin).href.replace(/^https:\/\//, ''));
+		}
+	});
+	test('tries another conversion on decode failure and returns only a cropped PNG', async () => {
+		const decode = vi.fn().mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce(undefined);
+		const drawImage = vi.fn();
+		const seen: string[] = [];
+		vi.stubGlobal('Image', class {
+			naturalWidth = 600;
+			naturalHeight = 400;
+			decode = decode;
+			set src(value: string) { seen.push(value); }
+			removeAttribute = vi.fn();
+		});
+		vi.spyOn(window.HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+		vi.spyOn(window.HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/png;base64,AAAA');
+		expect(await recapPortrait(proxy + '/avatar/' + encoded, proxy)).toBe('data:image/png;base64,AAAA');
+		expect(seen).toEqual([expected + '&static=1', expected]);
+		expect(drawImage).toHaveBeenCalledWith(expect.anything(), 100, 0, 400, 400, 0, 0, 384, 384);
+	});
+	test('keeps malformed and stalled images within the profile deadline', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('Image', class {
+			decode = () => new Promise<void>(() => {});
+			removeAttribute = vi.fn();
+		});
+		expect(await recapPortrait(proxy + '/avatar/%XY', proxy)).toBeNull();
+		const stalled = recapPortrait(proxy + '/avatar/' + encoded, proxy);
+		await vi.advanceTimersByTimeAsync(8000);
+		expect(await stalled).toBeNull();
+	});
+});
+
 describe('year in review frame', () => {
 	test('stays connected for the full campaign without a 32-bit timer overflow', async () => {
 		vi.useFakeTimers();

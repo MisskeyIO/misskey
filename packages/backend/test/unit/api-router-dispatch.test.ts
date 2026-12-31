@@ -8,13 +8,15 @@ import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import Fastify from 'fastify';
 import { ApiCallService } from '@/server/api/ApiCallService.js';
 import { ApiServerService } from '@/server/api/ApiServerService.js';
-import type { MiLocalUser } from '@/models/User.js';
+import { MiUser, type MiLocalUser } from '@/models/User.js';
+import { MiAccessToken } from '@/models/AccessToken.js';
+import RecapEndpoint from '@/server/api/endpoints/recap/2026.js';
 import type { AttachmentFile } from '@/server/api/endpoint-base.js';
 
 describe('API wildcard dispatch', () => {
 	const app = Fastify({ routerOptions: { maxParamLength: 1024 } });
 	const origin = 'https://misskey.example';
-	const authenticate = vi.fn<() => Promise<[MiLocalUser | null, null]>>().mockResolvedValue([null, null]);
+	const authenticate = vi.fn<() => Promise<[MiLocalUser | null, MiAccessToken | null]>>().mockResolvedValue([null, null]);
 	const startSpan = vi.fn((_name: string, callback: () => unknown) => callback());
 	const exec = vi.fn(async (_data: unknown, _user: unknown, _token: unknown, file?: AttachmentFile) => {
 		return { name: file?.name, content: file && await readFile(file.path, 'utf8') };
@@ -34,7 +36,7 @@ describe('API wildcard dispatch', () => {
 	);
 
 	const server = new ApiServerService(
-		{ get: (key: string) => ({
+		{ get: (key: string) => key === 'ep:recap/2026' ? new RecapEndpoint({ url: origin }) : ({
 			exec: key === 'ep:drive/files/create' ? exec : async (params: unknown) => ({ endpoint: key.slice(3), params }),
 		}) } as never,
 		{ url: origin, maxFileSize: 32 } as never,
@@ -71,6 +73,51 @@ describe('API wildcard dispatch', () => {
 		expect(response.json()).toEqual({ route });
 		expect(response.headers['access-control-allow-origin']).toBe(origin);
 		expect(response.headers['access-control-allow-credentials']).toBe('true');
+	});
+
+	test('limits the year in review context to a native GET without parameters', async () => {
+		const url = '/api/recap/2026';
+		const headers = { authorization: 'Bearer native-session' };
+		const me = Object.assign(new MiUser({}), { id: 'user-1', host: null, uri: null });
+		expect((await app.inject({ method: 'POST', url, headers })).statusCode).toBe(405);
+		expect((await app.inject({ url: url + '?i=token' })).statusCode).toBe(400);
+		expect((await app.inject({ url: url + '?id=user-2', headers })).statusCode).toBe(400);
+		const anonymous = await app.inject({ url });
+		expect(anonymous.statusCode).toBe(401);
+		expect(anonymous.headers['www-authenticate']).toBe('Bearer realm="Misskey"');
+		expect((await app.inject({ url, headers: { ...headers, 'content-length': '2' }, payload: '{}' })).statusCode).toBe(400);
+		expect((await app.inject({ url, headers: { ...headers, 'transfer-encoding': 'chunked' } })).statusCode).toBe(400);
+		authenticate.mockResolvedValueOnce([me, new MiAccessToken()]);
+		expect((await app.inject({ url, headers })).statusCode).toBe(403);
+		const now = Date.parse('2027-01-01T12:00:00+09:00');
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+		try {
+			authenticate.mockResolvedValue([me, null]);
+			vi.stubEnv('MK_RECAP_ENABLED', '0');
+			expect((await app.inject({ url, headers })).statusCode).toBe(410);
+			vi.stubEnv('MK_RECAP_ENABLED', '1');
+			vi.stubEnv('MK_RECAP_AUDIENCE', 'preview');
+			vi.stubEnv('MK_RECAP_TESTERS', 'user-2');
+			vi.stubEnv('MK_RECAP_APP_ORIGIN', origin);
+			vi.stubEnv('MK_RECAP_WORKER_ORIGIN', 'https://worker.example');
+			vi.stubEnv('MK_RECAP_OPEN_AT', '2027-01-01T00:00:00+09:00');
+			vi.stubEnv('MK_RECAP_CLOSE_AT', '2027-01-08T00:00:00+09:00');
+			vi.stubEnv('MK_RECAP_LOCAL_KEY', 'l'.repeat(43));
+			vi.stubEnv('MK_RECAP_SERVICE_ID', 'service-1');
+			expect((await app.inject({ url, headers })).statusCode).toBe(410);
+			vi.stubEnv('MK_RECAP_TESTERS', 'user-1,user-2');
+			const reply = await app.inject({ url, headers });
+			expect(reply.statusCode).toBe(200);
+			expect(reply.headers['cache-control']).toContain('no-store');
+			expect(reply.json()).toMatchObject({ origin: 'https://worker.example', serverTime: now });
+			expect(reply.json().subject).toMatch(/^[a-zA-Z0-9_-]{43}$/);
+			expect(reply.json()).not.toHaveProperty('grant');
+			expect(reply.body).not.toContain(me.id);
+		} finally {
+			vi.unstubAllEnvs();
+			clock.mockRestore();
+			authenticate.mockResolvedValue([null, null]);
+		}
 	});
 
 	test('prefers a static route even when the wildcard has a matching endpoint', async () => {

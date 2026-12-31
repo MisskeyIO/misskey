@@ -81,6 +81,17 @@ export class ApiServerService {
 		});
 
 		const dispatch = async (ep: ApiEndpoint, request: FastifyRequest<ApiRequest>, reply: FastifyReply) => {
+			if (ep.meta.nativeGetOnly) {
+				reply.header('Cache-Control', 'private, no-store');
+				reply.header('Cross-Origin-Resource-Policy', 'same-origin');
+				if (request.method !== 'GET') return reply.header('Allow', 'GET').code(405).send();
+				if (request.url.includes('?') || request.body != null || request.headers['transfer-encoding'] ||
+					(request.headers['content-length'] ?? '0') !== '0') return reply.code(400).send();
+				if (!request.headers.authorization?.startsWith('Bearer ')) {
+					return reply.header('WWW-Authenticate', 'Bearer realm="Misskey"').code(401).send();
+				}
+			}
+
 			if (request.method === 'GET' && !ep.meta.allowGet) {
 				reply.code(405);
 				reply.send();

@@ -15,14 +15,22 @@ import type {
 	UserProfilesRepository,
 	UsersRepository,
 } from '@/models/_.js';
+import type { MiSingleSignOnServiceProvider } from '@/models/SingleSignOnServiceProvider.js';
 import type { MiLocalUser } from '@/models/User.js';
 import { CacheService } from '@/core/CacheService.js';
 import { LoggerService } from '@/core/LoggerService.js';
 import { RoleService } from '@/core/RoleService.js';
+import { recapAssertion, recapAudience } from '@/misc/recap-2026.js';
 import { normalizeEmailAddress } from '@/misc/normalize-email-address.js';
 import { HtmlTemplateService } from '@/server/web/HtmlTemplateService.js';
 import { SsoPage } from '@/server/web/views/sso.js';
 import type { FastifyInstance } from 'fastify';
+
+function isRecapProvider(provider: MiSingleSignOnServiceProvider): boolean {
+	const origin = process.env.MK_RECAP_WORKER_ORIGIN;
+	return provider.id === process.env.MK_RECAP_SERVICE_ID || provider.audience.includes(recapAudience) ||
+		(!!origin && provider.acsUrl === origin + '/auth/callback');
+}
 
 @Injectable()
 export class JWTIdentifyProviderService {
@@ -74,6 +82,13 @@ export class JWTIdentifyProviderService {
 					},
 				});
 				return;
+			}
+
+			if (isRecapProvider(ssoServiceProvider) && (
+				process.env.MK_RECAP_ENABLED !== '1' || serviceId !== process.env.MK_RECAP_SERVICE_ID ||
+				prompt !== 'consent' || typeof returnTo !== 'string' || !/^[a-zA-Z0-9_-]{43}$/.test(returnTo)
+			)) {
+				return reply.code(403).send({ error: { code: 'RECAP_UNAVAILABLE' } });
 			}
 
 			const transactionId = randomUUID();
@@ -159,6 +174,43 @@ export class JWTIdentifyProviderService {
 					},
 				});
 				return;
+			}
+
+			// This provider has a dedicated audience. Even when disabled or
+			// misconfigured it must never receive the general SSO profile.
+			if (isRecapProvider(ssoServiceProvider)) {
+				const claim = recapAssertion(user, this.config.url, process.env, Date.now(), returnTo);
+				if (!claim || serviceId !== process.env.MK_RECAP_SERVICE_ID ||
+					ssoServiceProvider.issuer !== this.config.url || ssoServiceProvider.audience.length !== 1 ||
+					ssoServiceProvider.audience[0] !== recapAudience || ssoServiceProvider.binding !== 'post' ||
+					ssoServiceProvider.acsUrl !== claim.origin + '/auth/callback' || ssoServiceProvider.signatureAlgorithm !== 'RS256' ||
+					!ssoServiceProvider.privateKey || ssoServiceProvider.cipherAlgorithm) {
+					return reply.code(403).send({ error: { code: 'RECAP_UNAVAILABLE' } });
+				}
+				if (await this.redisClient.del(`sso:jwt:transaction:${transactionId}`) !== 1) {
+					return reply.code(403).send({ error: { code: 'INVALID_TRANSACTION_ID' } });
+				}
+				let jwt: string;
+				try {
+					const privateKey = await jose.importJWK(JSON.parse(ssoServiceProvider.privateKey), 'RS256');
+					jwt = await new jose.SignJWT(claim.payload)
+						.setProtectedHeader({ typ: 'JWT', alg: 'RS256' })
+						.setIssuer(ssoServiceProvider.issuer)
+						.setAudience(ssoServiceProvider.audience)
+						.setSubject(claim.subject)
+						.setIssuedAt()
+						.setExpirationTime(claim.expires)
+						.setJti(randomUUID())
+						.sign(privateKey);
+				} catch {
+					// A parser error may contain a fragment of the signing key.
+					return reply.code(503).send({ error: { code: 'RECAP_UNAVAILABLE' } });
+				}
+				return reply.header('Cache-Control', 'no-store').send({
+					binding: 'post',
+					action: ssoServiceProvider.acsUrl,
+					context: { jwt, return_to: claim.payload.nonce },
+				});
 			}
 
 			const profile = await this.userProfilesRepository.findOneByOrFail({ userId: user.id });

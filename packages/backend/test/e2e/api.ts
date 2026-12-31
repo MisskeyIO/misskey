@@ -30,6 +30,18 @@ describe('API', () => {
 		bob = await signup({ username: 'bob' });
 	}, 1000 * 60 * 2);
 
+	test('year in review only accepts a native session and defaults to disabled', async () => {
+		const path = 'api/recap/2026';
+		const get = (token: string) => relativeFetch(path, { headers: { Authorization: 'Bearer ' + token } });
+		assert.strictEqual((await relativeFetch(path)).status, 401);
+		const application = await createAppToken(bob, ['read:account']);
+		assert.strictEqual((await get(application)).status, 403);
+		const disabled = await get(bob.token);
+		assert.strictEqual(disabled.status, 410);
+		assert.ok(disabled.headers.get('cache-control')?.includes('no-store'));
+		assert.strictEqual((await relativeFetch(path, { method: 'POST' })).status, 405);
+	});
+
 	describe('General validation', () => {
 		test('wrong type', async () => {
 			const res = await api('test', {

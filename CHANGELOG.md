@@ -1,6 +1,7 @@
 ## Unreleased
 
 ### General
+- Feat: Misskey.io で公開期間中に自分の一年を振り返り、動画や画像を保存して投稿フォームを開けるように
 - Fix: Dockerワークフローでブランチ名とタグ名を安全に扱うよう修正
 - Fix: Docker buildで利用するpnpmをlockfileと同じ版へ更新
 - Fix: Dockerのメモリ管理ライブラリを更新後のOSに合わせる

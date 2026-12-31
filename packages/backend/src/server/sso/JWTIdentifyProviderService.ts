@@ -84,7 +84,8 @@ export class JWTIdentifyProviderService {
 				return;
 			}
 
-			if (isRecapProvider(ssoServiceProvider) && (
+			const recap = isRecapProvider(ssoServiceProvider);
+			if (recap && (
 				process.env.MK_RECAP_ENABLED !== '1' || serviceId !== process.env.MK_RECAP_SERVICE_ID ||
 				prompt !== 'consent' || typeof returnTo !== 'string' || !/^[a-zA-Z0-9_-]{43}$/.test(returnTo)
 			)) {
@@ -111,6 +112,9 @@ export class JWTIdentifyProviderService {
 				serviceName: ssoServiceProvider.name ?? ssoServiceProvider.issuer,
 				kind: 'jwt',
 				prompt: prompt,
+				// A same-origin page policy turns the cross-origin form's Origin into null.
+				// Keep the origin for this provider without forwarding the URL or nonce.
+				referrerPolicy: recap ? 'strict-origin' : undefined,
 			}));
 		});
 
